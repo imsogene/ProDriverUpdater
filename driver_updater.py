@@ -2072,6 +2072,97 @@ def _startup_command_parts(e):
     return os.path.expandvars(target), rest.strip()
 
 
+STARTUP_INFO_DIR = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "wdi", "LogFiles",
+                                "StartupInfo")
+
+
+def _user_sid():
+    try:
+        import win32api
+        import win32con
+        import win32security
+        tok = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+        return win32security.ConvertSidToStringSid(win32security.GetTokenInformation(tok, win32security.TokenUser)[0])
+    except Exception:
+        return ""
+
+
+def parse_startup_info(text):
+    """One StartupInfo XML (what Task Manager's 'Startup impact' is worked out from) ->
+    {program path, lower case: {"cpu": seconds, "disk": bytes}}, summed over its processes."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(text)
+    out = {}
+    for el in root.iter():
+        name = el.attrib.get("Name", "")
+        if not name.lower().endswith(".exe"):
+            continue
+        cpu = disk = 0.0
+        for ch in el:
+            tag = ch.tag.split("}")[-1].lower()
+            try:
+                val = float((ch.text or "0").strip())
+            except ValueError:
+                continue
+            unit = ch.attrib.get("Units", "").lower()
+            if tag == "cpuusage":
+                cpu += val / {"us": 1e6, "ms": 1e3, "s": 1}.get(unit, 1e6)
+            elif tag == "diskusage":
+                disk += val * {"kb": 1024, "mb": 1 << 20}.get(unit, 1)
+        rec = out.setdefault(os.path.expandvars(name).lower(), {"cpu": 0.0, "disk": 0.0})
+        rec["cpu"] += cpu
+        rec["disk"] += disk
+    return out
+
+
+def boot_impact(folder=STARTUP_INFO_DIR):
+    """Measured cost of each program at the last sign-in: ({path: {"cpu", "disk"}}, file time),
+    or (None, reason) when it can't be read (the folder needs administrator rights)."""
+    try:
+        files = [os.path.join(folder, f) for f in os.listdir(folder) if f.lower().endswith(".xml")]
+    except PermissionError:
+        return None, "admin"
+    except OSError:
+        return None, "missing"
+    sid = _user_sid()
+    mine = [f for f in files if sid and os.path.basename(f).upper().startswith(sid.upper())] or files
+    for f in sorted(mine, key=os.path.getmtime, reverse=True):
+        try:
+            with open(f, "rb") as fh:
+                data = parse_startup_info(fh.read())
+            return data, os.path.getmtime(f)
+        except PermissionError:
+            return None, "admin"
+        except Exception:
+            continue                      # damaged file: try the boot before
+    return None, "missing"
+
+
+def impact_level(m):
+    """Task Manager's rule: High over 1 s of CPU or 3 MB of disk; Low under 0.3 s and 300 KB."""
+    if not m:
+        return ""
+    if m["cpu"] > 1 or m["disk"] > 3 << 20:
+        return "High"
+    if m["cpu"] >= 0.3 or m["disk"] >= 300 << 10:
+        return "Medium"
+    return "Low"
+
+
+def match_impact(e, impact):
+    """The measurement for a startup entry: by its program's full path, else its file name."""
+    if not impact:
+        return None
+    exe = os.path.expandvars(e.get("target") or "").lower()
+    if exe in impact:
+        return impact[exe]
+    base = os.path.basename(exe)
+    hits = [v for k, v in impact.items() if base and os.path.basename(k) == base]
+    if not hits:
+        return None
+    return {"cpu": sum(h["cpu"] for h in hits), "disk": sum(h["disk"] for h in hits)}
+
+
 def startup_delays():
     """{entry id: delay in seconds} for the delayed starts this app set up."""
     script = ("$ErrorActionPreference='SilentlyContinue'; $out=@(); "
@@ -8181,14 +8272,16 @@ class StartupTab(ttk.Frame):
     choose which ones run when you sign in. Changes are staged, then applied."""
 
     COLS = [("sel", "On", 40, "center"), ("name", "Name", 200, "w"), ("publisher", "Publisher", 160, "w"),
-            ("state", "Status", 100, "w"), ("verified", "Verified", 120, "w"), ("source", "Starts from", 170, "w")]
+            ("state", "Status", 100, "w"), ("impact", "Impact", 90, "w"), ("verified", "Verified", 120, "w"),
+            ("source", "Starts from", 150, "w")]
 
     def __init__(self, app, parent):
         px = app.px
         super().__init__(parent, style="App.TFrame", padding=(0, px(14), 0, 0))
         self.app, self.enabled, self.scanned = app, True, False
         self.entries, self.pending = {}, {}          # pending: id -> wanted on/off
-        self.sort_key, self.sort_rev = "name", False
+        self.sort_key, self.sort_rev = "impact", False   # biggest impact on sign-in first
+        self.impact_info = None                      # file time of the measurement, or why there is none
 
         intro = ttk.Label(self, text="Tick the apps that should start with Windows and untick the rest, "
                                      "then press Apply. Each app's file and digital signature are checked. "
@@ -8352,6 +8445,7 @@ class StartupTab(ttk.Frame):
                 or q in e["command"].lower()]
         keyf = {"name": lambda e: e["name"].lower(), "publisher": lambda e: e["publisher"].lower(),
                 "state": lambda e: (not self._wanted(e), e["name"].lower()),
+                "impact": lambda e: (-self._impact_score(e), e["name"].lower()),
                 "verified": lambda e: (e["verified"], e["name"].lower()),
                 "source": lambda e: (e["source"], e["name"].lower())}[self.sort_key]
         return sorted(rows, key=keyf, reverse=self.sort_rev)
@@ -8363,7 +8457,7 @@ class StartupTab(ttk.Frame):
         for n, e in enumerate(rows):
             self.tree.insert("", "end", iid=e["id"], tags=self._tags(e, n), values=(
                 CHECKED if self._wanted(e) else UNCHECKED, e["name"], e["publisher"] or "-",
-                self._state_text(e), e["verified"], e["source"]))
+                self._state_text(e), impact_level(e.get("impact")) or "-", e["verified"], e["source"]))
         if sel_iid and self.tree.exists(sel_iid[0]):
             self.tree.selection_set(sel_iid[0])
         if self.scanned:
@@ -8372,7 +8466,21 @@ class StartupTab(ttk.Frame):
             on = sum(1 for e in self.entries.values() if e["enabled"])
             bad = sum(1 for e in self.entries.values() if e["verify_kind"] == "bad")
             self.detail.set(f"{len(rows)} of {len(self.entries)} startup apps shown - {on} enabled"
-                            + (f" - {bad} need a look (shown in red)" if bad else ""))
+                            + (f" - {bad} need a look (shown in red)" if bad else "") + " - " + self._impact_note())
+
+    @staticmethod
+    def _impact_score(e):
+        m = e.get("impact")
+        return -1.0 if not m else m["cpu"] + m["disk"] / (3 << 20)
+
+    def _impact_note(self):
+        info = self.impact_info
+        if isinstance(info, float):
+            when = datetime.datetime.fromtimestamp(info).strftime("%d %b %H:%M")
+            return f"impact as measured by Windows at the sign-in of {when}"
+        if info == "admin":
+            return "run the app as administrator to see each app's measured startup impact"
+        return "Windows hasn't measured startup impact yet (it does after a restart)"
 
     def _sort(self, col):
         self.sort_rev = (not self.sort_rev) if self.sort_key == col else False
@@ -8413,6 +8521,10 @@ class StartupTab(ttk.Frame):
         notes = {"File missing": "The program this entry points to no longer exists - it is safe to disable.",
                  "Not signed": "Not digitally signed. Common for small or older apps, but check you recognise it."}
         bits = [e["name"], e["command"]]
+        m = e.get("impact")
+        if m:
+            bits.append(f"{impact_level(m)} impact: {m['cpu']:.1f} s of processor time and "
+                        f"{fmt_bytes(m['disk'])} of disk at the last sign-in")
         note = notes.get(e["verified"]) or ("The digital signature could not be confirmed - check you "
                                             "recognise this app." if e["verify_kind"] == "bad" else "")
         if note:
@@ -8455,7 +8567,9 @@ class StartupTab(ttk.Frame):
             except Exception as exc:          # list still useful without the signature check
                 self.app.log(f"Could not verify startup apps: {exc}")
             delays = startup_delays()         # delayed starts set up here: they do start (later)
+            impact, self.impact_info = boot_impact()
             for e in entries:
+                e["impact"] = match_impact(e, impact)
                 e["delay"] = delays.get(e["id"], 0)
                 if e["delay"]:
                     e["enabled"] = True
