@@ -13435,6 +13435,148 @@ class SearchResults(tk.Canvas):
             self.create_text(px(60), cy + px(10), text=it["sub"], anchor="w", fill=c["muted"], font=self.f_sub)
 
 
+def palette_items(app, q):
+    """What the command palette offers for query q: actions first, then pages, each matching
+    every word of q (everything when q is empty)."""
+    def page(label):
+        for t in app.top_nb.tabs():
+            if app.top_nb.tab(t, "text") == label:
+                return app.nametowidget(t)
+
+    def go(label, then=None):
+        def run():
+            w = page(label)
+            if w is not None:
+                app.show_page(w)
+            if then:
+                app.after(120, then)                  # once the page is in
+        return run
+
+    def pkg(label):
+        return next((t for t in app.pkg_tabs if t.label == label), None)
+
+    other = "light" if app.theme == "dark" else "dark"
+    acts = [
+        ("Scan drivers", "Drivers · look for newer drivers", "Drivers",
+         go("Drivers", app.start_scan), "scan drivers check update windows"),
+        ("Check everything", "Dashboard · run every check at once", "Dashboard",
+         go("Dashboard", app.dashboard.check_all), "check everything all scan dashboard"),
+        ("Check app updates", "Programs · newer versions of your apps", "Programs",
+         go("Programs", lambda: pkg("Programs") and pkg("Programs").start_check()), "programs apps winget updates check"),
+        ("Find junk to clean", "Cleanup · temp files, caches and the Recycle Bin", "Cleanup",
+         lambda: (app.show_page(app.cleaner), app.after(120, app.cleaner.start_analyze)),
+         "clean quick temp cache junk recycle"),
+        ("Scan startup apps", "Startup Apps · what runs when you sign in", "Startup Apps",
+         go("Startup Apps", app.startup.start_scan), "startup apps boot sign in scan"),
+        (f"Switch to {other} theme", "Settings · appearance", "Settings",
+         lambda: app.set_theme(other), f"theme {other} dark light appearance mode"),
+        ("Open System Restore", "Windows · go back to a restore point", "Drivers",
+         lambda: open_system_restore(app), "system restore rollback restore point undo driver"),
+        ("Check for app updates of PRO Driver Updater", "Settings · About", "Settings",
+         go("Settings", lambda: app.settings_tab.update_panel.check()), "update pro driver updater version about new"),
+    ]
+    items = [dict(label=a, sub=s, icon=i, run=r, words=f"{a} {w}".lower()) for a, s, i, r, w in acts]
+    for t in app.top_nb.tabs():
+        label = app.top_nb.tab(t, "text")
+        items.append(dict(label=label, sub="Page", icon=label, run=go(label),
+                          words=f"{label} {PAGE_KEYWORDS.get(label, '')}".lower()))
+    items += [dict(label="Quick clean", sub="Cleanup · clear temp files and caches", icon="Cleanup",
+                   run=lambda: app.show_page(app.cleaner), words="quick clean temp cache cookies recycle bin cleaner"),
+              dict(label="Deep scan", sub="Cleanup · find clutter on your drives", icon="Junk",
+                   run=lambda: app.show_page(app.junk), words="deep scan junk duplicates installers leftovers large files")]
+    words = q.lower().split()
+    hits = [it for it in items if all(wd in it["words"] for wd in words)]
+    if q:
+        hits.sort(key=lambda it: not str(it["label"]).lower().startswith(q.lower()))    # stable: actions stay first
+    return hits[:8]
+
+
+class CommandPalette(tk.Frame):
+    """Ctrl+K anywhere: a search box that opens any page or runs an action (scan drivers,
+    check everything, switch theme...). Arrow keys pick, Enter runs, Esc closes."""
+
+    def __init__(self, app):
+        super().__init__(app, bd=0, highlightthickness=1)
+        self.app, self.px = app, app.px
+        px = self.px
+        self.field = tk.Frame(self, bd=0, highlightthickness=0)
+        self.field.pack(fill="x")
+        self.glyph = tk.Canvas(self.field, width=px(40), height=px(48), highlightthickness=0, bd=0)
+        self.glyph.pack(side="left")
+        self.var = tk.StringVar()
+        self.entry = tk.Entry(self.field, textvariable=self.var, bd=0, relief="flat", font=(FONT, 13))
+        self.entry.pack(side="left", fill="x", expand=True, pady=px(12))
+        self.hint = tk.Label(self.field, text="Esc to close", bd=0, font=(FONT, 9))
+        self.hint.pack(side="right", padx=(px(8), px(16)))
+        self.results = SearchResults(self, app, self._pick)
+        self.results.pack(fill="x", padx=px(6), pady=(0, px(6)))
+        self.var.trace_add("write", lambda *_a: self._changed())
+        e = self.entry
+        e.bind("<Down>", lambda _e: self.results.move(1) or "break")
+        e.bind("<Up>", lambda _e: self.results.move(-1) or "break")
+        e.bind("<Return>", lambda _e: self.results.pick() or "break")
+        e.bind("<Escape>", lambda _e: self.close() or "break")
+        e.bind("<FocusOut>", lambda _e: self.after(150, self._focus_check))
+        self._back = None
+
+    def is_open(self):
+        return bool(self.winfo_manager())
+
+    def toggle(self, _e=None):
+        self.close() if self.is_open() else self.open()
+        return "break"
+
+    def open(self):
+        app, px = self.app, self.px
+        c = app.c
+        try:
+            self._back = app.focus_get()
+        except (KeyError, tk.TclError):
+            self._back = None
+        self.configure(bg=c["surface"], highlightbackground=blend(c["surface"], c["accent"], 0.45),
+                       highlightcolor=blend(c["surface"], c["accent"], 0.45))
+        for w in (self.field, self.glyph):
+            w.configure(bg=c["surface"])
+        self.entry.configure(bg=c["surface"], fg=c["text"], insertbackground=c["text"])
+        self.hint.configure(bg=c["surface"], fg=c["muted"])
+        self.glyph.delete("all")
+        draw_status_glyph(self.glyph, "search", px(24), px(24), c["muted"], lambda n: px(n) * 0.8)
+        width = min(px(640), max(px(320), app.winfo_width() - px(120)))
+        self.place(in_=app, relx=0.5, y=px(70), anchor="n", width=width)
+        tk.Misc.lift(self)
+        self.var.set("")
+        self._changed()
+        self.entry.focus_set()
+
+    def close(self):
+        if not self.is_open():
+            return
+        self.place_forget()
+        try:
+            if self._back is not None and self._back.winfo_exists():
+                self._back.focus_set()
+        except tk.TclError:
+            pass
+
+    def _focus_check(self):
+        try:
+            f = self.app.focus_get()
+        except (KeyError, tk.TclError):
+            f = None
+        if f is None or not str(f).startswith(str(self)):
+            self.close()
+
+    def _changed(self):
+        items = palette_items(self.app, self.var.get().strip())
+        self.results.configure(height=self.results.height_for(len(items)))
+        self.update_idletasks()
+        self.results.show(items)
+
+    def _pick(self, item):
+        self.close()
+        item["run"]()
+
+
 class UserChip(tk.Canvas):
     """Who's signed in, like an account chip: a round avatar with initials, the name and the
     PC's name. compact=True shows the avatar only (a narrow window)."""
@@ -15277,6 +15419,9 @@ class App(tk.Tk):
         top.add(self.monitor_tab, text="Monitor")
         self.settings_tab = SettingsTab(self, top)
         top.add(self.settings_tab, text="Settings")
+        self.palette = CommandPalette(self)            # Ctrl+K from anywhere
+        self.bind_all("<Control-k>", self.palette.toggle)
+        self.bind_all("<Control-K>", self.palette.toggle)
         self.side_nav.refresh()
         self.foot_nav.refresh()
         self.seg_tabs.refresh()
