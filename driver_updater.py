@@ -2816,6 +2816,7 @@ def build_cleanup_plan(items, ticked, drive="C:\\"):
 # --------------------------------------------------------------------------
 CHECKED, UNCHECKED = "☑", "☐"
 APP_VERSION = "1.1.0"   # bump for every release; the GitHub release tag must match (v1.1.0)
+APP_WINDOW_TITLE = "Gene's Driver Updater"   # also how a second copy of the app finds this one
 FONT = "Segoe UI"       # body text  -> Manrope when available
 
 
@@ -3161,7 +3162,7 @@ def _clean_dash(d):
             key = {"pkg:VC++ Redistributable": "pkg:VC++"}.get(str(key), str(key))   # the page's old name
             res[key] = good
     out = {"res": res}
-    for key in ("upd_hist", "free_hist"):
+    for key in ("upd_hist", "free_hist", "health_hist"):
         hist = d.get(key)
         out[key] = [[float(x[0]), int(x[1])] for x in hist
                     if isinstance(x, (list, tuple)) and len(x) == 2 and when(x[0]) and count(x[1])][-20:] \
@@ -3201,6 +3202,8 @@ def load_settings():
         data["skip"] = {str(p)[:40]: {str(k)[:300]: str(v)[:60] for k, v in list(d.items())[:500]
                                       if isinstance(k, str) and isinstance(v, str)}
                         for p, d in list(skip.items())[:20] if isinstance(d, dict)}
+    if saved.get("check_plan") in CHECK_PLANS:
+        data["check_plan"] = saved["check_plan"]
     alerts = saved.get("alerts")
     if isinstance(alerts, dict):
         a = {}
@@ -13876,6 +13879,163 @@ class NotificationPanel(tk.Canvas):
         self._motion(e)
 
 
+def health_score(res, drives, alerts=0, now=None):
+    """PC health 0-100 from the saved check results, the drives and live alerts.
+    Returns (score or None when nothing was checked yet, [(points lost, why, page key)])."""
+    now = now or time.time()
+    if not res:
+        return None, []
+    lost = []
+
+    def take(pts, why, page):
+        if pts > 0:
+            lost.append((int(round(pts)), why, page))
+
+    def upd(keys):
+        return sum(res[k].get("updates", 0) for k in keys if k in res)
+
+    n = upd(["drivers"])
+    take(min(25, 6 * n), f"{n} driver update{'s' if n != 1 else ''} waiting", "drivers")
+    n = upd(["pkg:Programs"])
+    take(min(15, 2 * n), f"{n} program update{'s' if n != 1 else ''} waiting", "programs")
+    n = upd(DASH_RUNTIME_KEYS)
+    take(min(10, 2 * n), f"{n} runtime update{'s' if n != 1 else ''} waiting", "runtimes")
+    failed = sum(1 for r in res.values() if r.get("err"))
+    take(5 * failed, f"{failed} check{'s' if failed != 1 else ''} failed", "dashboard")
+    st = res.get("startup", {})
+    n = st.get("unverified", 0)
+    take(min(10, 3 * n), f"{n} startup app{'s' if n != 1 else ''} not verified", "startup")
+    if st.get("enabled", 0) > 15:
+        take(5, f"{st['enabled']} apps start with Windows", "startup")
+    b = res.get("cleaner", {}).get("bytes", 0)
+    take(10 if b >= 5 << 30 else 5 if b >= 1 << 30 else 0, f"{fmt_bytes(b)} of clutter", "cleaner")
+    full = [d for d in drives if d["pct"] >= 90 and not d.get("removable")]
+    take(min(25, sum(12 if d["pct"] >= 95 else 8 for d in full)),
+         f"{len(full)} drive{'s' if len(full) != 1 else ''} almost full", "cleaner")
+    take(min(15, 5 * alerts), f"{alerts} live alert{'s' if alerts != 1 else ''}", "monitor")
+    last = max((r.get("at", 0) for r in res.values()), default=0)
+    days = (now - last) / 86400
+    take(10 if days > 14 else 5 if days > 7 else 0, f"Last check {int(days)} days ago", "dashboard")
+    lost.sort(key=lambda x: -x[0])
+    return max(0, 100 - sum(p for p, _w, _k in lost)), lost
+
+
+def health_word(score):
+    return ("Not checked" if score is None else "Excellent" if score >= 90 else "Good" if score >= 75
+            else "Fair" if score >= 55 else "Needs care")
+
+
+class HealthRing(tk.Canvas):
+    """PC health score as a ring in the Dashboard header; click for what lowers it."""
+
+    def __init__(self, parent, app, command):
+        self.app, self.px = app, app.px
+        s = app.px(64)
+        super().__init__(parent, width=s, height=s, highlightthickness=0, bd=0, cursor="hand2")
+        self.score = None
+        self.bind("<Button-1>", lambda e: command(e))
+        self.bind("<Configure>", lambda _e: self.redraw())
+
+    def set(self, score):
+        if score != self.score:
+            self.score = score
+            self.redraw()
+
+    @aa_drawn
+    def redraw(self):
+        c = getattr(self.app, "c", None)
+        if not c:
+            return
+        px = self.px
+        self.delete("all")
+        self.configure(bg=c["surface"])
+        s = px(64)
+        wd = px(6)
+        r = s / 2 - wd / 2 - 1
+        cx = cy = s / 2
+        sc = self.score
+        col = c["muted"] if sc is None else c["good"] if sc >= 75 else c["warn"] if sc >= 55 else c["bad"]
+        self.create_oval(cx - r, cy - r, cx + r, cy + r, outline=blend(c["surface"], c["text"], 0.08), width=wd)
+        if sc:
+            ext = 359.9 * sc / 100
+            self.create_arc(cx - r, cy - r, cx + r, cy + r, start=90, extent=-ext, style="arc", outline=col, width=wd)
+            for ang in (90, 90 - ext):                       # round ends
+                a = math.radians(ang)
+                x, y = cx + r * math.cos(a), cy - r * math.sin(a)
+                self.create_oval(x - wd / 2, y - wd / 2, x + wd / 2, y + wd / 2, fill=col, outline="")
+        self.create_text(cx, cy - px(5), text="-" if sc is None else str(sc), fill=c["text"], font=(HEAD, 14, "bold"))
+        self.create_text(cx, cy + px(13), text="HEALTH", fill=c["muted"], font=(FONT, 6, "bold"))
+
+
+# ---- scheduled "Check everything" (a Task Scheduler task starts the app with --scheduled-check)
+CHECK_TASK = "Scheduled check"
+CHECK_ARG = "--scheduled-check"
+CHECK_PLANS = {                       # key: (menu label, short label, New-ScheduledTaskTrigger args)
+    "daily9": ("Every day at 9:00", "daily 9:00", "-Daily -At 09:00"),
+    "daily13": ("Every day at 13:00", "daily 13:00", "-Daily -At 13:00"),
+    "daily19": ("Every day at 19:00", "daily 19:00", "-Daily -At 19:00"),
+    "weekly": ("Every Monday at 9:00", "Mondays 9:00", "-Weekly -DaysOfWeek Monday -At 09:00"),
+}
+
+
+def self_launch_command():
+    """(program, arguments) that start this app again: the .exe, or pythonw + this script."""
+    if getattr(sys, "frozen", False):
+        return sys.executable, ""
+    exe = sys.executable
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return (pyw if os.path.isfile(pyw) else exe), subprocess.list2cmdline([os.path.abspath(__file__)])
+
+
+def check_schedule():
+    """The plan key of the scheduled check (read from the task), or None."""
+    try:
+        rc, out, _e = _powershell(
+            f"(Get-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName {_ps_quote(CHECK_TASK)}"
+            " -ErrorAction Stop).Description", timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"plan:(\w+)", out or "") if rc == 0 else None
+    return m.group(1) if m and m.group(1) in CHECK_PLANS else None
+
+
+def set_check_schedule(plan):
+    """Create/replace the scheduled check (plan from CHECK_PLANS) or remove it (None).
+    Returns (ok, message). Runs without admin rights, as the signed-in user."""
+    if plan is None:
+        try:
+            _powershell(f"Unregister-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName "
+                        f"{_ps_quote(CHECK_TASK)} -Confirm:$false -ErrorAction SilentlyContinue", timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, str(e)
+        return True, ""
+    exe, args = self_launch_command()
+    args = (args + " " + CHECK_ARG).strip()
+    script = (
+        "$ErrorActionPreference='Stop'; $u=\"$env:USERDOMAIN\\$env:USERNAME\";"
+        f" $a=New-ScheduledTaskAction -Execute {_ps_quote(exe)} -Argument {_ps_quote(args)};"
+        f" $t=New-ScheduledTaskTrigger {CHECK_PLANS[plan][2]};"
+        " $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited;"
+        " $s=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries"
+        " -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2);"
+        f" Register-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName {_ps_quote(CHECK_TASK)}"
+        f" -Description 'Check everything, set in PRO Driver Updater. plan:{plan}'"
+        " -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null")
+    try:
+        rc, out, err = _powershell(script, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return (True, "") if rc == 0 else (False, (err or out or "Task Scheduler refused")[:300])
+
+
+def app_window_open():
+    """Is a PRO Driver Updater window already open (another copy of the app)?"""
+    try:
+        return bool(ctypes.windll.user32.FindWindowW(None, APP_WINDOW_TITLE))
+    except Exception:
+        return False
+
+
 class BellButton(tk.Canvas):
     """Round bell with a red count badge (things that need attention)."""
 
@@ -14265,12 +14425,19 @@ class DashboardTab(ttk.Frame):
         right = ttk.Frame(hin, style="Card.TFrame")
         right.pack(side="right")
         self._head_right = right
+        self.ring = HealthRing(hin, app, self._health_menu)
+        self.ring.pack(side="left", padx=(0, px(16)))
         left = ttk.Frame(hin, style="Card.TFrame")
         left.pack(side="left", fill="x", expand=True)
         self.hello = ttk.Label(left, text=f"Hello {windows_display_name()}", style="DashHello.TLabel")
         self.hello.pack(anchor="w")
         self.last_lbl = ttk.Label(left, text="", style="CardMuted.TLabel", justify="left")
         self.last_lbl.pack(anchor="w", pady=(px(1), 0))
+        self.sched_lbl = ttk.Label(left, text="", style="CardLink.TLabel", cursor="hand2")
+        self.sched_lbl.pack(anchor="w", pady=(px(1), 0))
+        self.sched_lbl.bind("<Button-1>", self._schedule_menu)
+        self.plan = app.settings.get("check_plan")         # shown at once; confirmed from the task below
+        self.after(1500, self._read_plan)
         self.user = UserChip(right, app)
         self.user.pack(side="right")
         self.bell = BellButton(right, app, self.toggle_notifications)
@@ -14322,7 +14489,7 @@ class DashboardTab(ttk.Frame):
         self.line.on_click = lambda: self._open(app.monitor_tab)
         self.donut = DonutCard(grid, app)
         self.donut.grid(row=1, column=2, sticky="nsew", padx=(g, 0), pady=(g, 0))
-        self.cards = (self.mini_upd, self.mini_free, self.bar_upd, self.bar_drv, self.line, self.donut)
+        self.cards = (self.mini_upd, self.mini_free, self.bar_upd, self.bar_drv, self.line, self.donut, self.ring)
 
         self.bind("<Map>", lambda _e: self._on_visible(True), add="+")
         self.bind("<Unmap>", lambda _e: self._on_visible(False), add="+")
@@ -14413,7 +14580,7 @@ class DashboardTab(ttk.Frame):
         sw = px(250) if w >= px(900) else px(190)
         if int(float(self.search_cv.cget("width"))) != sw:
             self.search_cv.configure(width=sw)
-        room = w - self._head_right.winfo_reqwidth() - px(40)
+        room = w - self._head_right.winfo_reqwidth() - self.ring.winfo_reqwidth() - px(56)
         self.last_lbl.configure(wraplength=max(px(140), room))
 
     # ---- saved results -------------------------------------------------------------
@@ -14560,6 +14727,8 @@ class DashboardTab(ttk.Frame):
         n_att = len(attention) + (1 if full else 0) + len(self._live_alerts())
         last = self._last_check()
         self.bell.set_count(n_att)
+        self.ring.set(self.health(drives)[0])
+        self._show_plan()
         app.set_nav_badge(self, str(n_att) if n_att else ("✓" if last else None),
                           "warn" if n_att else "good")
 
@@ -14660,6 +14829,111 @@ class DashboardTab(ttk.Frame):
                          fmt=lambda v: f"{v:.0f}%")
         self.donut.set(used, free, len(drives), open_clean)
 
+    # ---- health score ----------------------------------------------------------------
+    def health(self, drives=None):
+        if drives is None:
+            try:
+                drives = list_drives()
+            except Exception:
+                drives = []
+        return health_score(self._res(), drives, len(self._live_alerts()))
+
+    def _health_menu(self, e):
+        app, c = self.app, self.app.c
+        score, lost = self.health()
+        m = tk.Menu(self, tearoff=0, bg=c["surface2"], fg=c["text"], activebackground=c["accent"],
+                    activeforeground=c["accent_text"], disabledforeground=c["muted"], bd=0, font=(FONT, 10))
+        if score is None:
+            m.add_command(label="Press Check everything to get a health score", command=self.check_all)
+        else:
+            m.add_command(label=f"PC health {score} / 100  ·  {health_word(score)}", state="disabled")
+            hist = [v for _t, v in app.settings.get("dash", {}).get("health_hist", [])]
+            if len(hist) >= 2 and hist[-1] != hist[-2]:
+                d = hist[-1] - hist[-2]
+                m.add_command(label=f"{'Up' if d > 0 else 'Down'} {abs(d)} since the check before", state="disabled")
+            m.add_separator()
+            pages = {"drivers": app.drivers_page, "startup": app.startup, "cleaner": app.cleaner,
+                     "monitor": app.monitor_tab, "dashboard": None,
+                     "programs": next((t for t in app.pkg_tabs if t.label == "Programs"), None),
+                     "runtimes": next((t for t in app.pkg_tabs if t.label != "Programs"), None)}
+            if not lost:
+                m.add_command(label="Nothing is lowering it - well done", state="disabled")
+            for pts, why, key in lost:
+                page = pages.get(key)
+                m.add_command(label=f"−{pts}   {why}",
+                              command=(lambda p=page: self._open(p)) if page is not None else self.check_all)
+        m.tk_popup(e.x_root, e.y_root)
+
+    # ---- scheduled check -------------------------------------------------------------
+    def _read_plan(self):
+        def work():
+            plan = check_schedule()
+            self.app.ui(lambda: self._plan_ready(plan))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _plan_ready(self, plan):
+        if plan != self.app.settings.get("check_plan"):
+            if plan:
+                self.app.settings["check_plan"] = plan
+            else:
+                self.app.settings.pop("check_plan", None)
+            save_settings(self.app.settings)
+        self.plan = plan
+        self._show_plan()
+
+    def _show_plan(self):
+        self.sched_lbl.configure(text=f"Automatic check: {CHECK_PLANS[self.plan][1]}  ▾" if self.plan
+                                 else "Automatic check: off  ▾")
+
+    def _schedule_menu(self, _e=None):
+        c = self.app.c
+        m = tk.Menu(self, tearoff=0, bg=c["surface2"], fg=c["text"], activebackground=c["accent"],
+                    activeforeground=c["accent_text"], disabledforeground=c["muted"], bd=0, font=(FONT, 10))
+        m.add_command(label="Run Check everything on its own and tell me what it finds:", state="disabled")
+        for key, (label, _short, _args) in CHECK_PLANS.items():
+            m.add_command(label=("✓  " if key == self.plan else "     ") + label, command=lambda k=key: self._set_plan(k))
+        m.add_separator()
+        m.add_command(label=("✓  " if not self.plan else "     ") + "Off", command=lambda: self._set_plan(None))
+        b = self.sched_lbl
+        m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    def _set_plan(self, plan):
+        if plan == self.plan:
+            return
+        self.sched_lbl.configure(text="Automatic check: saving…")
+
+        def work():
+            ok, msg = set_check_schedule(plan)
+            self.app.ui(lambda: self._plan_set(plan, ok, msg))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _plan_set(self, plan, ok, msg):
+        app = self.app
+        if ok:
+            self._plan_ready(plan)
+            app.log(f"Automatic check: {CHECK_PLANS[plan][0].lower()}." if plan else "Automatic check turned off.")
+            app.status.set(f"Check everything will run {CHECK_PLANS[plan][0].lower()}, even when the app is closed."
+                           if plan else "Automatic check turned off.")
+        else:
+            self._show_plan()
+            messagebox.showerror("Automatic check", f"Windows Task Scheduler didn't accept it:\n\n{msg}", parent=app)
+
+    def scheduled_finished(self):
+        """End of a check started by the scheduled task: say what it found in a Windows
+        notification; close again if nobody opened the window meanwhile."""
+        app = self.app
+        score, _lost = self.health()
+        _rows, attention = self._rows()
+        n = len(attention)
+        text = (f"{n} thing{'s' if n != 1 else ''} need{'s' if n == 1 else ''} your attention. " if n
+                else "Everything checked is up to date. ")
+        if score is not None:
+            text += f"PC health {score}/100 ({health_word(score)})."
+        windows_popup("PRO Driver Updater: check finished", text, "Warning" if n else "Info")
+        app.log("Automatic check finished: " + text)
+        if app.state() == "iconic":
+            app.after(3000, app.close_app)
+
     # ---- actions -------------------------------------------------------------------
     def review(self):
         rows, attention = self._rows()
@@ -14692,9 +14966,17 @@ class DashboardTab(ttk.Frame):
             self._steps, self._step_i = [], -1
             app._force_owner = None
             app._dash_hist_push()
+            score, _lost = self.health()
+            if score is not None:
+                hh = app.settings.setdefault("dash", {}).setdefault("health_hist", [])
+                hh.append([time.time(), score])
+                del hh[:-20]
             save_settings(app.settings)
             app.status.set("Check everything finished.")
             self.refresh()
+            if getattr(app, "scheduled_run", False):
+                app.scheduled_run = False
+                self.scheduled_finished()
             return
         self.refresh()
         name, fn = self._steps[self._step_i]
@@ -15766,7 +16048,7 @@ class _StatusRouter:
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Gene's Driver Updater")
+        self.title(APP_WINDOW_TITLE)
         try:                                    # every size: Windows picks the sharpest one
             self._app_icons = [tk.PhotoImage(data=APP_ICON_PNG[s]) for s in sorted(APP_ICON_PNG, reverse=True)]
             self.iconphoto(True, *self._app_icons)
@@ -15784,6 +16066,7 @@ class App(tk.Tk):
         self._error_seen = {}
         self.report_callback_exception = lambda t, v, tb: self.report_error("a click or timer", t, v, tb)
         self.protocol("WM_DELETE_WINDOW", self.close_app)
+        self.scheduled_run = False   # started by the automatic-check task (see main)
         self.busy = False
         self.updates = {}       # iid -> update dict
         self.selected = set()   # iids that are ticked
@@ -25103,7 +25386,10 @@ def main():
     install_crash_handlers()
     enable_dpi_awareness()
     load_embedded_fonts()
-    if not is_admin():
+    scheduled = CHECK_ARG in sys.argv[1:]       # started by the automatic-check task
+    if scheduled and app_window_open():
+        return                                   # the app is already open: leave it be
+    if not is_admin() and not scheduled:
         root = tk.Tk()
         root.withdraw()
         answer = messagebox.askyesno(
@@ -25118,7 +25404,12 @@ def main():
                 return
             messagebox.showerror("Error", "Could not relaunch as Administrator.")
     try:
-        App().mainloop()
+        app = App()
+        if scheduled:                            # quietly, in the taskbar; says what it found when done
+            app.scheduled_run = True
+            app.iconify()
+            app.after(4000, app.dashboard.check_all)
+        app.mainloop()
     except Exception:
         write_crash_log("start-up", traceback.format_exc())
         ctypes.windll.user32.MessageBoxW(
