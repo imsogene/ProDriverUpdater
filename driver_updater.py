@@ -39,6 +39,7 @@ import subprocess
 import webbrowser
 import urllib.request
 import urllib.error
+import typing
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from tkinter import font as tkfont
@@ -2804,6 +2805,622 @@ def blend(c1, c2, t):
     return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
 
 
+# --------------------------------------------------------------------------
+# Anti-aliased drawing. Tk's canvas draws every shape with hard, stair-stepped edges, so
+# the welcome cards' art (their banners, round badges and icons) is painted with GDI+,
+# which is built into Windows, into an image that sits on the canvas. Text stays on the
+# canvas. Shapes are recorded first and only painted when they differ from the last
+# frame, so a card that isn't moving costs nothing.
+# --------------------------------------------------------------------------
+
+class _GpPointF(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_float), ("Y", ctypes.c_float)]
+
+
+class _GpStartupInput(ctypes.Structure):
+    _fields_ = [("GdiplusVersion", ctypes.c_uint32), ("DebugEventCallback", ctypes.c_void_p),
+                ("SuppressBackgroundThread", ctypes.c_int), ("SuppressExternalCodecs", ctypes.c_int)]
+
+
+class _Gdip:
+    """The few GDI+ flat-API calls the painter needs (loaded on first use)."""
+    _api = None
+
+    @classmethod
+    def api(cls):
+        if cls._api is None:
+            cls._api = cls()
+        return cls._api
+
+    def __init__(self):
+        dll = ctypes.WinDLL("gdiplus")
+        VP, F, I = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
+        PVP, PPT = ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(_GpPointF)
+        U = ctypes.c_uint32
+        sigs = {
+            "GdiplusStartup": (ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(_GpStartupInput), VP),
+            "GdipCreateBitmapFromScan0": (I, I, I, I, VP, PVP),
+            "GdipGetImageGraphicsContext": (VP, PVP),
+            "GdipSetSmoothingMode": (VP, I),
+            "GdipSetPixelOffsetMode": (VP, I),
+            "GdipTranslateWorldTransform": (VP, F, F, I),
+            "GdipDeleteGraphics": (VP,),
+            "GdipDisposeImage": (VP,),
+            "GdipCreateSolidFill": (U, PVP),
+            "GdipCreateLineBrush": (PPT, PPT, U, U, I, PVP),
+            "GdipCreatePathGradientFromPath": (VP, PVP),
+            "GdipSetPathGradientCenterColor": (VP, U),
+            "GdipSetPathGradientSurroundColorsWithCount": (VP, ctypes.POINTER(U), ctypes.POINTER(I)),
+            "GdipSetPathGradientCenterPoint": (VP, PPT),
+            "GdipSetPathGradientFocusScales": (VP, F, F),
+            "GdipDeleteBrush": (VP,),
+            "GdipCreatePen1": (U, F, I, PVP),
+            "GdipSetPenLineCap197819": (VP, I, I, I),
+            "GdipSetPenLineJoin": (VP, I),
+            "GdipDeletePen": (VP,),
+            "GdipCreatePath": (I, PVP),
+            "GdipDeletePath": (VP,),
+            "GdipAddPathBezier": (VP, F, F, F, F, F, F, F, F),
+            "GdipAddPathLine": (VP, F, F, F, F),
+            "GdipAddPathLine2": (VP, PPT, I),
+            "GdipAddPathEllipse": (VP, F, F, F, F),
+            "GdipAddPathArc": (VP, F, F, F, F, F, F),
+            "GdipAddPathPie": (VP, F, F, F, F, F, F),
+            "GdipClosePathFigure": (VP,),
+            "GdipDrawImageRectI": (VP, VP, I, I, I, I),
+            "GdipSetInterpolationMode": (VP, I),
+            "GdipSetCompositingMode": (VP, I),
+            "GdipFillPath": (VP, VP, VP),
+            "GdipDrawPath": (VP, VP, VP),
+        }
+        for name, args in sigs.items():
+            f = getattr(dll, name)
+            f.argtypes, f.restype = list(args), ctypes.c_int
+            setattr(self, name if name == "GdiplusStartup" else name[4:], f)   # GdipFillPath -> FillPath
+        token = ctypes.c_size_t()
+        if self.GdiplusStartup(ctypes.byref(token), ctypes.byref(_GpStartupInput(1, None, 0, 0)), None) != 0:
+            raise OSError("GDI+ did not start")
+        self.token = token                         # kept for the life of the program
+
+    def __getattr__(self, name: str) -> "typing.Any":   # the calls above, set at run time
+        raise AttributeError(name)
+
+
+def _argb(colour, alpha=1.0):
+    """'#rrggbb' (+ opacity 0..1) as a GDI+ colour, with red and blue swapped: GDI+ stores
+    24-bit pixels blue first, so this way its pixels come out in the red-first order a PPM
+    image needs, with nothing to reorder afterwards (blending treats each channel alike)."""
+    a = max(0, min(255, int(round(alpha * 255))))
+    return (a << 24) | int(colour[5:7] + colour[3:5] + colour[1:3], 16)
+
+
+class AAPainter:
+    """Records shapes (in canvas coordinates) and paints them anti-aliased into a PNG.
+    Colours are '#rrggbb'; `alpha` makes a shape see-through (shadows)."""
+
+    def __init__(self):
+        self.ops = []
+
+    @classmethod
+    def joined(cls, *painters):
+        """One painter with the shapes of several, in order."""
+        p = cls()
+        for q in painters:
+            p.ops.extend(q.ops)
+        return p
+
+    # ---- recording --------------------------------------------------------------------------
+    def rrect(self, x0, y0, x1, y1, r, fill=None, outline=None, width=1.0, alpha=1.0, hole=None):
+        """A rounded rectangle with the same corners as round_rect(). hole=(x0, y0, x1, y1, r):
+        leave that rounded rectangle out (a shadow ring round a card, which is much cheaper
+        to paint than the shadow's whole area)."""
+        self.ops.append(("rrect", x0, y0, x1, y1, r, fill, outline, width, alpha, hole))
+
+    def vgrad(self, x0, y0, x1, y1, r, top, bot, vee=None):
+        """A rounded rectangle filled top-to-bottom from `top` to `bot`. vee=(yv, yb, mx):
+        its bottom is a V instead (the sides end at yv, the point is at (mx, yb))."""
+        self.ops.append(("vgrad", x0, y0, x1, y1, r, top, bot, vee))
+
+    def oval(self, x0, y0, x1, y1, fill=None, outline=None, width=1.0, alpha=1.0, hole=None, smooth=True):
+        """An ellipse; hole=(x0, y0, x1, y1): leave that ellipse out (a ring). smooth=False:
+        hard edges, much quicker; for edges between colours too alike for any step to show
+        (the steps of a soft glow)."""
+        self.ops.append(("oval", x0, y0, x1, y1, fill, outline, width, alpha, hole, smooth))
+
+    def radial(self, cx, cy, r, outer, inner, fx, fy, core):
+        """A disc shading from `outer` at its rim to `inner` round (fx, fy); the middle
+        `core` share of it is solid `inner` (a lit ball)."""
+        self.ops.append(("radial", cx, cy, r, outer, inner, fx, fy, core))
+
+    def rrect_radial(self, x0, y0, x1, y1, r, outer, inner, fx, fy, core):
+        """radial() for a rounded rectangle (round_rect's corners): a lit tile."""
+        self.ops.append(("rradial", x0, y0, x1, y1, r, outer, inner, fx, fy, core))
+
+    def ball(self, cx, cy, r, outer, inner, fx, fy, core):
+        """radial() for a disc that is painted again and again with the same look (an
+        animated orb): its picture is made once and then just stamped, which is far quicker
+        than shading it afresh every frame. Sizes and offsets are rounded to 1/4 pixel."""
+        q = lambda v: round(v * 4) / 4                                 # noqa: E731
+        self.ops.append(("ball", q(cx), q(cy), q(r), outer, inner, q(fx - cx), q(fy - cy), core))
+
+    _balls = {}                                                        # look -> (bitmap, buffer, w, h)
+
+    @classmethod
+    def _ball_bitmap(cls, gp, cx, cy, r, outer, inner, dfx, dfy, core):
+        """A see-through bitmap of the shaded disc, its top-left at whole pixel (ix, iy)."""
+        ix, iy = int(math.floor(cx - r)) - 1, int(math.floor(cy - r)) - 1
+        key = (cx - ix, cy - iy, r, outer, inner, dfx, dfy, core)      # the look, wherever it is
+        hit = cls._balls.get(key)
+        if hit is None:
+            if len(cls._balls) >= 12:                                  # a few sizes while it breathes
+                for bmp, _buf, _w, _h in cls._balls.values():
+                    gp.DisposeImage(bmp)
+                cls._balls.clear()
+            w = h = int(math.ceil(2 * r)) + 3
+            buf = (ctypes.c_ubyte * (w * h * 4))()                     # transparent
+            bmp, g = ctypes.c_void_p(), ctypes.c_void_p()
+            gp.CreateBitmapFromScan0(w, h, w * 4, 0x000E200B, buf, ctypes.byref(bmp))   # premultiplied ARGB
+            gp.GetImageGraphicsContext(bmp, ctypes.byref(g))
+            gp.SetSmoothingMode(g, 4)
+            gp.SetPixelOffsetMode(g, 4)
+            lx, ly = key[0], key[1]
+            AAPainter()._paint(gp, g, ("radial", lx, ly, r, outer, inner, lx + dfx, ly + dfy, core))
+            gp.DeleteGraphics(g)
+            hit = cls._balls[key] = (bmp, buf, w, h)
+        return hit, ix, iy
+
+    def arc(self, x0, y0, x1, y1, start, extent, colour, width, cap="round"):
+        """Like create_arc(style='arc'): degrees, anticlockwise from 3 o'clock."""
+        self.ops.append(("arc", x0, y0, x1, y1, start, extent, colour, width, cap))
+
+    def pie(self, x0, y0, x1, y1, start, extent, fill=None, outline=None, width=1.0, chord=False):
+        """Like create_arc(style='pieslice' or 'chord')."""
+        self.ops.append(("pie", x0, y0, x1, y1, start, extent, fill, outline, width, chord))
+
+    def line(self, pts, colour, width, round_ends=True, cap=None):
+        """A polyline with round joins. cap: 'round', 'butt' or 'projecting' (else round_ends)."""
+        self.ops.append(("line", tuple(pts), colour, width, cap or ("round" if round_ends else "butt")))
+
+    def poly(self, pts, fill=None, outline=None, width=1.0, smooth=False):
+        """A filled polygon; smooth=True rounds it like create_polygon(smooth=True)."""
+        self.ops.append(("poly", tuple(pts), fill, outline, width, smooth))
+
+    # ---- painting ---------------------------------------------------------------------------
+    @staticmethod
+    def _spline(gp, path, pts):
+        """Tk's closed smooth curve: a quadratic Bezier through the middle of every edge,
+        pulled towards each corner point (added as cubics, which is exact)."""
+        P = [(pts[i], pts[i + 1]) for i in range(0, len(pts), 2)]
+        n = len(P)
+        for i in range(n):
+            (ax, ay), (cx, cy), (bx, by) = P[i - 1], P[i], P[(i + 1) % n]
+            sx, sy, ex, ey = (ax + cx) / 2, (ay + cy) / 2, (cx + bx) / 2, (cy + by) / 2
+            gp.AddPathBezier(path, sx, sy, sx + (cx - sx) * 2 / 3, sy + (cy - sy) * 2 / 3,
+                             ex + (cx - ex) * 2 / 3, ey + (cy - ey) * 2 / 3, ex, ey)
+        gp.ClosePathFigure(path)
+
+    @classmethod
+    def _rrect_path(cls, gp, path, x0, y0, x1, y1, r, vee=None):
+        r = max(0.0, min(r, (x1 - x0) / 2, (y1 - y0) / 2))
+        if vee is None:
+            cls._spline(gp, path, [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+                                   x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0])
+            return
+        yv, yb, mx = vee
+        q = r / 2                                  # round_rect's corners are this deep
+        k = 2 / 3
+        gp.AddPathBezier(path, x0, y0 + q, x0, y0 + q - q * k, x0 + q - q * k, y0, x0 + q, y0)
+        gp.AddPathLine(path, x0 + q, y0, x1 - q, y0)
+        gp.AddPathBezier(path, x1 - q, y0, x1 - q + q * k, y0, x1, y0 + q - q * k, x1, y0 + q)
+        pts = (_GpPointF * 4)(_GpPointF(x1, y0 + q), _GpPointF(x1, yv), _GpPointF(mx, yb), _GpPointF(x0, yv))
+        gp.AddPathLine2(path, pts, 4)
+        gp.ClosePathFigure(path)
+
+    def render(self, w, h, ox, oy, bg):
+        """The recorded shapes over a solid `bg`, as PPM bytes for a Tk PhotoImage; the
+        image's top-left is canvas point (ox, oy). (PPM rather than PNG with see-through
+        pixels: Tk reads it about four times faster, which keeps the animations smooth.)"""
+        gp = _Gdip.api()
+        # The PPM file is built in place: its header, then the pixels, which GDI+ paints
+        # straight into it (in red-first order, see _argb), starting from a solid `bg`.
+        head = b"P6\n%d %d\n255\n" % (w, h)
+        buf = (ctypes.c_ubyte * (len(head) + w * h * 3)).from_buffer_copy(head + bytes.fromhex(bg[1:7]) * (w * h))
+        bmp, g = ctypes.c_void_p(), ctypes.c_void_p()
+        # 24bpp: opaque, so nothing to strip, and the least to copy. Its rows must be a
+        # multiple of 4 bytes, which AAImage ensures (w is a multiple of 4).
+        gp.CreateBitmapFromScan0(w, h, w * 3, 0x00021808, ctypes.addressof(buf) + len(head), ctypes.byref(bmp))
+        try:
+            gp.GetImageGraphicsContext(bmp, ctypes.byref(g))
+            gp.SetSmoothingMode(g, 4)                                  # anti-aliased
+            gp.SetPixelOffsetMode(g, 4)                                # pixel centres at +0.5, as in Tk
+            gp.TranslateWorldTransform(g, -ox, -oy, 0)
+            for op in self.ops:
+                self._paint(gp, g, op)
+        finally:
+            if g:
+                gp.DeleteGraphics(g)
+            if bmp:
+                gp.DisposeImage(bmp)
+        return bytes(buf)
+
+    @staticmethod
+    def _brush(gp, colour, alpha=1.0):
+        b = ctypes.c_void_p()
+        gp.CreateSolidFill(_argb(colour, alpha), ctypes.byref(b))
+        return b
+
+    _CAPS = {"butt": 0, "projecting": 1, "round": 2}                   # GDI+ LineCap: flat, square, round
+
+    @classmethod
+    def _pen(cls, gp, colour, width, round_ends=True, alpha=1.0, cap=None):
+        p = ctypes.c_void_p()
+        gp.CreatePen1(_argb(colour, alpha), max(0.5, float(width)), 0, ctypes.byref(p))
+        k = cls._CAPS.get(cap or ("round" if round_ends else "butt"), 2)
+        if k:
+            gp.SetPenLineCap197819(p, k, k, k)
+        gp.SetPenLineJoin(p, 2)                                        # round joins
+        return p
+
+    def bounds(self):
+        """(x0, y0, x1, y1) that every recorded shape fits in (with room for strokes and
+        anti-aliasing), or None when nothing is recorded."""
+        xs, ys = [], []
+        for op in self.ops:
+            kind = op[0]
+            if kind in ("line", "poly"):
+                pts, pad = op[1], (op[3] if kind == "line" else op[4]) / 2 + 2
+                xs += [min(pts[0::2]) - pad, max(pts[0::2]) + pad]
+                ys += [min(pts[1::2]) - pad, max(pts[1::2]) + pad]
+            elif kind in ("radial", "ball"):
+                _, cx, cy, r = op[:4]
+                xs += [cx - r - 2, cx + r + 2]
+                ys += [cy - r - 2, cy + r + 2]
+            elif kind == "rradial":
+                xs += [op[1] - 2, op[3] + 2]
+                ys += [op[2] - 2, op[4] + 2]
+            else:                                                      # box first, then a stroke width
+                at = {"rrect": 8, "oval": 7, "arc": 8, "pie": 9}.get(kind)    # where its stroke width is
+                pad = 2 + (op[at] / 2 if at else 0)
+                xs += [min(op[1], op[3]) - pad, max(op[1], op[3]) + pad]
+                ys += [min(op[2], op[4]) - pad, max(op[2], op[4]) + pad]
+        return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+    def _fill_stroke(self, gp, g, path, fill, outline, width, alpha=1.0):
+        if fill:
+            b = self._brush(gp, fill, alpha)
+            gp.FillPath(g, b, path)
+            gp.DeleteBrush(b)
+        if outline:
+            p = self._pen(gp, outline, width, alpha=alpha)
+            gp.DrawPath(g, p, path)
+            gp.DeletePen(p)
+
+    def _paint(self, gp, g, op):
+        kind = op[0]
+        path = ctypes.c_void_p()
+        gp.CreatePath(0, ctypes.byref(path))
+        try:
+            if kind == "rrect":
+                _, x0, y0, x1, y1, r, fill, outline, width, alpha, hole = op
+                self._rrect_path(gp, path, x0, y0, x1, y1, r)
+                if hole:                                               # even-odd fill: a ring
+                    self._rrect_path(gp, path, *hole)
+                self._fill_stroke(gp, g, path, fill, outline, width, alpha)
+            elif kind == "vgrad":
+                _, x0, y0, x1, y1, r, top, bot, vee = op
+                self._rrect_path(gp, path, x0, y0, x1, y1, r, vee)
+                yend = vee[1] if vee else y1
+                b = ctypes.c_void_p()
+                gp.CreateLineBrush(ctypes.byref(_GpPointF(x0, y0 - 0.5)), ctypes.byref(_GpPointF(x0, yend + 0.5)),
+                                   _argb(top), _argb(bot), 3, ctypes.byref(b))
+                gp.FillPath(g, b, path)
+                gp.DeleteBrush(b)
+            elif kind == "oval":
+                _, x0, y0, x1, y1, fill, outline, width, alpha, hole, smooth = op
+                gp.AddPathEllipse(path, x0, y0, x1 - x0, y1 - y0)
+                if hole:                                               # even-odd fill: a ring
+                    gp.AddPathEllipse(path, hole[0], hole[1], hole[2] - hole[0], hole[3] - hole[1])
+                if not smooth:
+                    gp.SetSmoothingMode(g, 3)                          # none
+                self._fill_stroke(gp, g, path, fill, outline, width, alpha)
+                if not smooth:
+                    gp.SetSmoothingMode(g, 4)
+            elif kind == "ball":
+                (bmp, _buf, w, h), ix, iy = self._ball_bitmap(gp, *op[1:])
+                gp.SetInterpolationMode(g, 5)                          # nearest: a 1:1 copy, no blur
+                gp.DrawImageRectI(g, bmp, ix, iy, w, h)
+                gp.SetInterpolationMode(g, 0)
+            elif kind in ("radial", "rradial"):
+                if kind == "radial":
+                    _, cx, cy, r, outer, inner, fx, fy, core = op
+                    gp.AddPathEllipse(path, cx - r, cy - r, 2 * r, 2 * r)
+                else:
+                    _, x0, y0, x1, y1, r, outer, inner, fx, fy, core = op
+                    self._rrect_path(gp, path, x0, y0, x1, y1, r)
+                b = self._brush(gp, outer)                             # a solid rim under the
+                gp.FillPath(g, b, path)                                # gradient's own soft edge
+                gp.DeleteBrush(b)
+                b = ctypes.c_void_p()
+                gp.CreatePathGradientFromPath(path, ctypes.byref(b))
+                gp.SetPathGradientCenterColor(b, _argb(inner))
+                cols, n = (ctypes.c_uint32 * 1)(_argb(outer)), ctypes.c_int(1)
+                gp.SetPathGradientSurroundColorsWithCount(b, cols, ctypes.byref(n))
+                gp.SetPathGradientCenterPoint(b, ctypes.byref(_GpPointF(fx, fy)))
+                gp.SetPathGradientFocusScales(b, core, core)
+                gp.FillPath(g, b, path)
+                gp.DeleteBrush(b)
+            elif kind == "arc":
+                _, x0, y0, x1, y1, start, extent, colour, width, cap = op
+                gp.AddPathArc(path, x0, y0, x1 - x0, y1 - y0, -start, -extent)   # GDI+ turns clockwise
+                p = self._pen(gp, colour, width, cap=cap)
+                gp.DrawPath(g, p, path)
+                gp.DeletePen(p)
+            elif kind == "pie":
+                _, x0, y0, x1, y1, start, extent, fill, outline, width, chord = op
+                if chord:
+                    gp.AddPathArc(path, x0, y0, x1 - x0, y1 - y0, -start, -extent)
+                    gp.ClosePathFigure(path)
+                else:
+                    gp.AddPathPie(path, x0, y0, x1 - x0, y1 - y0, -start, -extent)
+                self._fill_stroke(gp, g, path, fill, outline, width)
+            elif kind == "line":
+                _, pts, colour, width, cap = op
+                n = len(pts) // 2
+                arr = (_GpPointF * n)(*[_GpPointF(pts[2 * k], pts[2 * k + 1]) for k in range(n)])
+                gp.AddPathLine2(path, arr, n)
+                p = self._pen(gp, colour, width, cap=cap)
+                gp.DrawPath(g, p, path)
+                gp.DeletePen(p)
+            elif kind == "poly":
+                _, pts, fill, outline, width, smooth = op
+                if smooth:
+                    self._spline(gp, path, list(pts))
+                else:
+                    n = len(pts) // 2
+                    arr = (_GpPointF * n)(*[_GpPointF(pts[2 * k], pts[2 * k + 1]) for k in range(n)])
+                    gp.AddPathLine2(path, arr, n)
+                    gp.ClosePathFigure(path)
+                self._fill_stroke(gp, g, path, fill, outline, width)
+        finally:
+            gp.DeletePath(path)
+
+
+class AAImage:
+    """One anti-aliased picture on a canvas: show() paints a painter's shapes into it,
+    re-using the last image when nothing has changed."""
+
+    def __init__(self, canvas):
+        self.cv = canvas
+        self.photo = None
+        self.key = None
+
+    @staticmethod
+    def _key(painter, x0, y0, x1, y1, bg):
+        ox, oy = int(math.floor(x0)), int(math.floor(y0))
+        w, h = max(1, int(math.ceil(x1)) - ox), max(1, int(math.ceil(y1)) - oy)
+        w = (w + 3) // 4 * 4                    # whole 4-byte pixel rows for GDI+ (see render)
+        return (ox, oy, w, h, bg, painter.ops)
+
+    def stale(self, painter, x0, y0, x1, y1, bg):
+        """True if show() with these would have to paint the picture again."""
+        return self.photo is None or self._key(painter, x0, y0, x1, y1, bg) != self.key
+
+    def forget(self):
+        """Paint it afresh next time it is shown."""
+        self.key = None
+
+    def show(self, painter, x0, y0, x1, y1, bg, extra=None, lower=True):
+        """Paint the shapes within canvas box (x0, y0)-(x1, y1) over `bg`, beneath every
+        other item on the canvas (so text drawn earlier or later stays on top), or with
+        lower=False above everything drawn so far. `extra`: shapes painted on top only
+        when the picture is painted afresh anyway."""
+        key = self._key(painter, x0, y0, x1, y1, bg)
+        ox, oy, w, h = key[:4]
+        if key != self.key or self.photo is None:
+            data = (AAPainter.joined(painter, extra) if extra else painter).render(w, h, ox, oy, bg)
+            if self.photo is None:
+                self.photo = tk.PhotoImage(master=self.cv, format="ppm", data=data)
+            else:
+                if (self.photo.width(), self.photo.height()) != (w, h):
+                    self.photo.configure(width=w, height=h)
+                # 'put' replaces the pixels in place: much quicker than configure(data=...)
+                self.cv.tk.call(self.photo.name, "put", data, "-format", "ppm")
+            self.key = key
+        item = self.cv.create_image(ox, oy, image=self.photo, anchor="nw")
+        if lower:
+            self.cv.tag_lower(item)             # (a new item is already on top otherwise)
+        return item
+
+
+
+_TK_COLOURS = {}
+
+
+def _hex_colour(widget, colour):
+    """A Tk colour ('#rgb', '#rrggbb' or a name like 'white') as '#rrggbb'; None for ''."""
+    if not colour:
+        return None
+    if colour[0] == "#" and len(colour) == 7:
+        return colour.lower()
+    hexed = _TK_COLOURS.get(colour)
+    if hexed is None:
+        r, g, b = widget.winfo_rgb(colour)
+        hexed = _TK_COLOURS[colour] = "#%02x%02x%02x" % (r >> 8, g >> 8, b >> 8)
+    return hexed
+
+
+def _flat_coords(args):
+    out = []
+    for a in args:
+        if isinstance(a, (list, tuple)):
+            out.extend(_flat_coords(a))
+        else:
+            out.append(float(a))
+    return out
+
+
+class AALayer:
+    """Anti-aliased drawing for a canvas's existing drawing code:
+
+        with AALayer(canvas, image):
+            ...code that calls canvas.create_oval / create_polygon / create_line /
+               create_arc / create_rectangle (directly or through helpers like round_rect)...
+
+    Inside the block those calls are recorded (with Tk's own defaults, e.g. an oval's black
+    outline) and, at the end, painted smoothly into `image` (an AAImage) under every other
+    item on the canvas. Text and images are untouched, so they stay crisp and on top.
+    Options it can't reproduce (dashes, arrows, stipples, hidden items, smooth lines) fall
+    back to the canvas's own item, so nothing is ever lost. Shapes give back item id 0, so
+    code inside must not bind, move or measure them (hit areas are kept by hand instead)."""
+
+    NAMES = ("create_oval", "create_rectangle", "create_polygon", "create_line", "create_arc")
+    _UNSUPPORTED = ("dash", "arrow", "stipple", "outlinestipple", "dashoffset", "activefill",
+                    "activeoutline", "activewidth")
+
+    def __init__(self, canvas, image, bg=None, box=None, on_top=False):
+        """on_top: put the picture above everything drawn so far (e.g. a tooltip box over
+        earlier text), instead of under everything. Layers can be nested."""
+        self.cv, self.img, self.bg, self.box, self.on_top = canvas, image, bg, box, on_top
+        self.p = AAPainter()
+        self._outer = {}
+
+    def __enter__(self):
+        d = self.cv.__dict__
+        self._outer = {n: d[n] for n in self.NAMES if n in d}   # an enclosing layer's stand-ins
+        for name in self.NAMES:
+            setattr(self.cv, name, getattr(self, "_" + name))
+        return self.p
+
+    def __exit__(self, kind, _value, _tb):
+        for name in self.NAMES:
+            try:
+                delattr(self.cv, name)          # the class's own methods again...
+            except AttributeError:
+                pass
+        for name, fn in self._outer.items():   # ...or the enclosing layer's
+            setattr(self.cv, name, fn)
+        if kind is None:
+            self.flush()
+        return False
+
+    def flush(self):
+        b = self.box or self.p.bounds()
+        if b is None:
+            return
+        cv = self.cv
+        w = cv.winfo_width() if cv.winfo_width() > 1 else cv.winfo_reqwidth()
+        h = cv.winfo_height() if cv.winfo_height() > 1 else cv.winfo_reqheight()
+        vx, vy = cv.canvasx(0), cv.canvasy(0)    # the visible part, in canvas coordinates (scrolled)
+        x0, y0, x1, y1 = max(vx, b[0]), max(vy, b[1]), min(vx + w, b[2]), min(vy + h, b[3])
+        if x1 - x0 >= 1 and y1 - y0 >= 1:
+            self.img.show(self.p, x0, y0, x1, y1, _hex_colour(cv, self.bg or cv.cget("bg")), lower=not self.on_top)
+
+    # ---- stand-ins for the canvas's own calls -------------------------------------------------
+    def _native(self, name, args, kw):
+        return getattr(type(self.cv), name)(self.cv, *args, **kw)
+
+    def _plain(self, name, args, kw):
+        """True if these options can be painted here (else the canvas draws it itself).
+        Tagged shapes stay real canvas items: code may bind clicks to them or move them."""
+        if kw.get("state") == "hidden" or kw.get("tags") or kw.get("tag"):
+            return False
+        return not any(kw.get(k) for k in self._UNSUPPORTED)
+
+    def _col(self, colour):
+        return _hex_colour(self.cv, colour)
+
+    def _create_oval(self, *args, **kw):
+        if not self._plain("create_oval", args, kw):
+            return self._native("create_oval", args, kw)
+        x0, y0, x1, y1 = _flat_coords(args)[:4]
+        self.p.oval(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), fill=self._col(kw.get("fill", "")),
+                    outline=self._col(kw.get("outline", "black")), width=float(kw.get("width", 1)))
+        return 0
+
+    def _create_rectangle(self, *args, **kw):
+        if not self._plain("create_rectangle", args, kw):
+            return self._native("create_rectangle", args, kw)
+        x0, y0, x1, y1 = _flat_coords(args)[:4]
+        fill, outline = self._col(kw.get("fill", "")), self._col(kw.get("outline", "black"))
+        width = float(kw.get("width", 1))
+        if fill:                                # whole pixels, so its edges are crisp as in Tk
+            self.p.poly((x0, y0, x1, y0, x1, y1, x0, y1), fill=fill)
+        if outline:                             # an odd-width outline on whole pixels too
+            o = 0.5 if int(round(width)) % 2 else 0.0
+            self.p.poly((x0 + o, y0 + o, x1 - o, y0 + o, x1 - o, y1 - o, x0 + o, y1 - o),
+                        outline=outline, width=width)
+        return 0
+
+    def _create_polygon(self, *args, **kw):
+        if not self._plain("create_polygon", args, kw):
+            return self._native("create_polygon", args, kw)
+        pts = _flat_coords(args)
+        if len(pts) >= 4 and pts[:2] == pts[-2:]:
+            pts = pts[:-2]                      # Tk closes it anyway
+        if len(pts) < 6:
+            return 0
+        self.p.poly(pts, fill=self._col(kw.get("fill", "black")), outline=self._col(kw.get("outline", "")),
+                    width=float(kw.get("width", 1)), smooth=bool(kw.get("smooth", False)))
+        return 0
+
+    @staticmethod
+    def _crisp(pts, width):
+        """A straight (level or upright) line of odd width moved half a pixel, onto whole
+        pixels as Tk draws it; otherwise anti-aliasing would smear a 1 px divider over two."""
+        if int(round(width)) % 2 == 0:
+            return pts
+        xs, ys = pts[0::2], pts[1::2]
+        if len(set(ys)) == 1:
+            return [v + 0.5 if i % 2 else v for i, v in enumerate(pts)]
+        if len(set(xs)) == 1:
+            return [v + 0.5 if i % 2 == 0 else v for i, v in enumerate(pts)]
+        return pts
+
+    def _create_line(self, *args, **kw):
+        if not self._plain("create_line", args, kw) or kw.get("smooth"):
+            return self._native("create_line", args, kw)
+        pts = _flat_coords(args)
+        colour = self._col(kw.get("fill", "black"))
+        width = float(kw.get("width", 1))
+        if len(pts) >= 4 and colour:
+            self.p.line(self._crisp(pts, width), colour, width, cap=kw.get("capstyle", "butt"))
+        return 0
+
+    def _create_arc(self, *args, **kw):
+        if not self._plain("create_arc", args, kw):
+            return self._native("create_arc", args, kw)
+        x0, y0, x1, y1 = _flat_coords(args)[:4]
+        box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        start, extent = float(kw.get("start", 0)), float(kw.get("extent", 90))
+        style, width = kw.get("style", "pieslice"), float(kw.get("width", 1))
+        outline = self._col(kw.get("outline", "black"))
+        if style == "arc":
+            if outline:
+                self.p.arc(*box, start, extent, outline, width, cap="butt")
+        else:
+            self.p.pie(*box, start, extent, fill=self._col(kw.get("fill", "")), outline=outline,
+                       width=width, chord=style == "chord")
+        return 0
+
+
+def aa_drawn(method):
+    """Decorator for a canvas's drawing method: the shapes it draws are anti-aliased (see
+    AALayer), in one picture per canvas. Inside another anti-aliased drawing of the same
+    canvas it just runs (its shapes join that one)."""
+    import functools
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kw):
+        if "create_oval" in self.__dict__:      # already inside a layer on this canvas
+            return method(self, *args, **kw)
+        img = self.__dict__.get("_aa_image")
+        if img is None:
+            img = self._aa_image = AAImage(self)
+        with AALayer(self, img):
+            return method(self, *args, **kw)
+    return wrapper
+
+
 def paint_capsule(img, thickness, fg, bg):
     """Draw an anti-aliased vertical pill (a scrollbar thumb) centred in a PhotoImage,
     over a solid background colour. Used for the 9-slice scrollbar thumb images."""
@@ -2830,8 +3447,9 @@ class ModernProgress(tk.Canvas):
     (green on success, red on failure); finish(None) empties it (cancelled).
     """
 
-    TICK_MS = 20
-    CREEP = 0.0016   # share of the remaining gap closed per tick (about a 12 s time constant)
+    TICK_MS = 16     # ~60 fps; the motion below is scaled by real time, so its speed doesn't change
+    STEP_S = 0.020   # the rates below are per 20 ms (the bar's original tick)
+    CREEP = 0.0016   # share of the remaining gap closed per 20 ms (about a 12 s time constant)
 
     def __init__(self, parent, height=12, thick=8, on_percent=None):
         super().__init__(parent, height=height, highlightthickness=0, bd=0)
@@ -2889,24 +3507,31 @@ class ModernProgress(tk.Canvas):
     # ---- animation ---------------------------------------------------------
     def _kick(self):
         if self._job is None:
+            self._t0 = self._last = time.perf_counter()
             self._job = self.after(self.TICK_MS, self._tick)
 
     def _tick(self):
         self._job = None
+        now = time.perf_counter()
+        k = min(5.0, max(0.0, now - self._last) / self.STEP_S)     # how many 20 ms steps passed
+        self._last = now
+
+        def ease(rate):                     # 'close this share per step', over k steps
+            return 1.0 - (1.0 - rate) ** k
         if self.finishing:
             self.target = 1.0
-            self.value += max((1.0 - self.value) * 0.22, 0.012)
+            self.value += max((1.0 - self.value) * ease(0.22), 0.012 * k)
             if self.value >= 0.999:
                 self.value = 1.0
                 self.running = self.finishing = False
         elif self.running:
-            self.target += (self.cap - self.target) * self.CREEP * self.speed
-            self.value += (self.target - self.value) * 0.18
-            self.phase = (self.phase + 0.011) % 1.0
+            self.target += (self.cap - self.target) * ease(min(1.0, self.CREEP * self.speed))
+            self.value += (self.target - self.value) * ease(0.18)
+            self.phase = (self.phase + 0.011 * k) % 1.0
         self._report()
         self._draw()
         if self.running or self.finishing:
-            self._job = self.after(self.TICK_MS, self._tick)
+            self._job = self.after(frame_delay(self._t0, self.TICK_MS), self._tick)
 
     def _report(self):
         if self.running or self.finishing or self.result is not None:
@@ -2918,6 +3543,7 @@ class ModernProgress(tk.Canvas):
             if self.on_percent:
                 self.on_percent(text)
 
+    @aa_drawn
     def _draw(self):
         self.delete("all")
         w, H = self.winfo_width(), int(self.cget("height"))
@@ -3565,6 +4191,7 @@ class SideNav(tk.Canvas):
         elif row[2] + pad > top + h:
             self.yview_moveto(min(self._overflow(), row[2] + pad - h) / self.content_h)
 
+    @aa_drawn
     def _draw(self):
         self.delete("all")
         c, px = self.c, self.px
@@ -3939,6 +4566,7 @@ class WindowControls(tk.Canvas):
     def _click(self, e):
         (self.app.minimize, self.app.toggle_maximize, self.app.close_app)[self._which(e.x)]()
 
+    @aa_drawn
     def _draw(self):
         self.delete("all")
         if not self.c:
@@ -4436,7 +5064,7 @@ class JunkList(tk.Canvas):
         self.mode = "loading"
         self.rebuild()
         if self._job is None and windows_animations_on():
-            self._job = self.after(40, self._tick)
+            self._job = start_pulse(self)
 
     def show_items(self):
         self.mode = "rows"
@@ -4446,9 +5074,9 @@ class JunkList(tk.Canvas):
         self._job = None
         if self.mode != "loading":
             return
-        self.phase += 14
+        self.phase += pulse_step(self, 350)
         self._draw()
-        self._job = self.after(40, self._tick)
+        self._job = next_pulse(self)
 
     def _detail_h(self, it, w):
         lines = max(1, math.ceil(self.f_sub.measure(self._why(it)) / max(50, w - self.px(130))))
@@ -6079,6 +6707,7 @@ class UpdaterLogo(tk.Canvas):
             self.mood = mood
             self.redraw()
 
+    @aa_drawn
     def redraw(self):
         c = getattr(self.app, "c", None)
         if not c:
@@ -7376,7 +8005,7 @@ class ScanOrb(tk.Canvas):
       animations off it shows each stage without motion.
     A page plugs in through the hook methods below (CleanerScanOrb, DriverScanOrb)."""
 
-    FRAME_MS, IDLE_MS = 25, 40
+    FRAME_MS = 16                  # ~60 fps (paced on a fixed timeline, see frame_delay)
     MIN_SCAN_S = 2.6               # the scan animation never ends sooner than this
     FINISH_S = 1.6                 # how long the result shows before the screen lifts
     START_LABEL = "SCAN"
@@ -7450,6 +8079,10 @@ class ScanOrb(tk.Canvas):
         self.f_small = tkfont.Font(root=self, family=FONT, size=10)
         self.f_chip = tkfont.Font(root=self, family=HEAD, size=9, weight="bold")
         self.f_size = tkfont.Font(root=self, family=FONT, size=9)
+        # anti-aliased art, painted in three pictures so a still part isn't repainted with a
+        # moving one: the orb (always moving), the step chips, the Abort Scan button
+        self._aa_orb, self._aa_chips, self._aa_abort = AAImage(self), AAImage(self), AAImage(self)
+        self._p_now = None                       # the orb's painter while it is being drawn
         self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
@@ -7564,9 +8197,9 @@ class ScanOrb(tk.Canvas):
         if visible:
             self._draw()
         if self.mode in ("scan", "finish"):
-            self._job = self.after(self.FRAME_MS if visible else 200, self._tick)
+            self._job = self.after(frame_delay(self.t0, self.FRAME_MS) if visible else 200, self._tick)
         elif self.mode == "idle" and (anim or self.busy_here()):
-            self._job = self.after(self.IDLE_MS if visible else 500, self._tick)
+            self._job = self.after(frame_delay(self.t0, self.FRAME_MS) if visible else 500, self._tick)
 
     def _advance(self, now, dt, anim):
         """Move the shown percentage towards the real progress (never faster than
@@ -7623,14 +8256,43 @@ class ScanOrb(tk.Canvas):
         busy = self.mode in ("scan", "finish")
         breathe = 0.5 + 0.5 * math.sin(self.t * 1.8) if anim else 0.5
         rr = r * (1 + 0.035 * self.hov + (0.012 * breathe if self.mode == "idle" else 0))
+        with AALayer(self, self._aa_orb, bg) as p:      # the orb's art, anti-aliased
+            self._p_now = p
+            try:
+                hint = self._draw_orb(c, px, bg, cx, cy, rr, now, busy, breathe, anim)
+            finally:
+                self._p_now = None
+        self.create_text(cx, hint_y, text=hint, font=self.f_small, fill=c["muted"],
+                         width=max(px(200), w - px(80)), justify="center")
+        self._abort = None
+        if self.mode == "scan":                          # Abort Scan, only while scanning
+            label = "Abort Scan"
+            bw, bh = self.f_chip.measure(label) + px(44), px(36)
+            x0, y0 = cx - bw / 2, btn_y - bh / 2
+            hot = self.abort_hover
+            with AALayer(self, self._aa_abort, bg):
+                round_rect(self, x0, y0, x0 + bw, y0 + bh, bh / 2,
+                           fill=blend(bg, c["bad"], 0.16 if hot else 0.07),
+                           outline=blend(bg, c["bad"], 0.85 if hot else 0.55), width=max(1, px(1.5)))
+            self.create_text(cx, btn_y, text=label, font=self.f_chip, fill=c["bad"] if hot else c["text"])
+            self._abort = (x0, y0, x0 + bw, y0 + bh)
+        with AALayer(self, self._aa_chips, bg):
+            self._chips(c, w, chips_y, cols, chip_h, gap)
 
-        # soft glow: rings fading out into the page
+    def _draw_orb(self, c, px, bg, cx, cy, rr, now, busy, breathe, anim):
+        """The orb, its glow, rings and words (inside an AALayer); returns the hint below it."""
+        p = self._p_now
+        # soft glow fading out into the page, strongest by the orb: 32 steps, each less than one
+        # colour level apart, so no bands or edges can show (and much quicker than a shaded
+        # gradient); for the same reason their edges needn't be anti-aliased
         strength = 1.35 if busy else 1.0 + 0.25 * self.hov
-        for i in range(9):
-            f = 1.05 + 0.40 * (9 - i) / 9 * (1 + (0.08 * breathe if not busy else 0.12))
-            a = min(0.6, (0.025 + 0.10 * i / 9) * strength)
-            self.create_oval(cx - rr * f, cy - rr * f, cx + rr * f, cy + rr * f,
-                             fill=blend(bg, self.GLOW, a), outline="")
+        reach = 1.05 + 0.40 * (1 + (0.08 * breathe if not busy else 0.12))
+        top = min(0.6, 0.125 * strength)
+        for k in range(32):                  # rings, each reaching 2 px under the next (no seams)
+            f, fi = reach - (reach - 1.05) * k / 32, reach - (reach - 1.05) * (k + 1) / 32
+            ri = max(0.0, rr * fi - 2) if k < 31 else rr * 0.9          # the last one: under the orb
+            p.oval(cx - rr * f, cy - rr * f, cx + rr * f, cy + rr * f, fill=blend(bg, self.GLOW, top * (k + 1) / 32),
+                   hole=(cx - ri, cy - ri, cx + ri, cy + ri), smooth=False)
         for start in self.ripples if self.mode == "scan" else ():   # ripples spread while scanning
             age = (now - start) / 1.8
             if not 0 <= age < 1:                        # finished (or not started) by now
@@ -7664,16 +8326,10 @@ class ScanOrb(tk.Canvas):
                 self.create_arc(cx - R2, cy - R2, cx + R2, cy + R2, start=base, extent=55, style="arc",
                                 outline=self.RIM, width=max(2, px(3)))
 
-        # the orb: a radial gradient lit from the top left, with a bright rim
-        steps = 16
-        for i in range(steps):
-            f = 1 - i / steps
-            ox, oy = -rr * 0.18 * (1 - f), -rr * 0.22 * (1 - f)
-            col = blend(self.OUTER, self.INNER, (i / (steps - 1)) ** 0.9)
-            if self.hov:
-                col = blend(col, "#ffffff", 0.10 * self.hov)
-            self.create_oval(cx + ox - rr * f, cy + oy - rr * f, cx + ox + rr * f, cy + oy + rr * f,
-                             fill=col, outline="")
+        # the orb: a smooth radial gradient lit from the top left, with a bright rim
+        lit = 0.10 * self.hov
+        p.ball(cx, cy, rr, blend(self.OUTER, "#ffffff", lit), blend(self.INNER, "#ffffff", lit),
+               cx - rr * 0.17, cy - rr * 0.21, 0.06)
         self.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=self.RIM, width=max(2, px(3)))
         self._circle = (cx, cy, rr)
 
@@ -7710,20 +8366,7 @@ class ScanOrb(tk.Canvas):
                 self.create_text(cx, cy, text=big, font=self._font("big", max(1, rr * 0.22 * s)),
                                  fill="#ffffff")
             hint = self.finish_hint(total, failed)
-        self.create_text(cx, hint_y, text=hint, font=self.f_small, fill=c["muted"],
-                         width=max(px(200), w - px(80)), justify="center")
-        self._abort = None
-        if self.mode == "scan":                          # Abort Scan, only while scanning
-            label = "Abort Scan"
-            bw, bh = self.f_chip.measure(label) + px(44), px(36)
-            x0, y0 = cx - bw / 2, btn_y - bh / 2
-            hot = self.abort_hover
-            round_rect(self, x0, y0, x0 + bw, y0 + bh, bh / 2,
-                       fill=blend(bg, c["bad"], 0.16 if hot else 0.07),
-                       outline=blend(bg, c["bad"], 0.85 if hot else 0.55), width=max(1, px(1.5)))
-            self.create_text(cx, btn_y, text=label, font=self.f_chip, fill=c["bad"] if hot else c["text"])
-            self._abort = (x0, y0, x0 + bw, y0 + bh)
-        self._chips(c, w, chips_y, cols, chip_h, gap)
+        return hint
 
     def _chips(self, c, w, y0, cols, chip_h, gap):
         """The steps as tick boxes or status marks (idle), or as a checklist filling in."""
@@ -8020,13 +8663,17 @@ class PackageScanOrb(ScanOrb):
         rad = s * 0.24
         round_rect(self, cx - s / 2 + px(3), cy - s / 2 + px(7), cx + s / 2 + px(3), cy + s / 2 + px(7), rad,
                    fill=blend(self.OUTER, "#000000", 0.45), outline="")                      # drop shadow
-        n = 10
-        for i in range(n):                         # gradient, lit from the top left
-            f = 1 - i / n * 0.55
-            w = s * f
-            ox, oy = -s * 0.10 * (1 - f), -s * 0.12 * (1 - f)
-            round_rect(self, cx + ox - w / 2, cy + oy - w / 2, cx + ox + w / 2, cy + oy + w / 2, rad * f,
-                       fill=blend(g1, g0, i / (n - 1)), outline="")
+        if self._p_now is not None:                # smooth gradient, lit from the top left
+            self._p_now.rrect_radial(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2, rad, g1, g0,
+                                     cx - s * 0.05, cy - s * 0.06, 0.5)
+        else:
+            n = 10
+            for i in range(n):                     # (stepped, when drawn straight onto the canvas)
+                f = 1 - i / n * 0.55
+                w = s * f
+                ox, oy = -s * 0.10 * (1 - f), -s * 0.12 * (1 - f)
+                round_rect(self, cx + ox - w / 2, cy + oy - w / 2, cx + ox + w / 2, cy + oy + w / 2, rad * f,
+                           fill=blend(g1, g0, i / (n - 1)), outline="")
         round_rect(self, cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2, rad, fill="",
                    outline=blend(g0, "#ffffff", 0.45), width=max(1, px(1.5)))
         self.create_oval(cx - s * 0.36, cy - s * 0.36, cx + s * 0.36, cy + s * 0.36,
@@ -9801,7 +10448,10 @@ def round_card_corners(card, c, px, flush=False, inner=None, edge=None, radius=C
         x0 = 0 if corner in ("nw", "sw") else R - 1 - big
         y0 = 0 if corner in ("nw", "ne") else R - 1 - big
         fill = inner or (c["surface2"] if (table_top and corner in ("nw", "ne")) else c["surface"])
-        round_rect(cv, x0, y0, x0 + big, y0 + big, R, fill=fill, outline=c["border"] if edge is None else edge)
+        img = getattr(cv, "_aa_image", None) or AAImage(cv)
+        cv._aa_image = img
+        with AALayer(cv, img, bg=c["bg"], box=(0, 0, R, R)):     # a smooth curve, not stair steps
+            round_rect(cv, x0, y0, x0 + big, y0 + big, R, fill=fill, outline=c["border"] if edge is None else edge)
         tk.Misc.lift(cv)
 
 
@@ -9820,6 +10470,7 @@ class DashCard(tk.Canvas):
         if command:
             command()
 
+    @aa_drawn
     def redraw(self):
         c = getattr(self.app, "c", None)
         if not c:
@@ -9835,6 +10486,13 @@ class DashCard(tk.Canvas):
                        fill=blend(c["bg"], "#000000", 0.18 if self.app.theme == "dark" else 0.05))
         self.card_box(c, w, h)
         self.draw(c, w, h)
+
+    def tip_image(self):
+        """The anti-aliased picture for a hover tooltip's box (drawn above the card's text)."""
+        img = self.__dict__.get("_tip_img")
+        if img is None:
+            img = self._tip_img = AAImage(self)
+        return img
 
     def card_box(self, c, w, h):
         px = self.px
@@ -10051,10 +10709,11 @@ class BarCard(DashCard):
             bw2, bh = tw + px(22), px(28)
             tx = min(max(cx, bw2 / 2 + px(6)), w - bw2 / 2 - px(8))
             ty = max(px(6), ytop - px(12) - bh)
-            round_rect(self, tx - bw2 / 2 + px(1), ty + px(2), tx + bw2 / 2 + px(1), ty + bh + px(2), px(8),
-                       fill=blend(c["surface"], "#000000", 0.10), outline="")
-            round_rect(self, tx - bw2 / 2, ty, tx + bw2 / 2, ty + bh, px(8), fill=c["surface"],
-                       outline=blend(c["surface"], c["border"], 1.0))
+            with AALayer(self, self.tip_image(), on_top=True):   # over the labels drawn earlier
+                round_rect(self, tx - bw2 / 2 + px(1), ty + px(2), tx + bw2 / 2 + px(1), ty + bh + px(2), px(8),
+                           fill=blend(c["surface"], "#000000", 0.10), outline="")
+                round_rect(self, tx - bw2 / 2, ty, tx + bw2 / 2, ty + bh, px(8), fill=c["surface"],
+                           outline=blend(c["surface"], c["border"], 1.0))
             self.create_text(tx, ty + bh / 2, text=tip, fill=c["text"], font=(HEAD, 9, "bold"))
 
 
@@ -10145,10 +10804,11 @@ class LineCard(DashCard):
         top = by - px(14) - ch
         if top < px(72):                                      # no room above: show it below the dot
             top = by + px(14)
-        round_rect(self, cx - cw / 2 + px(1), top + px(2), cx + cw / 2 + px(1), top + ch + px(2), px(9),
-                   fill=blend(c["surface"], "#000000", 0.10), outline="")
-        round_rect(self, cx - cw / 2, top, cx + cw / 2, top + ch, px(9), fill=c["surface"],
-                   outline=blend(c["surface"], c["border"], 1.0))
+        with AALayer(self, self.tip_image(), on_top=True):       # over the axis labels drawn earlier
+            round_rect(self, cx - cw / 2 + px(1), top + px(2), cx + cw / 2 + px(1), top + ch + px(2), px(9),
+                       fill=blend(c["surface"], "#000000", 0.10), outline="")
+            round_rect(self, cx - cw / 2, top, cx + cw / 2, top + ch, px(9), fill=c["surface"],
+                       outline=blend(c["surface"], c["border"], 1.0))
         self.create_text(cx - cw / 2 + px(12), top + px(13), text=small, anchor="w", fill=c["muted"], font=(FONT, 7))
         self.create_text(cx - cw / 2 + px(12), top + px(29), text=big, anchor="w", fill=c["text"],
                          font=(HEAD, 9, "bold"))
@@ -10248,6 +10908,26 @@ def frame_delay(t0, frame_ms):
     frame, keeps the pace near 60 fps even though Windows timers fire in ~15.6 ms steps."""
     elapsed = (time.perf_counter() - t0) * 1000
     return max(1, int((elapsed // frame_ms + 1) * frame_ms - elapsed))
+
+
+# A widget's looping 'pulse' (a loading shimmer, a spinner) at ~60 fps, its motion measured
+# in real time so it runs at the same speed however often frames arrive:
+#   start:  self._job = start_pulse(self)        each frame:  self.phase += pulse_step(self, speed)
+#   next:   self._job = next_pulse(self)         (speed: phase units per second)
+def start_pulse(widget):
+    widget._pulse_t0 = widget._pulse_last = time.perf_counter()
+    return widget.after(16, widget._tick)
+
+
+def pulse_step(widget, per_second):
+    now = time.perf_counter()
+    dt = min(0.1, max(0.0, now - getattr(widget, "_pulse_last", now)))
+    widget._pulse_last = now
+    return per_second * dt
+
+
+def next_pulse(widget):
+    return widget.after(frame_delay(getattr(widget, "_pulse_t0", time.perf_counter()), 16), widget._tick)
 
 
 _snap_api = None
@@ -10463,16 +11143,17 @@ class StatusIcon(tk.Canvas):
         self.configure(bg=bg)
         self._draw()
         if kind == "spin" and self._job is None and windows_animations_on():
-            self._job = self.after(33, self._tick)
+            self._job = start_pulse(self)
 
     def _tick(self):
         self._job = None
         if self.kind != "spin":
             return
-        self.phase += 12
+        self.phase += pulse_step(self, 364)
         self._draw()
-        self._job = self.after(33, self._tick)
+        self._job = next_pulse(self)
 
+    @aa_drawn
     def _draw(self):
         self.delete("all")
         s = self.size
@@ -10675,16 +11356,16 @@ class DriverList(tk.Canvas):
         self._draw()
 
     # ---- animation (spinners, placeholder pulse) ---------------------------------
-    def _ensure_anim(self):
+    def _ensure_anim(self, _next=False):
         need = self.mode == "loading" or any(k == "busy" for k, _t in self.status.values())
         if need and self._job is None and windows_animations_on():
-            self._job = self.after(40, self._tick)
+            self._job = next_pulse(self) if _next else start_pulse(self)
 
     def _tick(self):
         self._job = None
-        self.phase += 14
+        self.phase += pulse_step(self, 350)
         self._draw()
-        self._ensure_anim()
+        self._ensure_anim(_next=True)
 
     # ---- drawing ------------------------------------------------------------------
     @staticmethod
@@ -11042,15 +11723,15 @@ class InstalledList(tk.Canvas):
         self.items, self.mode = [], "loading"
         self._rebuild()
         if self._job is None and windows_animations_on():
-            self._job = self.after(40, self._tick)
+            self._job = start_pulse(self)
 
     def _tick(self):
         self._job = None
         if self.mode != "loading":
             return
-        self.phase += 14
+        self.phase += pulse_step(self, 350)
         self._draw()
-        self._job = self.after(40, self._tick)
+        self._job = next_pulse(self)
 
     def set_query(self, text):
         q = text.strip().lower()
@@ -11609,6 +12290,7 @@ class BellButton(tk.Canvas):
             self._ring_job = self.after(frame_delay(t0, NotificationPanel.FRAME_MS), step)
         step()
 
+    @aa_drawn
     def redraw(self):
         c = getattr(self.app, "c", None)
         if not c:
@@ -11756,6 +12438,7 @@ class UserChip(tk.Canvas):
             self.compact = flag
             self.redraw()
 
+    @aa_drawn
     def redraw(self):
         c = getattr(self.app, "c", None)
         if not c:
@@ -12435,13 +13118,21 @@ class WelcomePage(tk.Canvas):
         self.go_hover, self.go_card, self.go_at = False, None, 0.0
         self.pressing = self._going = False
         self.shown, self.enter_t0 = False, None
-        self.name = windows_display_name()
         self._t0 = self._last = time.perf_counter()
         self.t = 0.0
         self._job = None
         self._anim, self._anim_at = True, -10.0
         self._geo, self._btns, self._arrows, self._go_geo, self._order = {}, {}, [], None, list(range(n))
         self._fonts, self._sizes, self._fit = {}, {}, {}
+        # Anti-aliased art: per card, a picture of the card and a small one of its round badge
+        # (whose icon moves on its own), plus one of the round button. Painters record each frame.
+        self._art = [AAImage(self) for _ in range(n)]
+        self._badge = [AAImage(self) for _ in range(n)]
+        self._go_img = AAImage(self)
+        self._p = [AAPainter() for _ in range(n)]
+        self._pb = [AAPainter() for _ in range(n)]
+        self._pg = AAPainter()
+        self._badge_box, self._go_box = {}, None
         self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
@@ -12640,7 +13331,10 @@ class WelcomePage(tk.Canvas):
         waiting = self.shown and self.enter_t0 is None            # not on screen yet
         fading = self.dim.x != self.dim.target or self.dim.v != 0.0      # the sidebar is still changing
         if moving or alive or (entering and anim) or waiting:
-            self._job = self.after(15 if (vis or fading) else 100, self._tick)
+            # About one frame every 22 ms, counted from this frame's start, so a frame that
+            # took long to paint isn't followed by the full wait as well.
+            spent = int((time.perf_counter() - now) * 1000)
+            self._job = self.after(max(1, 22 - spent) if (vis or fading) else 100, self._tick)
 
     # ---- drawing helpers ---------------------------------------------------------------------
     def _font(self, key, size, bold=False):
@@ -12654,57 +13348,18 @@ class WelcomePage(tk.Canvas):
             self._sizes[key] = s
         return f
 
-    def _grad(self, x0, y0, x1, y1, r, top, bot, vee=None):
-        """Vertical gradient filling a rounded rectangle, in bands that follow the corners
-        (the same corner curve as round_rect, so outlines drawn with it fit exactly).
-        vee=(yv, yb, mx): a card header, its bottom a V (sides end at yv, the point at yb)."""
-        r = max(0.0, min(r, (x1 - x0) / 2, (y1 - y0) / 2))
-        if top == bot and vee is None:
-            round_rect(self, x0, y0, x1, y1, r, fill=top, outline="")
-            return
-        q = r / 2                                  # round_rect's corners are this deep
-        yend = vee[1] if vee else y1
-
-        def edges(y):
-            if y < y0 + q:
-                d = y - y0
-            elif vee is None and y > y1 - q:
-                d = y1 - y
-            else:
-                d = q
-            d = max(0.0, min(q, d))
-            a = q * (1 - math.sqrt(d / q)) ** 2 if q > 0 else 0.0
-            left, right = x0 + a, x1 - a
-            if vee and y > vee[0]:
-                f = min(1.0, (y - vee[0]) / max(1e-6, vee[1] - vee[0]))
-                left, right = max(left, x0 + (vee[2] - x0) * f), min(right, x1 - (x1 - vee[2]) * f)
-            return left, right
-        fine, coarse = max(1.0, self.px(1.5)), max(3.0, self.px(6))
-        y = y0
-        while y < yend - 0.01:
-            near = y < y0 + q or (vee is None and y > y1 - q - coarse)
-            yb = min(yend, y + (fine if near else coarse))
-            if vee and y < vee[0] < yb:
-                yb = vee[0]                        # a band edge exactly where the V starts
-            colr = blend(top, bot, max(0.0, min(1.0, ((y + yb) / 2 - y0) / max(1.0, yend - y0))))
-            lt, rt = edges(y)
-            lb, rb = edges(yb)
-            if rt - lt > 0.3 or rb - lb > 0.3:
-                self.create_polygon(lt, y, rt, y, rb, yb, lb, yb, fill=colr, outline=colr)
-            y = yb
-
     @staticmethod
-    def _star(cv, x, y, r, fill):
+    def _star(p, x, y, r, fill):
         pts = []
         for k in range(8):
             a = math.radians(45 * k - 90)
             rr = r * (1.0 if k % 2 == 0 else 0.32)
             pts += [x + rr * math.cos(a), y + rr * math.sin(a)]
-        cv.create_polygon(pts, fill=fill, outline=fill)
+        p.poly(pts, fill=fill)
 
     # ---- the icons in the cards' circles ------------------------------------------------------
-    def _icon(self, kind, cx, cy, R, i, col, e):
-        """e (0..1): how alive the icon is (hovered or chosen)."""
+    def _icon(self, p, kind, cx, cy, R, i, col, e):
+        """Paint one card's icon with painter p. e (0..1): how alive it is (hovered or chosen)."""
         t = self.t
         if kind == "trash":                    # recycle bin: its lid swings open, sparkles appear
             white, slat = col("#ffffff"), col("#2c63f2")
@@ -12716,71 +13371,66 @@ class WelcomePage(tk.Canvas):
                 dx, dy = x - hx, y - hy
                 return (hx + dx * math.cos(ang) + dy * math.sin(ang),
                         hy - dx * math.sin(ang) + dy * math.cos(ang))
-            self.create_polygon(cx - R * 0.33, cy - R * 0.13, cx + R * 0.33, cy - R * 0.13,
-                                cx + R * 0.26, cy + R * 0.48, cx - R * 0.26, cy + R * 0.48,
-                                fill=white, outline=white, width=max(1.0, lw * 0.6), joinstyle="round")
+            p.poly((cx - R * 0.33, cy - R * 0.13, cx + R * 0.33, cy - R * 0.13,
+                    cx + R * 0.26, cy + R * 0.48, cx - R * 0.26, cy + R * 0.48),
+                   fill=white, outline=white, width=max(1.0, lw * 0.6))
             for k in (-0.13, 0.0, 0.13):
-                self.create_line(cx + k * R, cy - R * 0.01, cx + k * R * 0.88, cy + R * 0.36,
-                                 fill=slat, width=max(1.0, R * 0.06), capstyle="round")
+                p.line((cx + k * R, cy - R * 0.01, cx + k * R * 0.88, cy + R * 0.36), slat, max(1.0, R * 0.06))
             hp = [*rot(cx - R * 0.11, hy), *rot(cx - R * 0.11, hy - R * 0.13),
                   *rot(cx + R * 0.11, hy - R * 0.13), *rot(cx + R * 0.11, hy)]
-            self.create_line(*hp, fill=white, width=max(1.0, lw * 0.7), joinstyle="round")
-            self.create_line(*rot(cx - R * 0.42, hy), *rot(cx + R * 0.42, hy), fill=white, width=lw,
-                             capstyle="round")
+            p.line(hp, white, max(1.0, lw * 0.7), round_ends=False)
+            p.line((*rot(cx - R * 0.42, hy), *rot(cx + R * 0.42, hy)), white, lw)
             if e > 0.05:
                 tw = 0.8 + 0.2 * math.sin(t * 7 + i)
-                self._star(self, cx + R * 0.5, cy - R * 0.5, R * 0.13 * e * tw, white)
-                self._star(self, cx + R * 0.62, cy - R * 0.16, R * 0.075 * e * (1.8 - tw), white)
+                self._star(p, cx + R * 0.5, cy - R * 0.5, R * 0.13 * e * tw, white)
+                self._star(p, cx + R * 0.62, cy - R * 0.16, R * 0.075 * e * (1.8 - tw), white)
         elif kind == "rocket":                 # rocket: lifts a little, its flame grows and flickers
             for k, (sx, sy) in enumerate(((-0.5, -0.36), (0.46, -0.46), (0.52, 0.28), (-0.44, 0.42),
                                           (-0.12, -0.7), (0.2, 0.62))):
                 glow = 0.45 + 0.4 * math.sin(t * 3 + k * 1.7)
                 rr = R * 0.03
-                self.create_oval(cx + sx * R - rr, cy + sy * R - rr, cx + sx * R + rr, cy + sy * R + rr,
-                                 fill=col(blend("#15122c", "#ffffff", glow)), outline="")
+                p.oval(cx + sx * R - rr, cy + sy * R - rr, cx + sx * R + rr, cy + sy * R + rr,
+                       fill=col(blend("#15122c", "#ffffff", glow)))
             up = R * (0.07 * e + 0.025 * e * math.sin(t * 9))
             y = cy - up
             fb = y + R * 0.26
             flen = R * (0.2 + 0.17 * e + 0.06 * e * math.sin(t * 31 + i))
-            self.create_polygon(cx - R * 0.13, fb - R * 0.03, cx + R * 0.13, fb - R * 0.03,
-                                cx + R * 0.08, fb + flen * 0.55, cx, fb + flen, cx - R * 0.08, fb + flen * 0.55,
-                                smooth=True, fill=col("#fb923c"), outline="")
-            self.create_polygon(cx - R * 0.07, fb - R * 0.02, cx + R * 0.07, fb - R * 0.02,
-                                cx + R * 0.045, fb + flen * 0.38, cx, fb + flen * 0.62,
-                                cx - R * 0.045, fb + flen * 0.38, smooth=True, fill=col("#fde68a"), outline="")
+            p.poly((cx - R * 0.13, fb - R * 0.03, cx + R * 0.13, fb - R * 0.03,
+                    cx + R * 0.08, fb + flen * 0.55, cx, fb + flen, cx - R * 0.08, fb + flen * 0.55),
+                   fill=col("#fb923c"), smooth=True)
+            p.poly((cx - R * 0.07, fb - R * 0.02, cx + R * 0.07, fb - R * 0.02,
+                    cx + R * 0.045, fb + flen * 0.38, cx, fb + flen * 0.62, cx - R * 0.045, fb + flen * 0.38),
+                   fill=col("#fde68a"), smooth=True)
             fin = col("#f43f5e")
             for s in (-1, 1):
-                self.create_polygon(cx + s * R * 0.18, y - R * 0.02, cx + s * R * 0.38, y + R * 0.26,
-                                    cx + s * R * 0.34, y + R * 0.33, cx + s * R * 0.18, y + R * 0.24,
-                                    fill=fin, outline=fin)
-            self.create_rectangle(cx - R * 0.11, y + R * 0.22, cx + R * 0.11, y + R * 0.31,
-                                  fill=col("#a5b4fc"), outline="")
-            self.create_polygon(cx, y - R * 0.62, cx + R * 0.14, y - R * 0.46, cx + R * 0.21, y - R * 0.2,
-                                cx + R * 0.2, y + R * 0.27, cx - R * 0.2, y + R * 0.27, cx - R * 0.21, y - R * 0.2,
-                                cx - R * 0.14, y - R * 0.46, smooth=True, fill=col("#f5f3ff"), outline="")
+                p.poly((cx + s * R * 0.18, y - R * 0.02, cx + s * R * 0.38, y + R * 0.26,
+                        cx + s * R * 0.34, y + R * 0.33, cx + s * R * 0.18, y + R * 0.24), fill=fin)
+            p.poly((cx - R * 0.11, y + R * 0.22, cx + R * 0.11, y + R * 0.22,
+                    cx + R * 0.11, y + R * 0.31, cx - R * 0.11, y + R * 0.31), fill=col("#a5b4fc"))
+            p.poly((cx, y - R * 0.62, cx + R * 0.14, y - R * 0.46, cx + R * 0.21, y - R * 0.2,
+                    cx + R * 0.2, y + R * 0.27, cx - R * 0.2, y + R * 0.27, cx - R * 0.21, y - R * 0.2,
+                    cx - R * 0.14, y - R * 0.46), fill=col("#f5f3ff"), smooth=True)
             wr = R * 0.1
-            self.create_oval(cx - wr, y - R * 0.16 - wr, cx + wr, y - R * 0.16 + wr, fill=col("#60a5fa"),
-                             outline=col("#312e81"), width=max(1.0, R * 0.04))
+            p.oval(cx - wr, y - R * 0.16 - wr, cx + wr, y - R * 0.16 + wr, fill=col("#60a5fa"),
+                   outline=col("#312e81"), width=max(1.0, R * 0.04))
         else:                                  # updates: two arrows turning round a download arrow
             pc = col("#7c3aed")
             rr, lw = R * 0.46, max(2.0, R * 0.1)
             for base in (30, 210):
                 st, ex = base + self.spin[i], 125
-                self.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=st, extent=ex, style="arc",
-                                outline=pc, width=lw)
+                p.arc(cx - rr, cy - rr, cx + rr, cy + rr, st, ex, pc, lw)
                 a = math.radians(st + ex)
                 ax, ay = cx + rr * math.cos(a), cy - rr * math.sin(a)
                 dx, dy = -math.sin(a), -math.cos(a)            # the way the arrow travels
                 nx, ny = math.cos(a), -math.sin(a)
                 hl, hw, bk = R * 0.2, R * 0.15, R * 0.03
-                self.create_polygon(ax + dx * hl, ay + dy * hl,
-                                    ax + nx * hw - dx * bk, ay + ny * hw - dy * bk,
-                                    ax - nx * hw - dx * bk, ay - ny * hw - dy * bk, fill=pc, outline=pc)
+                p.poly((ax + dx * hl, ay + dy * hl,
+                        ax + nx * hw - dx * bk, ay + ny * hw - dy * bk,
+                        ax - nx * hw - dx * bk, ay - ny * hw - dy * bk), fill=pc, outline=pc, width=1.0)
             b = R * 0.05 * math.sin(t * 7) * e
-            self.create_line(cx, cy - R * 0.2 + b, cx, cy + R * 0.1 + b, fill=pc, width=lw * 0.9,
-                             capstyle="round")
-            self.create_polygon(cx, cy + R * 0.25 + b, cx - R * 0.15, cy + R * 0.06 + b,
-                                cx + R * 0.15, cy + R * 0.06 + b, fill=pc, outline=pc, joinstyle="round")
+            p.line((cx, cy - R * 0.2 + b, cx, cy + R * 0.1 + b), pc, lw * 0.9)
+            p.poly((cx, cy + R * 0.25 + b, cx - R * 0.15, cy + R * 0.06 + b, cx + R * 0.15, cy + R * 0.06 + b),
+                   fill=pc, outline=pc, width=1.0)
 
     # ---- the page ----------------------------------------------------------------------------
     def _draw(self):
@@ -12791,6 +13441,10 @@ class WelcomePage(tk.Canvas):
         self.configure(bg=c["bg"])
         W, H = self.winfo_width(), self.winfo_height()
         self._geo, self._btns, self._arrows, self._go_geo = {}, {}, [], None
+        self._p = [AAPainter() for _ in WELCOME_CARDS]
+        self._pb = [AAPainter() for _ in WELCOME_CARDS]
+        self._pg = AAPainter()
+        self._badge_box, self._go_box = {}, None
         if W < 80 or H < 80:
             return
         px, now, theme = self.px, time.perf_counter(), self.app.theme
@@ -12811,7 +13465,7 @@ class WelcomePage(tk.Canvas):
         # heading
         e0 = ent(0.0, 0.5)
         hy = px(30) + (1 - e0) * px(18)
-        self.create_text(W / 2, hy, text=f"Welcome, {self.name}", font=self._font("h1", px(27), True),
+        self.create_text(W / 2, hy, text="Welcome to PRO Driver Updater", font=self._font("h1", px(27), True),
                          fill=blend(bg, blend(c["text"], c["muted"], 0.5 * dimv), e0))
         self.create_text(W / 2, hy + px(36), font=self._font("h2", px(14)),
                          text="What would you like to do today? Pick a card to get started.",
@@ -12846,31 +13500,27 @@ class WelcomePage(tk.Canvas):
             sg = gx * (1 + 0.1 * self.go_hov.x)
             Rg = px(31) * sg
             gcx, gcy = (x0 + x1) / 2, y1
+            p = self._pg                                         # its own picture, over its card's
+            reach = Rg + px(26)
+            self._go_box = (gi, gcx - reach, gcy - reach, gcx + reach, gcy + reach)
             if anim and gx > 0.6 and not self.pressing:          # ripples running outwards
                 for k in range(2):
-                    p = (self.t * 0.75 + k * 0.5) % 1.0
-                    rr = Rg + px(22) * p
-                    self.create_oval(gcx - rr, gcy - rr, gcx + rr, gcy + rr, fill="",
-                                     outline=blend(self.GO_COLS[1], self.GO_COLS[0], p),
-                                     width=max(1.0, px(3.2) * (1 - p)))
+                    f = (self.t * 0.75 + k * 0.5) % 1.0
+                    rr = Rg + px(22) * f
+                    p.oval(gcx - rr, gcy - rr, gcx + rr, gcy + rr,
+                           outline=blend(self.GO_COLS[1], self.GO_COLS[0], f), width=max(1.0, px(3.2) * (1 - f)))
             if not glass:
                 so = px(6) * sg
-                self.create_oval(gcx - Rg - px(1), gcy - Rg + so, gcx + Rg + px(1), gcy + Rg + so,
-                                 fill=blend(bg, "#000000", 0.32 if theme == "dark" else 0.14), outline="")
+                p.oval(gcx - Rg - px(1), gcy - Rg + so, gcx + Rg + px(1), gcy + Rg + so,
+                       fill="#000000", alpha=0.32 if theme == "dark" else 0.14)
             hot = 0.14 * self.go_hov.x
-            for k in range(10):
-                f = k / 9
-                rr = Rg * (1 - 0.5 * f)
-                off = Rg * 0.16 * f
-                colr = blend(blend(self.GO_COLS[0], self.GO_COLS[1], f), "#ffffff", hot)
-                self.create_oval(gcx - off * 0.6 - rr, gcy - off - rr, gcx - off * 0.6 + rr, gcy - off + rr,
-                                 fill=colr, outline="")
-            self.create_oval(gcx - Rg, gcy - Rg, gcx + Rg, gcy + Rg, outline=blend("#ffffff", self.GO_COLS[0], 0.3),
-                             width=max(1.0, px(2.5) * sg))
+            p.radial(gcx, gcy, Rg, blend(self.GO_COLS[0], "#ffffff", hot), blend(self.GO_COLS[1], "#ffffff", hot),
+                     gcx - Rg * 0.096, gcy - Rg * 0.16, 0.5)
+            p.oval(gcx - Rg, gcy - Rg, gcx + Rg, gcy + Rg, outline=blend("#ffffff", self.GO_COLS[0], 0.3),
+                   width=max(1.0, px(2.5) * sg))
             nx = px(2) * self.go_hov.x
-            self.create_polygon(gcx - Rg * 0.2 + nx, gcy - Rg * 0.33, gcx - Rg * 0.2 + nx, gcy + Rg * 0.33,
-                                gcx + Rg * 0.38 + nx, gcy, fill="#ffffff", outline="#ffffff",
-                                width=max(1.0, px(1.5)), joinstyle="round")
+            p.poly((gcx - Rg * 0.2 + nx, gcy - Rg * 0.33, gcx - Rg * 0.2 + nx, gcy + Rg * 0.33,
+                    gcx + Rg * 0.38 + nx, gcy), fill="#ffffff", outline="#ffffff", width=max(1.0, px(1.5)))
             if gx > 0.5:
                 self._go_geo = (gcx, gcy, Rg + px(4), gi)
 
@@ -12880,6 +13530,39 @@ class WelcomePage(tk.Canvas):
             self.create_text(W / 2, H - px(22), font=self._font("hint", px(12)),
                              text="Click a card to choose it   ·   Arrow keys to switch   ·   Enter to open",
                              fill=blend(bg, c["muted"], hv))
+
+        # The cards' art, under all the text. Each card's picture reaches halfway across the
+        # gap to its neighbours (room for its shadow). The badge and round-button pictures go
+        # on top and repeat the card beneath them, so their moving icons can be redrawn on
+        # their own while the card stands still; while the card itself changes, they are
+        # painted into its picture instead (no point painting them twice). Any picture whose
+        # shapes haven't changed is kept. (Each picture goes to the very bottom, so the
+        # topmost one is shown first.)
+        clip = lambda x0, y0, x1, y1: (max(0, x0), max(0, y0), min(W, x1), min(H, y1))  # noqa: E731
+        cbg, m = c["bg"], px(28)         # m: as far as a card's shadow reaches (further down: it drops)
+        go = self._go_box if self._go_box and self._go_box[0] in self._geo else None
+        boxes, moving = {}, set()
+        for i, (x0, y0, x1, y1) in self._geo.items():
+            if self._p[i].ops:
+                left = (self._geo[i - 1][2] + x0) / 2 if i - 1 in self._geo else x0 - m
+                right = (x1 + self._geo[i + 1][0]) / 2 if i + 1 in self._geo else x1 + m
+                boxes[i] = clip(left, y0 - m, right, y1 + m + px(16))
+                if self._art[i].stale(self._p[i], *boxes[i], cbg):
+                    moving.add(i)
+        if go:
+            gi, *box = go
+            if gi in moving:
+                self._go_img.forget()
+            else:
+                self._go_img.show(AAPainter.joined(self._p[gi], self._pg), *clip(*box), cbg)
+        for i in boxes:
+            if i in moving:
+                self._badge[i].forget()
+            elif i in self._badge_box:
+                self._badge[i].show(AAPainter.joined(self._p[i], self._pb[i]), *clip(*self._badge_box[i]), cbg)
+        for i, box in boxes.items():
+            on_top = AAPainter.joined(self._pb[i], *([self._pg] if go and go[0] == i else []))
+            self._art[i].show(self._p[i], *box, cbg, extra=on_top)
 
     def _card(self, c, i, bx, by, cw, ch, st, bg, glass, theme):
         px = self.px
@@ -12899,56 +13582,62 @@ class WelcomePage(tk.Canvas):
             return cc if e >= 0.999 else blend(bg, cc, e)
         R = px(24) * s
         elev = max(0.0, min(1.3, max(hr, a)))
+        p = self._p[i]                       # the card's art, painted anti-aliased
 
         # shadow (purple glow when chosen); none on glass, where it would smear
         if not glass:
             sh = blend(self.SHADOW[theme], "#8b5cf6", a1)
+            under = 0.0                      # how dark the bigger layers already made it
             for k in (3, 2, 1, 0):
                 grow = px(2 + 4 * k) * (0.7 + 0.5 * elev)
                 dy = px(3 + 2 * k) * (0.6 + 0.8 * elev) * (1 - 0.6 * a1)
                 alpha = (0.06 + 0.08 * elev + 0.1 * a1) * (1 - k / 4) * (1 - 0.6 * grey)
                 if theme == "light":
                     alpha *= 0.8
-                round_rect(self, x0 - grow, y0 - grow + dy, x1 + grow, y1 + grow + dy, R + grow * 2,
-                           fill=blend(bg, sh, alpha * e), outline="")
+                alpha *= e
+                if alpha > under:            # each layer tops the darkness up to its own level
+                    inset = px(3)            # (only the ring the card doesn't cover is painted)
+                    p.rrect(x0 - grow, y0 - grow + dy, x1 + grow, y1 + grow + dy, R + grow * 2,
+                            fill=sh, alpha=1 - (1 - alpha) / (1 - under),
+                            hole=(x0 + inset, y0 + inset, x1 - inset, y1 - inset, R))
+                    under = alpha
 
         # body (purple when chosen) and the header with its V-shaped bottom
         surf = c["surface"]
         st_top, st_bot = self.SEL_COLS[theme]
         b_top, b_bot = blend(surf, st_top, a1), blend(surf, st_bot, a1)
-        self._grad(x0, y0, x1, y1, R, col(b_top), col(b_bot))
+        p.vgrad(x0, y0, x1, y1, R, col(b_top), col(b_bot))
         hh = Hc * 0.36
         lighten = 0.14 * a1 + 0.07 * h
         h_top = blend(self.HEAD_COLS[0], "#ffffff", lighten)
         h_bot = blend(self.HEAD_COLS[1], "#ffffff", lighten)
         yv, yb, mx = y0 + hh * 0.62, y0 + hh, (x0 + x1) / 2
-        self._grad(x0, y0, x1, yb, R, col(h_top), col(h_bot), vee=(yv, yb, mx))
+        p.vgrad(x0, y0, x1, yb, R, col(h_top), col(h_bot), vee=(yv, yb, mx))
         k = hh * 0.16                       # a lighter chevron along the V
         stripe = col(blend(blend(h_top, h_bot, 0.72), "#ffffff", 0.16))
-        self.create_polygon(x0, yv - k, mx, yb - k, x1, yv - k, x1, yv, mx, yb, x0, yv, fill=stripe, outline="")
+        p.poly((x0, yv - k, mx, yb - k, x1, yv - k, x1, yv, mx, yb, x0, yv), fill=stripe)
         edge = blend(c["border"], "#a78bfa", 0.55 * max(h, a1))
-        round_rect(self, x0, y0, x1, y1, R, fill="", outline=col(edge), width=max(1.0, px(1.2)))
+        p.rrect(x0, y0, x1, y1, R, outline=col(edge), width=max(1.0, px(1.2)))
 
-        # the icon in its circle
+        # the icon in its circle. Its own small picture over the card's, as the icon keeps
+        # moving while the rest of the card stands still.
         Rc = min(W * 0.17, Hc * 0.125)
         ccy = y0 + hh * 0.8 - px(3) * max(0.0, max(hr, a))
         body_at = blend(b_top, b_bot, max(0.0, min(1.0, (ccy - y0) / Hc)))
         live = max(h, a1)
         cut = Rc + px(6) * s
+        pb = self._pb[i]
+        reach = cut + px(9)
+        self._badge_box[i] = (mx - reach, ccy - reach, mx + reach, ccy + reach)
         if live > 0.02:                      # a glow ring grows round it
             gr = cut + px(5) * live
-            self.create_oval(mx - gr, ccy - gr, mx + gr, ccy + gr, fill="",
-                             outline=col(blend(h_bot, "#ffffff", 0.45)), width=max(1.0, px(2) * live))
-        self.create_oval(mx - cut, ccy - cut, mx + cut, ccy + cut, fill=col(body_at),
-                         outline=col(blend(body_at, "#000000", 0.18)), width=max(1.0, px(1)))
+            pb.oval(mx - gr, ccy - gr, mx + gr, ccy + gr,
+                    outline=col(blend(h_bot, "#ffffff", 0.45)), width=max(1.0, px(2) * live))
+        pb.oval(mx - cut, ccy - cut, mx + cut, ccy + cut, fill=col(body_at),
+                outline=col(blend(body_at, "#000000", 0.18)), width=max(1.0, px(1)))
         outer, inner = spec["fill"]
-        for k in range(10):
-            f = k / 9
-            rr = Rc * (1 - 0.55 * f)
-            off = Rc * 0.18 * f
-            self.create_oval(mx - off * 0.6 - rr, ccy - off - rr, mx - off * 0.6 + rr, ccy - off + rr,
-                             fill=col(blend(outer, inner, f)), outline="")
-        self._icon(spec["icon"], mx, ccy, Rc, i, col, live)
+        pb.radial(mx, ccy, Rc, col(outer), col(inner), mx - Rc * 0.108, ccy - Rc * 0.18, 0.45)
+        self._icon(pb, spec["icon"], mx, ccy, Rc, i, col, live)
 
         # dots (which card) and arrows to the neighbours, on the chosen card
         if a1 > 0.02:
@@ -12958,27 +13647,39 @@ class WelcomePage(tk.Canvas):
             for j in range(len(WELCOME_CARDS)):
                 dx_ = mx + (j - (len(WELCOME_CARDS) - 1) / 2) * px(14) * s
                 if j == i:
-                    round_rect(self, dx_ - px(7) * s, dy_ - px(3) * s, dx_ + px(7) * s, dy_ + px(3) * s,
-                               px(3) * s, fill=on, outline="")
+                    p.rrect(dx_ - px(7) * s, dy_ - px(3) * s, dx_ + px(7) * s, dy_ + px(3) * s,
+                            px(3) * s, fill=on)
                 else:
                     rr = px(3) * s
-                    self.create_oval(dx_ - rr, dy_ - rr, dx_ + rr, dy_ + rr, fill=off_c, outline="")
+                    p.oval(dx_ - rr, dy_ - rr, dx_ + rr, dy_ + rr, fill=off_c)
             for d, ax in ((-1, x0 + px(20) * s), (1, x1 - px(20) * s)):
                 hot = self.arrow_hover == d
                 sz = px(7) * s * (1.25 if hot else 1.0)
                 acol = blend(h_top, "#ffffff", a1 * (1.0 if hot else 0.75))
-                self.create_line(ax - d * sz * 0.5, ccy - sz, ax + d * sz * 0.5, ccy, ax - d * sz * 0.5, ccy + sz,
-                                 fill=acol, width=max(2.0, px(2.5)), capstyle="round", joinstyle="round")
+                p.line((ax - d * sz * 0.5, ccy - sz, ax + d * sz * 0.5, ccy, ax - d * sz * 0.5, ccy + sz),
+                       acol, max(2.0, px(2.5)))
                 if a1 > 0.5:
                     self._arrows.append((ax - px(16), ccy - px(20), ax + px(16), ccy + px(20), d))
+
+        # Start button outline (fades out when chosen); its label is text, added below
+        bh = max(px(26) * s, min(px(40) * s, Hc * 0.085))
+        by1 = y1 - Hc * 0.075
+        by0 = by1 - bh
+        bw = W * 0.38
+        vis = 1 - a1
+        if vis > 0.02:
+            bhov = max(0.0, min(1.0, self.btn_hov[i].x))
+            body_b = blend(b_top, b_bot, (by0 - y0) / Hc)
+            fill = blend(body_b, c["accent"], bhov)
+            line = blend(c["muted"], c["accent"], max(bhov, 0.6 * h))
+            p.rrect(mx - bw / 2, by0, mx + bw / 2, by1, px(9) * s,
+                    fill=col(blend(body_b, fill, vis)), outline=col(blend(body_b, line, vis)),
+                    width=max(1.0, px(1.5)))
 
         # title and description
         tcol = col(blend(c["text"], "#ffffff", a1))
         ty = ccy + cut + Hc * 0.07
         self.create_text(mx, ty, text=spec["title"], font=self._font(f"t{i}", W * 0.064, True), fill=tcol)
-        bh = max(px(26) * s, min(px(40) * s, Hc * 0.085))
-        by1 = y1 - Hc * 0.075
-        by0 = by1 - bh
         dtop = ty + Hc * 0.05
         key = (i, int(W), int(by0 - dtop))
         size = self._fit.get(key)
@@ -13000,18 +13701,11 @@ class WelcomePage(tk.Canvas):
         self.create_text(mx, dtop, text=spec["text"], width=wrap, justify="center", anchor="n",
                          font=self._font(f"d{i}", size), fill=dcol)
 
-        # Start button (fades out when chosen) / the caption over the round button
-        bw = W * 0.38
-        vis = 1 - a1
+        # Start button's label (fades out when chosen) / the caption over the round button
         if vis > 0.02:
             bhov = max(0.0, min(1.0, self.btn_hov[i].x))
             body_b = blend(b_top, b_bot, (by0 - y0) / Hc)
-            fill = blend(body_b, c["accent"], bhov)
-            line = blend(c["muted"], c["accent"], max(bhov, 0.6 * h))
             txt = blend(c["text"], "#ffffff", bhov)
-            round_rect(self, mx - bw / 2, by0, mx + bw / 2, by1, px(9) * s,
-                       fill=col(blend(body_b, fill, vis)), outline=col(blend(body_b, line, vis)),
-                       width=max(1.0, px(1.5)))
             self.create_text(mx, (by0 + by1) / 2, text="Start", font=self._font(f"b{i}", W * 0.046, True),
                              fill=col(blend(body_b, txt, vis)))
             if vis > 0.5:
@@ -13883,6 +14577,12 @@ class App(tk.Tk):
             state["cv"].destroy()
         except tk.TclError:
             pass
+        # Free the old page's picture (~10 MB) now. Left to Python it waited for the cycle
+        # collector, so quick page switching piled up hundreds of MB before it ran.
+        try:
+            self.tk.call("image", "delete", state["img"].name)
+        except tk.TclError:
+            pass
         if self._drag_strips:
             self._place_drag_strips()                # back on top of the page
 
@@ -14206,8 +14906,10 @@ class App(tk.Tk):
         self._main.place_configure(x=w + 1, width=-(pw + 1))
         self._place_drag_strips()                 # the top strip starts where the page starts
 
-    def _anim_width(self, target, done=None, duration=0.20):
-        """Smooth, time-based ease-out of the sidebar width (same speed on any PC)."""
+    def _anim_width(self, target, done=None, duration=0.20, page_for=None):
+        """Smooth, time-based ease-out of the sidebar width (same speed on any PC).
+        page_for: keep the page laid out for this sidebar width (it is only moved, never
+        resized): the hover peek, where re-laying out the whole page froze the slide."""
         if self._side_anim:
             self.after_cancel(self._side_anim)
             self._side_anim = None
@@ -14216,7 +14918,7 @@ class App(tk.Tk):
         except (KeyError, ValueError, tk.TclError):
             start = int(self.side.winfo_width() or self.side.cget("width"))
         if start == target or duration <= 0:
-            self._set_side_width(target)
+            self._set_side_width(target, page_for=page_for)
             self._hires_timer(False)
             if done:
                 done()
@@ -14230,7 +14932,7 @@ class App(tk.Tk):
         # one-off relayout (25-40 ms) can't eat into the motion and make the first step jump.
         if target > start:
             self.side.configure(width=target)
-        self._main.place_configure(x=start + 1, width=-(target + 1))
+        self._main.place_configure(x=start + 1, width=-((target if page_for is None else page_for) + 1))
         self.update_idletasks()
         clock = {}
 
@@ -14241,8 +14943,8 @@ class App(tk.Tk):
             t0 = clock.setdefault("t0", began)
             t = min(1.0, (began - t0) / duration)
             e = 1 - (1 - t) ** 3
-            if t >= 1.0:
-                self._set_side_width(target)        # final, consistent sidebar + page geometry
+            if t >= 1.0:                            # final, consistent sidebar + page geometry
+                self._set_side_width(target, page_for=page_for)
             else:
                 self._main.place_configure(x=int(start + (target - start) * e) + 1)
             if t < 1.0:
@@ -14305,34 +15007,47 @@ class App(tk.Tk):
         except tk.TclError:
             return False
 
+    HOVER_OPEN_S, HOVER_CLOSE_S = 0.06, 0.35   # pointer on the rail / away, before it opens / closes
+
     def _hover_tick(self):
+        """Watch the pointer for hover-to-open. Every 16 ms while the sidebar is collapsed (so
+        it reacts at once), otherwise every 40 ms. Times are measured, not counted in ticks."""
+        now = time.perf_counter()
         try:
             inside = self._pointer_in_sidebar()
             if getattr(self, "_hover_blocked", False) and not inside:
                 self._hover_blocked = False         # pointer left after a menu-button collapse
             if self.sidebar_compact and not self._hover_open:
                 blocked = getattr(self, "_hover_blocked", False) or self._side_anim is not None
-                self._hover_in = self._hover_in + 1 if (inside and not blocked) else 0
-                if self._hover_in >= 3 and not self.busy_dialog:
+                if not (inside and not blocked):
+                    self._hover_in = 0
+                elif not self._hover_in:
+                    self._hover_in = now            # when the pointer arrived
+                elif now - self._hover_in >= self.HOVER_OPEN_S and not self.busy_dialog:
                     self._begin_overlay()
             elif self._hover_open:
-                self._hover_out = 0 if inside else self._hover_out + 1
-                if self._hover_out >= 12:                # ~0.5 s of the pointer being away
+                if inside:
+                    self._hover_out = 0
+                elif not self._hover_out:
+                    self._hover_out = now           # when the pointer left
+                elif now - self._hover_out >= self.HOVER_CLOSE_S:
                     self._hover_out = 0
                     self._close_overlay()
         except Exception:
             pass
-        if self.catcher is not None:            # follow moves, resizes, minimise and stacking
+        if self.catcher is not None and now - getattr(self, "_catcher_at", 0.0) >= 0.035:
+            self._catcher_at = now              # follow moves, resizes, minimise and stacking
             self.catcher.sync()
-        self.after(40, self._hover_tick)
+        self.after(16 if (self.sidebar_compact or self._hover_open) else 40, self._hover_tick)
 
     def _begin_overlay(self):
-        """Slide the sidebar open; the page is pushed to the right as it grows."""
+        """Slide the sidebar open. The page is pushed to the right as it grows, but keeps the
+        layout it has for the collapsed rail: moving it is cheap, re-laying it out is not."""
         if self._hover_open:
             return
         self._hover_open, self._hover_out, self._hover_in = True, 0, 0
         self._layout_sidebar(False)          # sidebar_compact stays True: the pin setting is unchanged
-        self._anim_width(self.px(252))
+        self._anim_width(self.px(252), page_for=self.px(72))
 
     def _close_overlay(self):
         if not self._hover_open:
@@ -14341,7 +15056,7 @@ class App(tk.Tk):
         def finish():
             if self._hover_open:
                 self._end_overlay(keep_expanded=False)
-        self._anim_width(self.px(72), done=finish, duration=0.18)
+        self._anim_width(self.px(72), done=finish, duration=0.18, page_for=self.px(72))
 
     def _end_overlay(self, keep_expanded):
         """Put the sidebar back into the normal layout (collapsed rail, or pinned open)."""
