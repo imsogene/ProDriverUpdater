@@ -4316,21 +4316,24 @@ class SideNav(tk.Canvas):
                              width=width, fill=blend(c["sidebar"], "#ffffff", 0.28 * strength))
 
     def _icon(self, label, cx, cy, col, bg):
-        """Small custom vector icon per tab, drawn from canvas shapes (no image files)."""
-        px = self.px
+        """Small custom vector icon per tab, drawn from canvas shapes (no image files).
+        Sizes are exact (not rounded to whole pixels, which made the small details uneven
+        and blocky) and strokes end round; the canvases that use it paint it anti-aliased."""
+        scale = self.px(100) / 100.0
+        px = lambda n: n * scale                                        # noqa: E731
         r = px(8)
-        lw = max(1, px(2))
-        thin = max(1, px(1))
+        lw = max(1.0, px(2))
+        thin = max(1.0, px(1.2))
         L = label.lower()
         if L.startswith("driver"):      # microchip: body + pins + core
             b = px(5)
             for k in (-px(3), px(3)):
-                self.create_line(cx + k, cy - r, cx + k, cy - b, fill=col, width=lw)
-                self.create_line(cx + k, cy + b, cx + k, cy + r, fill=col, width=lw)
-                self.create_line(cx - r, cy + k, cx - b, cy + k, fill=col, width=lw)
-                self.create_line(cx + b, cy + k, cx + r, cy + k, fill=col, width=lw)
-            round_rect(self, cx - b, cy - b, cx + b, cy + b, px(2), fill=bg, outline=col, width=lw)
-            self.create_rectangle(cx - px(2), cy - px(2), cx + px(2), cy + px(2), fill=col, outline="")
+                self.create_line(cx + k, cy - r, cx + k, cy - b, fill=col, width=lw, capstyle="round")
+                self.create_line(cx + k, cy + b, cx + k, cy + r, fill=col, width=lw, capstyle="round")
+                self.create_line(cx - r, cy + k, cx - b, cy + k, fill=col, width=lw, capstyle="round")
+                self.create_line(cx + b, cy + k, cx + r, cy + k, fill=col, width=lw, capstyle="round")
+            round_rect(self, cx - b, cy - b, cx + b, cy + b, px(3), fill=bg, outline=col, width=lw)
+            round_rect(self, cx - px(2), cy - px(2), cx + px(2), cy + px(2), px(1.2), fill=col, outline="")
         elif L.startswith("program"):   # app grid; the 4th tile is hollow ("new app")
             t, g = px(6), px(1)
             for dx, dy in ((-1, -1), (1, -1), (-1, 1)):
@@ -4357,7 +4360,7 @@ class SideNav(tk.Canvas):
         elif L.startswith("startup"):    # power symbol: open ring + bar
             self.create_arc(cx - r, cy - r + px(1), cx + r, cy + r + px(1), start=125, extent=290,
                             style="arc", outline=col, width=lw)
-            self.create_line(cx, cy - r - px(1), cx, cy + px(1), fill=col, width=lw)
+            self.create_line(cx, cy - r - px(1), cx, cy + px(1), fill=col, width=lw, capstyle="round")
         elif L.startswith("shutdown"):   # clock face with hands
             self.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=lw)
             self.create_line(cx, cy, cx, cy - px(5), fill=col, width=lw, capstyle="round")
@@ -4384,37 +4387,37 @@ class SideNav(tk.Canvas):
         elif L.startswith("monitor"):    # screen with a pulse line + stand
             round_rect(self, cx - r, cy - px(7), cx + r, cy + px(4), px(2), fill=bg, outline=col, width=lw)
             self.create_line(cx - px(5), cy - px(1), cx - px(2), cy - px(1), cx, cy - px(4),
-                             cx + px(2), cy + px(1), cx + px(5), cy - px(2), fill=col, width=thin)
+                             cx + px(2), cy + px(1), cx + px(5), cy - px(2), fill=col, width=thin, capstyle="round")
             self.create_line(cx, cy + px(4), cx, cy + px(7), fill=col, width=lw)
             self.create_line(cx - px(4), cy + px(8), cx + px(4), cy + px(8), fill=col, width=lw,
                              capstyle="round")
         elif L.startswith("junk"):       # magnifier over a document
-            self.create_rectangle(cx - r, cy - r, cx + px(3), cy + px(5), outline=col, width=thin)
-            self.create_line(cx - px(5), cy - px(4), cx - px(1), cy - px(4), fill=col, width=thin)
-            self.create_line(cx - px(5), cy - px(1), cx - px(1), cy - px(1), fill=col, width=thin)
+            round_rect(self, cx - r, cy - r, cx + px(3), cy + px(5), px(2), fill="", outline=col, width=thin)
+            self.create_line(cx - px(5), cy - px(4), cx - px(1), cy - px(4), fill=col, width=thin, capstyle="round")
+            self.create_line(cx - px(5), cy - px(1), cx - px(1), cy - px(1), fill=col, width=thin, capstyle="round")
             self.create_oval(cx - px(1), cy - px(1), cx + px(6), cy + px(6), fill=bg, outline=col, width=lw)
-            self.create_line(cx + px(5), cy + px(5), cx + r, cy + r, fill=col, width=lw)
+            self.create_line(cx + px(5), cy + px(5), cx + r, cy + r, fill=col, width=lw, capstyle="round")
         elif L.startswith("uninstall"):  # trash can: lid, handle, body, slats
-            self.create_line(cx - r, cy - px(4), cx + r, cy - px(4), fill=col, width=lw)
-            self.create_rectangle(cx - px(2.5), cy - r, cx + px(2.5), cy - px(4), outline=col, width=thin)
+            self.create_line(cx - r, cy - px(4), cx + r, cy - px(4), fill=col, width=lw, capstyle="round")
+            round_rect(self, cx - px(2.5), cy - r, cx + px(2.5), cy - px(3), px(1.5), fill="", outline=col, width=thin)
             self.create_polygon(cx - px(6), cy - px(2), cx + px(6), cy - px(2),
-                                cx + px(5), cy + r, cx - px(5), cy + r, fill=col, outline=col)
+                                cx + px(5), cy + r, cx - px(5), cy + r, fill=col, outline=col, width=thin)
             for k in (-px(2), px(2)):
-                self.create_line(cx + k, cy, cx + k, cy + px(5), fill=bg, width=thin)
+                self.create_line(cx + k, cy + px(0.5), cx + k, cy + px(5), fill=bg, width=thin, capstyle="round")
         elif L.startswith("setting"):   # gear: eight teeth, ring, hub
             for k in range(8):
                 a = math.radians(45 * k)
-                self.create_line(cx + math.cos(a) * px(5), cy + math.sin(a) * px(5),
+                self.create_line(cx + math.cos(a) * px(5), cy + math.sin(a) * px(5),   # square teeth
                                  cx + math.cos(a) * r, cy + math.sin(a) * r,
                                  fill=col, width=max(lw, px(3)))
-            self.create_oval(cx - px(5), cy - px(5), cx + px(5), cy + px(5), fill=col, outline="")
+            self.create_oval(cx - px(5.5), cy - px(5.5), cx + px(5.5), cy + px(5.5), fill=col, outline="")
             self.create_oval(cx - px(2), cy - px(2), cx + px(2), cy + px(2), fill=bg, outline="")
         elif L.startswith("clean"):     # broom: handle + bristle head + sparkle
-            self.create_line(cx + r, cy - r, cx - px(1), cy + px(1), fill=col, width=lw)
+            self.create_line(cx + r, cy - r, cx - px(1), cy + px(1), fill=col, width=lw, capstyle="round")
             self.create_polygon(cx - px(2), cy - px(1), cx + px(1), cy + px(2),
-                                cx - px(3), cy + r, cx - r, cy + px(2), fill=col, outline=col)
-            self.create_line(cx - px(2), cy + px(3), cx - px(4), cy + px(7), fill=bg, width=thin)
-            self.create_line(cx - px(5), cy + px(2), cx - px(6), cy + px(6), fill=bg, width=thin)
+                                cx - px(3), cy + r, cx - r, cy + px(2), fill=col, outline=col, width=thin)
+            self.create_line(cx - px(2), cy + px(3), cx - px(4), cy + px(7), fill=bg, width=thin, capstyle="round")
+            self.create_line(cx - px(5), cy + px(2), cx - px(6), cy + px(6), fill=bg, width=thin, capstyle="round")
         else:
             self.create_oval(cx - px(3), cy - px(3), cx + px(3), cy + px(3), fill=col, outline="")
 
@@ -4606,6 +4609,7 @@ class IconCanvas(tk.Canvas):
         super().__init__(parent, width=self.size, height=self.size, highlightthickness=0, bd=0)
         self.f_small = tkfont.Font(root=self, family=HEAD, size=9, weight="bold")
 
+    @aa_drawn
     def show(self, label, col, bg):
         self.configure(bg=bg)
         self.delete("all")
@@ -11240,6 +11244,7 @@ class SegmentedTabs(tk.Canvas):
             self._job = self.after(frame_delay(t0, 16), tick) if t < 1 else None
         tick()
 
+    @aa_drawn
     def _draw(self):
         self.delete("all")
         c = self.c
