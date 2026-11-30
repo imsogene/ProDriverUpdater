@@ -3030,6 +3030,8 @@ def load_settings():
     at = saved.get("shutdown_at")
     if _finite(at) and 0 < at < time.time() + SHUTDOWN_MAX_SECONDS:
         data["shutdown_at"] = float(at)
+    if saved.get("shutdown_action") in ("shutdown", "restart", "sleep", "hibernate"):
+        data["shutdown_action"] = saved["shutdown_action"]
     dash = _clean_dash(saved.get("dash"))
     if dash is not None:
         data["dash"] = dash
@@ -9543,6 +9545,82 @@ def cancel_shutdown():
     return False, (err or out or f"shutdown.exe exit code {rc}").strip()
 
 
+POWER_ACTIONS = {          # action: (verb, noun, what Windows does to open programs)
+    "shutdown": ("shut down", "Shutdown", "closes open programs"),
+    "restart": ("restart", "Restart", "closes open programs"),
+    "sleep": ("go to sleep", "Sleep", "keeps your programs open"),
+    "hibernate": ("hibernate", "Hibernate", "saves your programs to disk and turns off"),
+}
+POWER_TASK = "Scheduled power action"        # Task Scheduler task (in STARTUP_TASK_PATH) for sleep/hibernate
+
+
+def hibernate_available():
+    """Is hibernation turned on? (powercfg lists it as available.)"""
+    try:
+        rc, out, _err = run_cmd(["powercfg", "/a"], timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return True                                  # can't tell: let Windows decide
+    if "sleep states" not in out.lower():            # not English: can't read it, let Windows decide
+        return True
+    avail = out.replace("\r", "").split("\n\n")[0]   # the "available" part comes first
+    return bool(re.search(r"\bHibernat", avail, re.I))
+
+
+def _cancel_power_task():
+    _powershell(f"Unregister-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName "
+                f"{_ps_quote(POWER_TASK)} -Confirm:$false -ErrorAction SilentlyContinue", timeout=60)
+
+
+def schedule_power(action, seconds):
+    """Ask Windows to shut down / restart / sleep / hibernate in `seconds`, replacing anything
+    scheduled before. Shut down and restart use Windows' own timer; sleep and hibernate a
+    one-off Task Scheduler task. Both work even if this app is closed. Returns (ok, message)."""
+    seconds = int(max(1, min(SHUTDOWN_MAX_SECONDS, seconds)))
+    run_cmd([SHUTDOWN_EXE, "/a"], timeout=30)                  # clear an old one (error if none: fine)
+    _cancel_power_task()
+    if action in ("shutdown", "restart"):
+        rc, out, err = run_cmd([SHUTDOWN_EXE, "/s" if action == "shutdown" else "/r", "/t", str(seconds),
+                                "/c", f"Scheduled {action} set in PRO Driver Updater."], timeout=30)
+        return (True, "") if rc == 0 else (False, (err or out or f"shutdown.exe exit code {rc}").strip())
+    if action == "hibernate" and not hibernate_available():
+        return False, ("Hibernation is turned off on this PC. Turn it on with 'powercfg /hibernate on' "
+                       "(as administrator), or choose Sleep instead.")
+    return _register_power_task(action, seconds)
+
+
+def _register_power_task(action, seconds):
+    """The one-off Task Scheduler task that puts the PC to sleep or hibernates it."""
+    if action == "sleep":
+        exe = "powershell.exe"
+        args = ("-NoProfile -WindowStyle Hidden -Command \"Add-Type -AssemblyName System.Windows.Forms; "
+                "[System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)\"")
+    else:
+        exe, args = SHUTDOWN_EXE, "/h"
+    script = (
+        "$ErrorActionPreference='Stop'; $u=\"$env:USERDOMAIN\\$env:USERNAME\";"
+        f" $a=New-ScheduledTaskAction -Execute {_ps_quote(exe)} -Argument {_ps_quote(args)};"
+        f" $t=New-ScheduledTaskTrigger -Once -At ((Get-Date).AddSeconds({seconds}));"
+        " $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited;"
+        " $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;"
+        f" Register-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName {_ps_quote(POWER_TASK)}"
+        " -Description 'Set in PRO Driver Updater (Shutdown Scheduler).'"
+        " -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null")
+    try:
+        rc, out, err = _powershell(script, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return (True, "") if rc == 0 else (False, (err or out or "Task Scheduler refused")[:300])
+
+
+def cancel_power():
+    """Cancel whatever is scheduled (Windows' timer and the sleep/hibernate task)."""
+    try:
+        _cancel_power_task()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return cancel_shutdown()
+
+
 def fmt_left(secs):
     secs = max(0, int(secs))
     h, rem = divmod(secs, 3600)
@@ -9581,8 +9659,18 @@ class ShutdownTab(ttk.Frame):
 
         ttk.Label(inner, text="Auto shutdown", style="CardText.TLabel",
                   font=(HEAD, 11, "bold")).pack(anchor="w")
-        ttk.Label(inner, text="Choose when Windows should turn this PC off. You can cancel it "
-                              "any time before then.", style="CardMuted.TLabel").pack(anchor="w", pady=(px(2), px(12)))
+        ttk.Label(inner, text="Choose what Windows should do and when. You can cancel it any time "
+                              "before then, and you get a minute's warning while this app is open.",
+                  style="CardMuted.TLabel").pack(anchor="w", pady=(px(2), px(12)))
+
+        saved = app.settings.get("shutdown_action")
+        self.action = tk.StringVar(value=saved if saved in POWER_ACTIONS else "shutdown")
+        acts = ttk.Frame(inner, style="Card.TFrame")
+        acts.pack(anchor="w", pady=(0, px(10)))
+        for value, (_verb, noun, _what) in POWER_ACTIONS.items():
+            ttk.Radiobutton(acts, text=noun, value=value, variable=self.action, style="Card.TRadiobutton",
+                            command=self._action_changed).pack(side="left", padx=(0, px(22)))
+        self._warn_win = None
 
         self.mode = tk.StringVar(value="time")
         modes = ttk.Frame(inner, style="Card.TFrame")
@@ -9609,8 +9697,8 @@ class ShutdownTab(ttk.Frame):
 
         self.preview = ttk.Label(inner, text="", style="CardText.TLabel")
         self.preview.pack(anchor="w", pady=(px(14), 0))
-        ttk.Label(inner, text="When the time comes, Windows closes open programs - save your work "
-                              "before then.", style="CardWarn.TLabel").pack(anchor="w", pady=(px(4), px(14)))
+        self.caution = ttk.Label(inner, text="", style="CardWarn.TLabel")
+        self.caution.pack(anchor="w", pady=(px(4), px(14)))
 
         btns = ttk.Frame(inner, style="Card.TFrame")
         btns.pack(anchor="w")
@@ -9634,6 +9722,8 @@ class ShutdownTab(ttk.Frame):
         for v in (self.hour, self.minute, self.ampm, self.mode):
             v.trace_add("write", lambda *_a: self._update_preview())
         self._mode_changed()
+        self._action_changed()
+        self.scheduled_action = self.action.get()   # what is actually scheduled (the radios may differ)
         at = app.settings.get("shutdown_at")
         self.target = at if at and at > time.time() + 1 else None
         if not self.target and "shutdown_at" in app.settings:
@@ -9692,12 +9782,23 @@ class ShutdownTab(ttk.Frame):
             when += datetime.timedelta(days=1)
         return (when - now).total_seconds()
 
+    def _action_changed(self):
+        verb, noun, what = POWER_ACTIONS[self.action.get()]
+        self.caution.configure(
+            text=(f"When the time comes, Windows {what} - save your work before then."
+                  if self.action.get() in ("shutdown", "restart") else
+                  f"When the time comes, Windows {what}. Unsaved work is kept, but save it anyway."))
+        if not getattr(self, "target", None):
+            self.btn_go.configure(text=f"Schedule {noun.lower()}")
+        self._update_preview()
+
     def _update_preview(self):
         secs = self._target_from_inputs()
         if secs is None:
             self.preview.configure(text="Pick at least 1 minute.")
             return
-        self.preview.configure(text=f"Your PC will shut down {fmt_when(time.time() + secs)} "
+        verb = POWER_ACTIONS[self.action.get()][0]
+        self.preview.configure(text=f"Your PC will {verb} {fmt_when(time.time() + secs)} "
                                     f"(in {fmt_left(secs).rsplit(' ', 2)[0] if secs >= 3600 else fmt_left(secs)}).")
 
     # ---- actions -------------------------------------------------------------------
@@ -9707,33 +9808,45 @@ class ShutdownTab(ttk.Frame):
             messagebox.showinfo("Auto shutdown", "Pick at least 1 minute.", parent=self.app)
             return
         when = time.time() + secs
-        replace = ("\n\nThis replaces the shutdown already scheduled for "
-                   f"{fmt_when(self.target)}." if self.target else "")
+        action = self.action.get()
+        verb, noun, what = POWER_ACTIONS[action]
+        replace = (f"\n\nThis replaces the {POWER_ACTIONS[self.scheduled_action][1].lower()} already "
+                   f"scheduled for {fmt_when(self.target)}." if self.target else "")
+        lose = (" so any unsaved work will be lost." if action in ("shutdown", "restart") else ".")
         if not messagebox.askyesno(
-                "Schedule shutdown",
-                f"Shut down this PC {fmt_when(when)}?{replace}\n\n"
-                "Windows will close open programs at that time, so any unsaved work will be lost. "
-                "This keeps working even if you close this app. You can cancel it here before then.",
+                f"Schedule {noun.lower()}",
+                f"{noun} this PC {fmt_when(when)}?{replace}\n\n"
+                f"At that time Windows {what}{lose} This keeps working even if you close this app. "
+                "You can cancel it here before then.",
                 icon="question", default="yes", parent=self.app):
             return
-        ok, msg = schedule_shutdown(secs)
+        self._schedule(action, secs)
+
+    def _schedule(self, action, secs):
+        ok, msg = schedule_power(action, secs)
+        noun = POWER_ACTIONS[action][1]
         if not ok:
-            self.app.log(f"ERROR: could not schedule the shutdown: {msg}")
+            self.app.log(f"ERROR: could not schedule the {noun.lower()}: {msg}")
             messagebox.showerror("Auto shutdown", f"Windows refused the schedule:\n\n{msg}", parent=self.app)
-            return
-        self.target = when
-        self.app.settings["shutdown_at"] = when
+            return False
+        self.target, self.scheduled_action = time.time() + secs, action
+        self.app.settings["shutdown_at"] = self.target
+        self.app.settings["shutdown_action"] = action
         save_settings(self.app.settings)
-        self.app.log(f"Shutdown scheduled for {fmt_when(when)}.")
+        self.app.log(f"{noun} scheduled for {fmt_when(self.target)}.")
+        self._close_warning()
         self._refresh_status()
+        return True
 
     def cancel(self):
-        ok, msg = cancel_shutdown()
+        ok, msg = cancel_power()
         if not ok:
-            self.app.log(f"ERROR: could not cancel the shutdown: {msg}")
-            messagebox.showerror("Auto shutdown", f"Could not cancel the shutdown:\n\n{msg}", parent=self.app)
+            self.app.log(f"ERROR: could not cancel: {msg}")
+            messagebox.showerror("Auto shutdown", f"Could not cancel it:\n\n{msg}", parent=self.app)
             return
-        self.app.log("Scheduled shutdown cancelled." + (f" ({msg})" if msg else ""))
+        self.app.log(f"Scheduled {POWER_ACTIONS[self.scheduled_action][1].lower()} cancelled."
+                     + (f" ({msg})" if msg else ""))
+        self._close_warning()
         self._clear()
 
     def _clear(self):
@@ -9746,22 +9859,75 @@ class ShutdownTab(ttk.Frame):
         if self._tick:
             self.after_cancel(self._tick)
             self._tick = None
+        noun = POWER_ACTIONS[self.scheduled_action][1]
         if not self.target:
-            self.status.configure(text="No shutdown scheduled.", style="CardMuted.TLabel")
-            self.btn_cancel.configure(state="disabled")
-            self.btn_go.configure(text="Schedule shutdown")
+            self.status.configure(text="Nothing scheduled.", style="CardMuted.TLabel")
+            self.btn_cancel.configure(state="disabled", text="Cancel")
+            self.btn_go.configure(text=f"Schedule {POWER_ACTIONS[self.action.get()][1].lower()}")
             return
         left = self.target - time.time()
         if left <= 0:
-            self.status.configure(text="Shutting down now...", style="CardWarn.TLabel")
+            self.status.configure(text=f"{noun} now...", style="CardWarn.TLabel")
             self.app.settings.pop("shutdown_at", None)
             save_settings(self.app.settings)
+            self._close_warning()
+            self.target = None
             return
-        self.status.configure(text=f"Shutdown {fmt_when(self.target)} - {fmt_left(left)} left",
+        self.status.configure(text=f"{noun} {fmt_when(self.target)} - {fmt_left(left)} left",
                               style="CardGood.TLabel")
-        self.btn_cancel.configure(state="normal")
+        self.btn_cancel.configure(state="normal", text=f"Cancel {noun.lower()}")
         self.btn_go.configure(text="Reschedule")
+        if left <= 60:
+            self._show_warning(left)
         self._tick = self.after(1000, self._refresh_status)
+
+    # ---- the last-minute warning ---------------------------------------------------
+    def _show_warning(self, left):
+        """A small always-on-top window for the last minute: Postpone 10 minutes, or Cancel."""
+        verb, noun, what = POWER_ACTIONS[self.scheduled_action]
+        text = f"Your PC will {verb} in {int(left)} seconds"
+        w = self._warn_win
+        if w is not None and w.winfo_exists():
+            w._head.configure(text=text)
+            return
+        c, px = self.app.c, self.app.px
+        w = self._warn_win = tk.Toplevel(self.app)
+        w.title("PRO Driver Updater")
+        w.attributes("-topmost", True)
+        w.resizable(False, False)
+        w.configure(bg=c["surface"])
+        w.protocol("WM_DELETE_WINDOW", self._close_warning)
+        body = ttk.Frame(w, style="Card.TFrame", padding=(px(24), px(20)))
+        body.pack(fill="both", expand=True)
+        w._head = ttk.Label(body, text=text, style="CardText.TLabel", font=(HEAD, 13, "bold"))
+        w._head.pack(anchor="w")
+        ttk.Label(body, text=f"Scheduled in Auto shutdown. Windows {what}.", style="CardMuted.TLabel").pack(
+            anchor="w", pady=(px(4), px(16)))
+        row = ttk.Frame(body, style="Card.TFrame")
+        row.pack(anchor="e")
+        GradientButton(row, text="Postpone 10 min", style="Accent.TButton", command=self._postpone).pack(side="left")
+        GradientButton(row, text=f"Cancel {noun.lower()}", command=self.cancel).pack(side="left", padx=(px(8), 0))
+        w.update_idletasks()
+        x = (w.winfo_screenwidth() - w.winfo_reqwidth()) // 2
+        y = (w.winfo_screenheight() - w.winfo_reqheight()) // 3
+        w.geometry(f"+{x}+{y}")
+        set_titlebar_dark(w, self.app.theme == "dark")     # match the app, not a white bar
+        try:
+            w.bell()
+        except tk.TclError:
+            pass
+
+    def _close_warning(self):
+        w, self._warn_win = self._warn_win, None
+        if w is not None:
+            try:
+                w.destroy()
+            except tk.TclError:
+                pass
+
+    def _postpone(self):
+        if self.target:
+            self._schedule(self.scheduled_action, max(60, self.target - time.time()) + 600)
 
 
 # --------------------------------------------------------------------------
