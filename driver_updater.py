@@ -3201,6 +3201,16 @@ def load_settings():
         data["skip"] = {str(p)[:40]: {str(k)[:300]: str(v)[:60] for k, v in list(d.items())[:500]
                                       if isinstance(k, str) and isinstance(v, str)}
                         for p, d in list(skip.items())[:20] if isinstance(d, dict)}
+    alerts = saved.get("alerts")
+    if isinstance(alerts, dict):
+        a = {}
+        for k in ("on", "popup"):
+            if isinstance(alerts.get(k), bool):
+                a[k] = alerts[k]
+        for k, lo, hi in (("cpu", 50, 100), ("mem", 50, 100), ("cpu_temp", 60, 110), ("gpu_temp", 60, 110)):
+            if _finite(alerts.get(k)):
+                a[k] = int(max(lo, min(hi, alerts[k])))
+        data["alerts"] = a
     return data
 
 
@@ -10895,6 +10905,7 @@ class MonitorTab(ttk.Frame):
         self.counters = None
         self._ip = ""
         self._hz = 0
+        self._sensors = {}
 
         # ---- PC specs strip ----
         scard, sin = self._card(self, padding=(px(18), px(12)))
@@ -11033,9 +11044,16 @@ class MonitorTab(ttk.Frame):
                 self.counters = None
             self._ip = local_ip()
             self._hz = display_refresh_hz()
+            w = getattr(self.app, "alerts", None)
+            if w is not None:
+                w.fast_sensors = True
+                w._sensor_at = 0.0                       # read temperatures right away
             self._sample()
         elif not shown and self._visible:
             self._visible = False
+            w = getattr(self.app, "alerts", None)
+            if w is not None:
+                w.fast_sensors = False
             if self._job:
                 self.after_cancel(self._job)
                 self._job = None
@@ -11078,7 +11096,7 @@ class MonitorTab(ttk.Frame):
             "cpu": (s.get("cpu") or platform_cpu_name() or "Unknown processor", cpu_sub or loading),
             "ram": (f"{fmt_bytes(mem['total'])} RAM", s.get("ram_desc", loading)),
             "gpu": ((s.get("gpus") or ["—" if not self._specs_loading else "…"])[0],
-                    " · ".join(x for x in (f"{self._hz} Hz display" if self._hz else "",
+                    " · ".join(x for x in (self._gpu_live(), f"{self._hz} Hz display" if self._hz else "",
                                                 " + ".join(s.get("gpus", [])[1:2])) if x)),
             "disk": (f"{fmt_bytes(total, 0)} across {len(drives)} drive{'s' if len(drives) != 1 else ''}",
                      " · ".join(kset)),
@@ -11119,8 +11137,10 @@ class MonitorTab(ttk.Frame):
         if per_core:
             active = sum(1 for v in per_core if v >= CoreGrid.ACTIVE)
             self.core_grid.set_values(per_core)
+            t = self._sensors.get("cpu_temp")
             self.cpu_cores_lbl.configure(
-                text=f"{active} of {len(per_core)} logical processors active (over {CoreGrid.ACTIVE:.0f}%)")
+                text=f"{active} of {len(per_core)} logical processors active (over {CoreGrid.ACTIVE:.0f}%)"
+                     + (f"   ·   {t:.0f} °C" if t is not None else ""))
         elif not self.core_grid.values:
             self.core_grid.set_values([0.0] * len(cores))
             self.cpu_cores_lbl.configure(text=f"{len(cores)} logical processors")
@@ -11182,6 +11202,25 @@ class MonitorTab(ttk.Frame):
             self._show_specs()
         self._disk_tick += 1
 
+    # ---- temperatures (read by the app's AlertWatcher) ------------------------------
+    def _gpu_live(self):
+        g = (self._sensors.get("gpus") or [None])[0]
+        if not g:
+            return ""
+        parts = []
+        if g.get("temp") is not None:
+            parts.append(f"{g['temp']:.0f} °C")
+        if g.get("load") is not None:
+            parts.append(f"{g['load']:.0f}% busy")
+        if g.get("mem_used") is not None and g.get("mem_total"):
+            parts.append(f"{fmt_bytes(g['mem_used'] * 2 ** 20)} / {fmt_bytes(g['mem_total'] * 2 ** 20, 0)} VRAM")
+        return " · ".join(parts)
+
+    def show_sensors(self, s):
+        self._sensors = s or {}
+        if self._visible:
+            self._show_specs()
+
     # ---- theme ----------------------------------------------------------------------
     def apply_colors(self, c):
         for g in (self.cpu_graph, self.mem_graph, self.core_grid, self.disk_list,
@@ -11197,6 +11236,214 @@ class MonitorTab(ttk.Frame):
             t = lg.create_text(x + px(13), px(7), text=text, anchor="w", fill=c["muted"], font=(FONT, 8))
             x = lg.bbox(t)[2] + px(16)
         lg.configure(width=x)
+
+
+# ---- sensors: temperatures and GPU load (best effort: not every PC reports them) -------------
+def _nvidia_smi():
+    p = shutil.which("nvidia-smi")
+    if p:
+        return p
+    p = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvidia-smi.exe")
+    return p if os.path.isfile(p) else None
+
+
+def read_sensors():
+    """{'cpu_temp': °C or None, 'gpus': [{name, temp, load, mem_used, mem_total}]}. Slow-ish
+    (a PowerShell call): run it off the UI thread, every few seconds at most."""
+    out = {"cpu_temp": None, "gpus": []}
+    try:                                     # thermal zones, in tenths of a kelvin; no admin needed
+        rc, txt, _e = _powershell(
+            "(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction Stop |"
+            " ForEach-Object { $_.HighPrecisionTemperature }) -join ','", timeout=20)
+        temps = [int(t) / 10 - 273.15 for t in re.findall(r"\d+", txt) if int(t) > 2000]
+        temps = [t for t in temps if 5 < t < 125]                 # drop placeholder readings
+        if temps:
+            out["cpu_temp"] = round(max(temps))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    smi = _nvidia_smi()
+    if smi:
+        try:
+            rc, txt, _e = run_cmd([smi, "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total",
+                                   "--format=csv,noheader,nounits"], timeout=10)
+            for line in txt.strip().splitlines() if rc == 0 else []:
+                f = [x.strip() for x in line.split(",")]
+                if len(f) == 5:
+                    num = lambda v: float(v) if re.fullmatch(r"[\d.]+", v) else None   # noqa: E731
+                    out["gpus"].append({"name": f[0], "temp": num(f[1]), "load": num(f[2]),
+                                        "mem_used": num(f[3]), "mem_total": num(f[4])})
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return out
+
+
+def windows_popup(title, text, level="Warning"):
+    """A notification-area balloon (becomes a Windows notification on 10/11). Fire and forget."""
+    script = ("Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;"
+              "$n = New-Object System.Windows.Forms.NotifyIcon;"
+              f"$n.Icon = [System.Drawing.SystemIcons]::{'Warning' if level == 'Warning' else 'Information'};"
+              f"$n.Text = 'PRO Driver Updater'; $n.Visible = $true;"
+              f"$n.ShowBalloonTip(10000, {_ps_quote(title)}, {_ps_quote(text)}, '{level}');"
+              "Start-Sleep -Seconds 12; $n.Dispose()")
+    try:
+        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                          "-Command", script], creationflags=CREATE_NO_WINDOW,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+ALERT_DEFAULTS = {"on": True, "popup": True, "cpu": 90, "mem": 90, "cpu_temp": 90, "gpu_temp": 87}
+
+
+class AlertWatcher:
+    """Watches the PC in the background, whichever page is open: CPU or memory pinned high for
+    five minutes, a hot CPU or graphics card, a drive that fills up. Each raises a bell item on
+    the Dashboard and (at most once an hour per alert) a Windows notification. Cheap: one CPU and
+    memory reading every 5 s; temperatures once a minute (every few seconds while Monitor is open)."""
+
+    TICK_MS = 5000
+    SUSTAIN = 300                   # seconds a reading must stay high before it counts
+    COOLDOWN = 3600                 # seconds between two popups for the same alert
+    SENSOR_EVERY = 60
+
+    def __init__(self, app, start=True):
+        self.app = app
+        self.active = {}            # key -> bell item (dict, plus "at")
+        self.sensors = None         # newest read_sensors() result
+        self.fast_sensors = False   # Monitor is on screen
+        self._prev = None
+        self._since = {}
+        self._popped = {}
+        self._sensor_at = 0.0
+        self._sensing = False
+        self._listeners = []
+        self._job = app.after(self.TICK_MS, self._tick) if start else None
+
+    def cfg(self):
+        c = dict(ALERT_DEFAULTS)
+        c.update(self.app.settings.get("alerts", {}))
+        return c
+
+    def on_sensors(self, fn):
+        self._listeners.append(fn)
+
+    # ---- loop ----------------------------------------------------------------------------
+    def _tick(self):
+        self._job = self.app.after(self.TICK_MS, self._tick)
+        try:
+            self.check(time.time())
+        except Exception as exc:                        # never let the watcher take the app down
+            write_crash_log("alerts", repr(exc))
+
+    def check(self, now, cpu=None, mem=None, drives=None):
+        """One look. Readings can be passed in (tests); otherwise they are read here."""
+        c = self.cfg()
+        if not c["on"]:
+            if self.active:
+                self.active.clear()
+                self._changed()
+            self._since.clear()
+            return
+        if cpu is None:
+            cur = cpu_times()
+            cpu = usage_from(self._prev, cur) if self._prev else None
+            self._prev = cur
+        if mem is None:
+            mem = memory_status()["pct"]
+        before = set(self.active)
+        m = int(self.SUSTAIN // 60)
+        self._sustained("cpu", cpu, c["cpu"], now, "Your processor has been very busy",
+                        f"Above {c['cpu']}% for over {m} minutes", "A program may be stuck. Open Monitor to see the busiest ones.")
+        self._sustained("mem", mem, c["mem"], now, "Memory is almost used up",
+                        f"Above {c['mem']}% for over {m} minutes", "Close programs you are not using, or see which use most in Monitor.")
+        s = self.sensors or {}
+        self._level("cpu_temp", s.get("cpu_temp"), c["cpu_temp"], "Your processor is running hot",
+                    "°C", "Check that the fans and vents are not blocked.")
+        for i, g in enumerate(s.get("gpus", [])):
+            self._level(f"gpu_temp{i}", g.get("temp"), c["gpu_temp"], f"{g.get('name') or 'Graphics card'} is running hot",
+                        "°C", "Check the case airflow; lower the game or render settings if it stays hot.")
+        if drives is None and int(now) // 5 % 12 == 0:         # drives about once a minute
+            try:
+                drives = list_drives()
+            except Exception:
+                drives = None
+        if drives is not None:
+            for k in [k for k in self.active if k.startswith("disk:")]:
+                if not any("disk:" + d["letter"] == k and d["pct"] >= 95 for d in drives):
+                    del self.active[k]
+            for d in drives:
+                if d["pct"] >= 95 and not d.get("removable"):
+                    self._raise("disk:" + d["letter"], f"Drive {d['letter']} is nearly full",
+                                f"{fmt_bytes(d['free'], 1)} left", "Run Cleanup to free some space.", now, "clean")
+        if now - self._sensor_at >= (5 if self.fast_sensors else self.SENSOR_EVERY) and not self._sensing:
+            self._read_sensors(now)
+        if set(self.active) != before:
+            self._changed()
+
+    def _sustained(self, key, value, limit, now, title, sub, detail):
+        if value is None:
+            return
+        if value >= limit:
+            self._since.setdefault(key, now)
+            if now - self._since[key] >= self.SUSTAIN:
+                self._raise(key, title, sub, detail, now, "monitor")
+        elif value < limit - 10:
+            self._since.pop(key, None)
+            self.active.pop(key, None)
+
+    def _level(self, key, value, limit, title, unit, detail):
+        if value is None:
+            return
+        if value >= limit:
+            self._raise(key, title, f"{value:.0f} {unit} (alert at {limit} {unit})", detail, time.time(), "monitor")
+        elif value < limit - 8:
+            self.active.pop(key, None)
+
+    def _raise(self, key, title, sub, detail, now, icon):
+        fresh = key not in self.active
+        self.active[key] = dict(title=title, sub=sub, detail=detail, kind="bad", icon=icon,
+                                at=self.active.get(key, {}).get("at", now))
+        if fresh and self.cfg()["popup"] and now - self._popped.get(key, 0) >= self.COOLDOWN:
+            self._popped[key] = now
+            windows_popup(title, f"{sub}. {detail}")
+            try:
+                self.app.log(f"Alert: {title} ({sub})")
+            except Exception:
+                pass
+
+    def _changed(self):
+        dash = getattr(self.app, "dashboard", None)
+        if dash is not None:
+            dash.refresh()
+
+    def _read_sensors(self, now):
+        self._sensing = True
+        self._sensor_at = now
+
+        def work():
+            try:
+                s = read_sensors()
+            except Exception:
+                s = {"cpu_temp": None, "gpus": []}
+            self.app.ui(lambda: self._sensors_ready(s))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _sensors_ready(self, s):
+        self._sensing = False
+        self._sensor_at = time.time()
+        self.sensors = s
+        for fn in self._listeners:
+            try:
+                fn(s)
+            except Exception:
+                pass
+
+    def stop(self):
+        if self._job:
+            self.app.after_cancel(self._job)
+            self._job = None
 
 
 def tidy_cpu_name(name):
@@ -11595,6 +11842,31 @@ class SettingsTab(ttk.Frame):
         self.note = ttk.Label(inner, text="", style="CardMuted.TLabel", wraplength=px(900), justify="left")
         self.note.grid(row=6, column=0, columnspan=3, sticky="w", pady=(px(12), 0))
         self._after = None
+
+        # ---- Alerts ----
+        acard = tk.Frame(self, highlightthickness=1, bd=0)
+        acard.pack(fill="x", pady=(px(14), 0))
+        app._cards.append(acard)
+        al = ttk.Frame(acard, style="Card.TFrame", padding=(px(22), px(14)))
+        al.pack(fill="x")
+        al.columnconfigure(0, weight=1)
+        self.alert_btns = {}
+        for row, (key, title) in enumerate((("on", "PC alerts"),
+                                            ("popup", "Windows notifications for alerts (at most hourly each)"))):
+            ttk.Label(al, text=title, style="CardText.TLabel").grid(row=row * 3, column=0, sticky="w",
+                                                                   pady=(px(14) if row else 0, 0))
+            b = ttk.Frame(al, style="Card.TFrame")
+            b.grid(row=row * 3, column=1, rowspan=2, sticky="e", pady=(px(14) if row else 0, 0))
+            on = GradientButton(b, text="On", width=8, command=lambda k=key: self._set_alert(k, True))
+            off = GradientButton(b, text="Off", width=8, command=lambda k=key: self._set_alert(k, False))
+            on.pack(side="left")
+            off.pack(side="left", padx=(px(8), 0))
+            self.alert_btns[key] = (on, off)
+        self.alert_note = ttk.Label(al, text="", style="CardMuted.TLabel", wraplength=px(760), justify="left")
+        self.alert_note.grid(row=1, column=0, sticky="w", pady=(px(2), 0))
+        al.bind("<Configure>", lambda e: self.alert_note.configure(wraplength=max(px(200), e.width - px(440))),
+                add="+")
+
         self.refresh()
 
         # ---- About ----
@@ -11644,6 +11916,14 @@ class SettingsTab(ttk.Frame):
         app = self.app
         for name, style in self.theme_button_styles(app.theme).items():
             getattr(self, "btn_" + name).configure(style=style)
+        cfg = dict(ALERT_DEFAULTS, **app.settings.get("alerts", {}))
+        for key, (on, off) in self.alert_btns.items():
+            on.configure(style="Accent.TButton" if cfg[key] else "TButton")
+            off.configure(style="TButton" if cfg[key] else "Accent.TButton")
+        self.alert_note.configure(text=(
+            f"Bell warnings when the processor or memory stays above {cfg['cpu']}% for 5 minutes, the "
+            f"processor passes {cfg['cpu_temp']} °C or the graphics card {cfg['gpu_temp']} °C, or a drive is 95% full.")
+            if cfg["on"] else "Off: nothing is watched in the background.")
         # (These lines used to sit after the return in theme_button_styles, so they never ran:
         # the blur percentage and its explanation were never shown.)
         v = app.settings["blur"]
@@ -11659,6 +11939,14 @@ class SettingsTab(ttk.Frame):
             msg = ("Blur is on. Cards, tables and logs stay solid so text is easy to read; the "
                    "sidebar and background are frosted glass.")
         self.note.configure(text=msg)
+
+    def _set_alert(self, key, value):
+        self.app.settings.setdefault("alerts", {})[key] = value
+        save_settings(self.app.settings)
+        self.refresh()
+        w = getattr(self.app, "alerts", None)
+        if w is not None:
+            w.check(time.time())                         # clears the bell at once when turned off
 
     def theme_button_styles(self, theme):
         """Style of the Dark / Light buttons when `theme` is active (the active one is filled).
@@ -14224,7 +14512,16 @@ class DashboardTab(ttk.Frame):
                                   kind="bad" if d["pct"] >= 95 else "warn", icon="clean",
                                   detail=f"{fmt_bytes(d['free'], 1)} free of {fmt_bytes(d['total'], 1)}",
                                   open=lambda: self._open(self.app.cleaner)))
-        return items
+        return self._live_alerts() + items
+
+    def _live_alerts(self):
+        """Monitor alerts that are happening now (full drives are already listed above)."""
+        w = getattr(self.app, "alerts", None)
+        if w is None:
+            return []
+        return [dict(title=a["title"], sub=f"{a['sub']}  ·  since {dash_ago(a['at'])}", kind=a["kind"],
+                     icon=a["icon"], detail=a["detail"], open=lambda: self._open(self.app.monitor_tab))
+                for k, a in w.active.items() if not k.startswith("disk:")]
 
     def toggle_notifications(self):
         """Bell click: open the panel, or close it if it is already open."""
@@ -14260,7 +14557,7 @@ class DashboardTab(ttk.Frame):
         except Exception:
             drives = []
         full = [d for d in drives if d["pct"] >= 90]
-        n_att = len(attention) + (1 if full else 0)
+        n_att = len(attention) + (1 if full else 0) + len(self._live_alerts())
         last = self._last_check()
         self.bell.set_count(n_att)
         app.set_nav_badge(self, str(n_att) if n_att else ("✓" if last else None),
@@ -15744,6 +16041,8 @@ class App(tk.Tk):
         self.palette = CommandPalette(self)            # Ctrl+K from anywhere
         self.bind_all("<Control-k>", self.palette.toggle)
         self.bind_all("<Control-K>", self.palette.toggle)
+        self.alerts = AlertWatcher(self)                # CPU / memory / heat / disk alerts
+        self.alerts.on_sensors(self.monitor_tab.show_sensors)
         self.side_nav.refresh()
         self.foot_nav.refresh()
         self.seg_tabs.refresh()
@@ -16092,7 +16391,7 @@ class App(tk.Tk):
                "Shutdown Scheduler": "Turn your PC off automatically at a time you choose.",
                "Monitor": "Live view of your PC: specs, CPU, memory, drives and the busiest programs.",
                "Dashboard": "Here's how your PC is doing.",
-               "Settings": "Appearance and window effects."
+               "Settings": "Appearance, PC alerts and app updates."
                }.get(title, "")
         if sub:
             self.page_sub.configure(text=sub)
