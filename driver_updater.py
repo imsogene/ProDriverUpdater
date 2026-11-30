@@ -1894,6 +1894,87 @@ def verify_startup_entries(entries, timeout=180):
             e["verify_kind"] = "bad"
 
 
+STARTUP_TASK_PATH = "\\PRO Driver Updater\\"         # Task Scheduler folder for delayed starts
+
+
+def _startup_task_name(e):
+    return "Delayed start - " + re.sub(r'[\\/:*?"<>|]+', " ", e["name"]).strip()[:120]
+
+
+def _startup_command_parts(e):
+    """(program, arguments) the entry runs."""
+    cmd, target = (e.get("command") or "").strip(), e.get("target") or ""
+    if cmd.startswith('"'):
+        rest = cmd[1:].split('"', 1)[1] if '"' in cmd[1:] else ""
+    elif target and cmd.lower().startswith(target.lower()):
+        rest = cmd[len(target):]
+    else:
+        rest = cmd.split(" ", 1)[1] if " " in cmd else ""
+    return os.path.expandvars(target), rest.strip()
+
+
+def startup_delays():
+    """{entry id: delay in seconds} for the delayed starts this app set up."""
+    script = ("$ErrorActionPreference='SilentlyContinue'; $out=@(); "
+              f"foreach($t in @(Get-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)})){{"
+              " $d=''; if($t.Triggers.Count){$d=[string]$t.Triggers[0].Delay};"
+              " $out+=[pscustomobject]@{desc=[string]$t.Description;delay=$d}};"
+              " ConvertTo-Json -InputObject $out -Compress")
+    try:
+        rc, out, _err = _powershell(script, timeout=60)
+        items = json.loads(out or "[]")
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {}
+    found = {}
+    for it in items if isinstance(items, list) else [items]:
+        m = re.search(r"startup-id:([0-9a-f]{16})", str(it.get("desc", "")))
+        d = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(it.get("delay", "")))
+        if m and d:
+            found[m.group(1)] = int(d.group(1) or 0) * 3600 + int(d.group(2) or 0) * 60 + int(d.group(3) or 0)
+    return found
+
+
+def set_startup_delay(e, seconds):
+    """Start the entry `seconds` after you sign in, instead of straight away: its normal entry
+    is switched off (Task Manager's switch) and a Task Scheduler task starts it later.
+    seconds=0 removes the delay and switches the normal entry back on."""
+    name = _startup_task_name(e)
+    if seconds:
+        exe, args = _startup_command_parts(e)
+        if not exe:
+            raise RuntimeError("couldn't tell which program this entry starts")
+        arg = f" -Argument {_ps_quote(args)}" if args else ""
+        script = (
+            "$ErrorActionPreference='Stop'; $u=\"$env:USERDOMAIN\\$env:USERNAME\";"
+            f" $a=New-ScheduledTaskAction -Execute {_ps_quote(exe)}{arg};"
+            " $t=New-ScheduledTaskTrigger -AtLogOn -User $u;"
+            f" $t.Delay='PT{int(seconds)}S';"
+            " $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited;"
+            # no time limit: Task Scheduler would otherwise stop a long-running app after 72 hours
+            " $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries"
+            " -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew;"
+            f" Register-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName {_ps_quote(name)}"
+            f" -Description {_ps_quote('Started after sign-in by PRO Driver Updater. startup-id:' + e['id'])}"
+            " -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null")
+        rc, out, err = _powershell(script, timeout=60)
+        if rc != 0:
+            raise RuntimeError((err or out or "Task Scheduler refused the task")[:300])
+        set_startup_enabled(e, False)
+        e["delay"] = int(seconds)
+    else:
+        rc, out, err = _powershell(
+            "$ErrorActionPreference='Stop';"
+            f" Unregister-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName {_ps_quote(name)}"
+            " -Confirm:$false", timeout=60)
+        if rc != 0 and "No MSFT_ScheduledTask objects found" not in (err + out):
+            raise RuntimeError((err or out or "Task Scheduler refused")[:300])
+        e["delay"] = 0
+
+
+def fmt_delay(seconds):
+    return f"{seconds // 60} min" if seconds % 60 == 0 else f"{seconds} s"
+
+
 def set_startup_enabled(e, enabled):
     """Turn a startup entry on or off exactly the way Task Manager does."""
     if enabled:
@@ -7774,7 +7855,8 @@ class StartupTab(ttk.Frame):
 
         intro = ttk.Label(self, text="Tick the apps that should start with Windows and untick the rest, "
                                      "then press Apply. Each app's file and digital signature are checked. "
-                                     "Nothing is deleted - it is the same switch Task Manager uses.",
+                                     "Nothing is deleted - it is the same switch Task Manager uses. Apps you "
+                                     "need but not at once can start a little later instead: Delay start.",
                           style="Muted.TLabel", wraplength=px(1000), justify="left")
         intro.pack(fill="x", pady=(0, px(10)))
         bar = ttk.Frame(self, style="App.TFrame")
@@ -7786,6 +7868,9 @@ class StartupTab(ttk.Frame):
         self.btn_undo.pack(side="left", padx=(px(8), 0))
         self.btn_open = GradientButton(bar, text="Open location", command=self.open_location)
         self.btn_open.pack(side="left", padx=(px(8), 0))
+        self.btn_delay = GradientButton(bar, text="Delay start…", command=self._delay_menu)
+        self.btn_delay.pack(side="left", padx=(px(8), 0))
+        self.menu = tk.Menu(self, tearoff=0)
         self.search = tk.StringVar()
         self.search.trace_add("write", lambda *_a: self._render())
         ttk.Label(bar, text="Search").pack(side="left", padx=(px(18), px(6)))
@@ -7832,7 +7917,7 @@ class StartupTab(ttk.Frame):
     def set_enabled(self, enabled):
         self.enabled = enabled
         st = "normal" if enabled else "disabled"
-        for w in (self.btn_scan, self.btn_undo, self.btn_open, self.entry):
+        for w in (self.btn_scan, self.btn_undo, self.btn_open, self.btn_delay, self.entry):
             w.configure(state=st)
         self._refresh_btn()
 
@@ -7856,7 +7941,64 @@ class StartupTab(ttk.Frame):
     def _state_text(self, e):
         if e["id"] in self.pending:
             return "Will enable" if self.pending[e["id"]] else "Will disable"
+        if e.get("delay"):
+            return f"Delayed {fmt_delay(e['delay'])}"
         return "Enabled" if e["enabled"] else "Disabled"
+
+    # ---- delayed start ------------------------------------------------------
+    DELAYS = ((60, "1 minute"), (120, "2 minutes"), (300, "5 minutes"))
+
+    def _delay_menu(self):
+        sel = self.tree.selection()
+        e = self.entries.get(sel[0]) if sel else None
+        if not e:
+            messagebox.showinfo("Delay start", "Click an app in the list first.", parent=self.app)
+            return
+        c, m = self.app.c, self.menu
+        m.delete(0, "end")
+        m.configure(bg=c["surface2"], fg=c["text"], activebackground=c["accent"],
+                    activeforeground=c["accent_text"], bd=0, font=(FONT, 10))
+        for secs, text in self.DELAYS:
+            mark = "✓  " if e.get("delay") == secs else "     "
+            m.add_command(label=f"{mark}Start {text} after sign-in", command=lambda s=secs: self._delay(e, s))
+        if e.get("delay"):
+            m.add_separator()
+            m.add_command(label="     Start straight away (remove the delay)", command=lambda: self._delay(e, 0))
+        b = self.btn_delay
+        m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    def _delay(self, e, secs):
+        app = self.app
+        if app.busy or e.get("delay", 0) == secs:
+            return
+        if secs and "all users" in e["source"] and not messagebox.askyesno(
+                "Delay start",
+                f"{e['name']} starts for every user of this PC. Delaying it switches off that "
+                "entry for everyone (as Task Manager would) and starts it later for you only.\n\n"
+                "Continue?", parent=app):
+            return
+        self.pending.pop(e["id"], None)
+        app._set_busy(True, f"Changing when {e['name']} starts...")
+        app.run_task(self._delay_worker, (e, secs), critical=True)
+
+    def _delay_worker(self, e, secs):
+        app = self.app
+        try:
+            set_startup_delay(e, secs)
+            if not secs:
+                set_startup_enabled(e, True)
+            app.log(f"[OK]     {e['name']} will start " + (f"{fmt_delay(secs)} after sign-in" if secs
+                                                         else "straight away when you sign in"))
+            ok, msg = True, (f"{e['name']} now starts {fmt_delay(secs)} after you sign in." if secs
+                             else f"{e['name']} starts straight away again.")
+        except Exception as exc:
+            app.log(f"[FAILED] {e['name']}: couldn't change its start: {exc}")
+            ok, msg = False, f"Couldn't change when {e['name']} starts - see the log."
+        app.ui(lambda: self._delay_done(ok, msg))
+
+    def _delay_done(self, ok, msg):
+        self.app._set_busy(False, msg, ok=ok)
+        self.start_scan()
 
     def _tags(self, e, n):
         tags = (["checked"] if e["id"] in self.pending else []) + ["odd" if n % 2 else "even"]
@@ -7975,6 +8117,11 @@ class StartupTab(ttk.Frame):
                 verify_startup_entries(entries)
             except Exception as exc:          # list still useful without the signature check
                 self.app.log(f"Could not verify startup apps: {exc}")
+            delays = startup_delays()         # delayed starts set up here: they do start (later)
+            for e in entries:
+                e["delay"] = delays.get(e["id"], 0)
+                if e["delay"]:
+                    e["enabled"] = True
         except Exception as exc:
             entries, err = [], str(exc)
         finally:
@@ -8035,6 +8182,8 @@ class StartupTab(ttk.Frame):
         ok = failed = 0
         for e, want in changes:
             try:
+                if not want and e.get("delay"):          # a delayed start switched off: its task goes too
+                    set_startup_delay(e, 0)
                 set_startup_enabled(e, want)
                 ok += 1
                 app.log(f"[OK]     {e['name']} will {'start' if want else 'no longer start'} with Windows")
