@@ -1592,6 +1592,165 @@ def fmt_size(kb):
     return f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb:.0f} MB" if mb >= 1 else f"{kb} KB"
 
 
+# ---- leftovers after uninstalling -------------------------------------------------------------
+# Folder names never offered (shared by many programs or part of Windows), at any level.
+LEFTOVER_NEVER = {"windows", "microsoft", "common files", "windowsapps", "packages", "temp", "programs",
+                  "microsoft shared", "windows defender", "windows nt", "system32", "installer",
+                  "package cache", "nvidia", "nvidia corporation", "intel", "amd", "realtek", "google",
+                  "mozilla", "apple", "adobe", "oracle", "java", "python", "steam", "dotnet", ".net",
+                  "reference assemblies", "msbuild", "internet explorer", "windows kits", "users"}
+
+
+def _norm_name(s):
+    """'Foo Bar 2.3 (x64)' -> 'foobar': letters and digits only, version and bitness dropped."""
+    s = re.sub(r"\(.*?\)|\bv?\d+(\.\d+)+\b|\b(x64|x86|64-bit|32-bit|version)\b", " ", s.lower())
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _folder_size(path, limit=20000):
+    total = n = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+            n += 1
+            if n >= limit:
+                return total
+    return total
+
+
+def find_leftovers(removed, installed):
+    """What the removed programs left behind: [dict(kind 'folder'|'registry', path, why, size)].
+    Only clear matches, never a shared or system place, never anything a program that is still
+    installed uses (its folder, or its publisher's folder/key)."""
+    keep_locs = [os.path.normcase(os.path.abspath(e["location"])) for e in installed if e.get("location")]
+    keep_pubs = {_norm_name(e.get("publisher", "")) for e in installed} - {""}
+    keep_names = {_norm_name(e["name"]) for e in installed}
+    app_dir = os.path.normcase(os.path.dirname(os.path.abspath(sys.executable)))
+    roots = [os.environ.get(v, "") for v in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData",
+                                             "LOCALAPPDATA", "APPDATA")]
+    roots = [r for r in dict.fromkeys(roots) if r and os.path.isdir(r)]
+    protected = {os.path.normcase(os.path.abspath(p)) for p in roots + [
+        os.environ.get("SystemRoot", r"C:\Windows"), os.environ.get("USERPROFILE", ""), os.path.expanduser("~")]
+        if p}
+    out, seen = [], set()
+
+    def safe_folder(path):
+        p = os.path.normcase(os.path.abspath(path))
+        if p in seen or p in protected or len(p) <= 3 or not os.path.isdir(path):
+            return False
+        if os.path.basename(p) in LEFTOVER_NEVER:
+            return False
+        if p == app_dir or app_dir.startswith(p + os.sep):          # this app itself
+            return False
+        for loc in keep_locs:                                        # used by a program still installed
+            if loc == p or loc.startswith(p + os.sep) or p.startswith(loc + os.sep):
+                return False
+        return True
+
+    def add_folder(path, why):
+        if safe_folder(path):
+            seen.add(os.path.normcase(os.path.abspath(path)))
+            out.append({"kind": "folder", "path": path, "why": why, "size": _folder_size(path)})
+
+    for e in removed:
+        name, pub = _norm_name(e["name"]), _norm_name(e.get("publisher", ""))
+        if len(name) < 4 or name in keep_names:          # too vague, or another version still installed
+            continue
+        if e.get("location"):
+            add_folder(e["location"], f"{e['name']}'s install folder")
+        for root in roots:
+            try:
+                kids = os.listdir(root)
+            except OSError:
+                continue
+            for d in kids:
+                nd = _norm_name(d)
+                full = os.path.join(root, d)
+                if nd == name:
+                    add_folder(full, f"Named after {e['name']}")
+                elif pub and nd == pub and os.path.isdir(full):          # Publisher\Program
+                    try:
+                        subs = os.listdir(full)
+                    except OSError:
+                        subs = []
+                    for s in subs:
+                        if _norm_name(s) == name:
+                            add_folder(os.path.join(full, s), f"Named after {e['name']}")
+                    if pub not in keep_pubs and subs and all(_norm_name(s) == name for s in subs):
+                        add_folder(full, f"{e.get('publisher')}'s folder (only held {e['name']})")
+        # registry: Software\Publisher\Program, and the uninstall entry if it was left behind
+        if winreg is not None:
+            for hive, hname in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
+                for base in ("Software", r"Software\WOW6432Node"):
+                    for pkey in {e.get("publisher", "").strip(), e["name"].split(" ")[0]} - {""}:
+                        if _norm_name(pkey) in LEFTOVER_NEVER or _norm_name(pkey) in keep_names:
+                            continue
+                        bare = re.sub(r"\s*\(.*?\)|\s+v?\d+(\.\d+)+.*$", "", e["name"]).strip()   # no version
+                        for sub in dict.fromkeys((f"{base}\\{pkey}\\{e['name']}", f"{base}\\{pkey}\\{bare}")):
+                            try:
+                                winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY).Close()
+                            except OSError:
+                                continue
+                            path = f"{hname}\\{sub}"
+                            if path.lower() not in seen:
+                                seen.add(path.lower())
+                                out.append({"kind": "registry", "path": path, "why": f"Settings of {e['name']}",
+                                            "size": 0})
+            try:
+                winreg.OpenKey(e["hive"], UNINSTALL_KEY + "\\" + e["subkey"], 0,
+                               winreg.KEY_READ | e["view"]).Close()
+                key = UNINSTALL_KEY
+                if e["view"] == winreg.KEY_WOW64_32KEY and e["hive"] == winreg.HKEY_LOCAL_MACHINE:
+                    key = re.sub(r"(?i)^software\\", r"SOFTWARE\\WOW6432Node\\", key, count=1)   # as reg.exe sees it
+                path = ("HKLM" if e["hive"] == winreg.HKEY_LOCAL_MACHINE else "HKCU") + "\\" + key + "\\" + e["subkey"]
+                out.append({"kind": "registry", "path": path, "why": f"{e['name']} is still listed as installed",
+                            "size": 0})
+            except (OSError, KeyError):
+                pass
+    # a folder inside another offered folder goes with it: list only the outer one
+    folders = [os.path.normcase(os.path.abspath(it["path"])) for it in out if it["kind"] == "folder"]
+    return [it for it in out if it["kind"] != "folder" or not any(
+        os.path.normcase(os.path.abspath(it["path"])).startswith(f + os.sep) for f in folders)]
+
+
+def recycle(path):
+    """Move a file or folder to the Recycle Bin (it can be restored from there). Raises OSError."""
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", ctypes.c_void_p), ("wFunc", ctypes.c_uint), ("pFrom", ctypes.c_wchar_p),
+                    ("pTo", ctypes.c_wchar_p), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", ctypes.c_int),
+                    ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_wchar_p)]
+    FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 4, 0x10, 0x40, 0x400
+    op = SHFILEOPSTRUCTW(None, FO_DELETE, os.path.abspath(path) + "\0", None,
+                         FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI, 0, None, None)
+    rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if rc != 0 or op.fAnyOperationsAborted:
+        raise OSError(f"Windows couldn't move it to the Recycle Bin (code {rc:#x})")
+
+
+def backups_dir():
+    base = os.path.dirname(settings_path() or os.path.join(tempfile.gettempdir(), "x"))
+    path = os.path.join(base, "Backups")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def remove_registry_key(path):
+    """Export the key to a .reg backup (double-click it to restore), then delete it.
+    Returns the backup file. Raises RuntimeError."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", path)[-120:]
+    backup = os.path.join(backups_dir(), f"{time.strftime('%Y%m%d-%H%M%S')}_{safe}.reg")
+    rc, out, err = run_cmd(["reg", "export", path, backup, "/y"], timeout=60)
+    if rc != 0 or not os.path.isfile(backup):
+        raise RuntimeError("couldn't back the key up first, so it was left alone: " + (err or out).strip()[:200])
+    rc, out, err = run_cmd(["reg", "delete", path, "/f"], timeout=60)
+    if rc != 0:
+        raise RuntimeError((err or out).strip()[:200] or "Windows refused")
+    return backup
+
+
 def uninstall_command(e):
     """Command line that removes the program. Windows Installer packages use msiexec with a basic
     progress window and no prompts; everything else runs the program's own (quiet if offered) uninstaller."""
@@ -6964,6 +7123,7 @@ class UninstallTab(ttk.Frame):
         ok = skipped = failed = 0
         total = len(items)
         restart = False
+        self._removed = []
         for i, e in enumerate(items):
             app.progress_to(i / total, (i + 0.9) / total, 0.4)
             app.log(f"Uninstalling {e['name']}...")
@@ -6973,6 +7133,7 @@ class UninstallTab(ttk.Frame):
                 status, detail = "failed", str(exc)
             if status == "removed":
                 ok += 1
+                self._removed.append(e)
                 restart = restart or "restart" in detail
                 app.log(f"[OK]     {e['name']} was removed" + (f" ({detail})" if detail else ""))
             elif status == "cancelled":
@@ -6991,7 +7152,123 @@ class UninstallTab(ttk.Frame):
         messagebox.showinfo("Uninstall finished",
                             f"{ok} removed, {skipped} cancelled, {failed} failed.{extra}", parent=app)
         self.selected.clear()
-        self.start_scan()
+        removed = list(getattr(self, "_removed", []))
+        if removed:                                   # look for what the uninstallers left behind
+            app.status.set("Looking for leftovers of the removed programs...")
+
+            def work():
+                try:
+                    found = find_leftovers(removed, read_installed_programs())
+                except Exception as exc:
+                    app.log(f"Leftover scan failed: {exc}")
+                    found = []
+                app.ui(lambda: self._leftovers_found(found))
+            threading.Thread(target=work, daemon=True).start()
+        else:
+            self.start_scan()
+
+    def _leftovers_found(self, found):
+        app = self.app
+        app.log(f"Leftovers found: {len(found)}." if found else "No leftovers found.")
+        if found:
+            LeftoversDialog(app, found, on_close=self.start_scan)
+        else:
+            app.status.set("No leftovers found.")
+            self.start_scan()
+
+
+class LeftoversDialog(tk.Toplevel):
+    """What uninstallers left behind, ticked for removal: folders go to the Recycle Bin and
+    registry keys are backed up to a .reg file first, so all of it can be brought back."""
+
+    def __init__(self, app, items, on_close=None):
+        super().__init__(app)
+        self.app, self.items, self.on_close = app, items, on_close
+        self.ticked = set(range(len(items)))
+        c, px = app.c, app.px
+        self.title("Leftovers found")
+        self.configure(bg=c["surface"])
+        self.transient(app)
+        self.protocol("WM_DELETE_WINDOW", self._done)
+        body = ttk.Frame(self, style="Card.TFrame", padding=(px(22), px(18)))
+        body.pack(fill="both", expand=True)
+        total = sum(it["size"] for it in items)
+        ttk.Label(body, text=f"{len(items)} leftover{'s' if len(items) != 1 else ''} found"
+                  + (f" · {fmt_bytes(total)}" if total else ""),
+                  style="CardText.TLabel", font=(HEAD, 13, "bold")).pack(anchor="w")
+        ttk.Label(body, text="The uninstallers left these behind. Untick anything you want to keep. Folders go "
+                             "to the Recycle Bin and settings are backed up first, so you can bring them back.",
+                  style="CardMuted.TLabel", wraplength=px(640), justify="left").pack(anchor="w", pady=(px(4), px(12)))
+        self.tree = ttk.Treeview(body, columns=("sel", "what", "why", "size"), show="headings", height=min(10, len(items)),
+                                 selectmode="none")
+        for col, text, w, anchor in (("sel", "", 36, "center"), ("what", "Leftover", 380, "w"),
+                                     ("why", "Why it's listed", 230, "w"), ("size", "Size", 80, "e")):
+            self.tree.heading(col, text=text, anchor="w" if anchor == "w" else anchor)
+            self.tree.column(col, width=px(w), anchor=anchor, stretch=(col == "what"))
+        for i, it in enumerate(items):
+            label = ("Folder  " if it["kind"] == "folder" else "Setting  ") + it["path"]
+            self.tree.insert("", "end", iid=str(i), values=(CHECKED, label, it["why"],
+                                                            fmt_bytes(it["size"]) if it["size"] else ""))
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<Button-1>", self._click)
+        row = ttk.Frame(body, style="Card.TFrame")
+        row.pack(anchor="e", pady=(px(14), 0))
+        self.btn = GradientButton(row, text=f"Remove selected ({len(items)})", style="Accent.TButton",
+                                  command=self._remove)
+        self.btn.pack(side="left")
+        GradientButton(row, text="Keep all", command=self._done).pack(side="left", padx=(px(8), 0))
+        self.update_idletasks()
+        self.geometry(f"+{app.winfo_rootx() + px(120)}+{app.winfo_rooty() + px(120)}")
+        set_titlebar_dark(self, app.theme == "dark")
+        self.grab_set()
+
+    def _click(self, e):
+        iid = self.tree.identify_row(e.y)
+        if not iid:
+            return
+        i = int(iid)
+        self.ticked ^= {i}
+        self.tree.set(iid, "sel", CHECKED if i in self.ticked else UNCHECKED)
+        n = len(self.ticked)
+        self.btn.configure(text=f"Remove selected ({n})", state="normal" if n else "disabled")
+
+    def _remove(self):
+        chosen = [self.items[i] for i in sorted(self.ticked)]
+        self.btn.configure(state="disabled", text="Removing…")
+        app = self.app
+
+        def work():
+            done = failed = 0
+            for it in chosen:
+                try:
+                    if it["kind"] == "folder":
+                        recycle(it["path"])
+                        app.log(f"[OK]     Moved to the Recycle Bin: {it['path']}")
+                    else:
+                        backup = remove_registry_key(it["path"])
+                        app.log(f"[OK]     Removed {it['path']} (backup: {backup})")
+                    done += 1
+                except Exception as exc:
+                    failed += 1
+                    app.log(f"[FAILED] {it['path']}: {exc}")
+            app.ui(lambda: self._removed(done, failed))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _removed(self, done, failed):
+        msg = f"{done} leftover{'s' if done != 1 else ''} removed" + (f", {failed} failed - see the log." if failed else ".")
+        self.app.status.set(msg)
+        if failed:
+            messagebox.showwarning("Leftovers", msg, parent=self)
+        self._done()
+
+    def _done(self):
+        try:
+            self.grab_release()
+            self.destroy()
+        except tk.TclError:
+            pass
+        if self.on_close:
+            self.on_close()
 
 
 UPDATER_GRADIENT = ("#7c5cff", "#2f8cff")
