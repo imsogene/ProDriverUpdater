@@ -3036,7 +3036,7 @@ def build_cleanup_plan(items, ticked, drive="C:\\"):
 # GUI
 # --------------------------------------------------------------------------
 CHECKED, UNCHECKED = "☑", "☐"
-APP_VERSION = "1.1.0"   # bump for every release; the GitHub release tag must match (v1.1.0)
+APP_VERSION = "1.2.0"   # bump for every release; the GitHub release tag must match (v1.2.0)
 APP_WINDOW_TITLE = "Gene's Driver Updater"   # also how a second copy of the app finds this one
 FONT = "Segoe UI"       # body text  -> Manrope when available
 
