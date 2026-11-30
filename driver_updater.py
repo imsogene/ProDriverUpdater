@@ -276,19 +276,81 @@ def install_driver_updates(update_ids, log):
         pythoncom.CoUninitialize()
 
 
-def create_restore_point():
-    """Returns (success, message)."""
-    cmd = ("Checkpoint-Computer -Description 'Before driver update (Driver Updater)' "
-           "-RestorePointType MODIFY_SETTINGS -ErrorAction Stop")
+RESTORE_POINT_NAME = "Before driver update (PRO Driver Updater)"
+
+# Makes a restore point and proves it exists. Windows normally skips a new one when another
+# was made in the last 24 hours (SystemRestorePointCreationFrequency); that limit is lifted
+# for this one call and the original value put back. Prints CREATED|<time>, SKIPPED or OFF.
+_RESTORE_PS = r"""
+$ErrorActionPreference = 'Stop'
+$key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+$name = 'SystemRestorePointCreationFrequency'
+$old = (Get-ItemProperty -Path $key -Name $name -ErrorAction SilentlyContinue).$name
+$last = Get-ComputerRestorePoint -ErrorAction SilentlyContinue | Sort-Object SequenceNumber | Select-Object -Last 1
+$before = if ($last) { $last.SequenceNumber } else { -1 }
+try {
+    Set-ItemProperty -Path $key -Name $name -Value 0 -Type DWord
+    Checkpoint-Computer -Description '__NAME__' -RestorePointType MODIFY_SETTINGS
+} catch {
+    $m = $_.Exception.Message
+    if ($m -match 'disabled|turned off|0x80070422|service cannot be started') { 'OFF|' + $m; exit 0 }
+    throw
+} finally {
+    if ($null -eq $old) { Remove-ItemProperty -Path $key -Name $name -ErrorAction SilentlyContinue }
+    else { Set-ItemProperty -Path $key -Name $name -Value $old -Type DWord }
+}
+$new = Get-ComputerRestorePoint -ErrorAction SilentlyContinue | Sort-Object SequenceNumber | Select-Object -Last 1
+if ($new -and $new.SequenceNumber -ne $before) {
+    'CREATED|' + $new.ConvertToDateTime($new.CreationTime).ToString('HH:mm')
+} else { 'SKIPPED' }
+"""
+
+
+def _powershell(script, timeout=300):
     proc = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive",
-         "-ExecutionPolicy", "Bypass", "-Command", cmd],
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-        creationflags=CREATE_NO_WINDOW, timeout=300,
-    )
-    if proc.returncode == 0:
-        return True, (proc.stderr or proc.stdout or "").strip()
-    return False, (proc.stderr or proc.stdout or "Unknown error").strip()
+        creationflags=CREATE_NO_WINDOW, timeout=timeout)
+    return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+
+
+def create_restore_point():
+    """Make a restore point and check it really exists. Returns (status, message):
+    'created' (message: its time), 'skipped' (Windows made none), 'off' (System Protection
+    is off for the system drive) or 'error'."""
+    try:
+        rc, out, err = _powershell(_RESTORE_PS.replace("__NAME__", RESTORE_POINT_NAME))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "error", str(e)
+    line = (out.splitlines() or [""])[-1]
+    if rc == 0 and line.startswith("CREATED|"):
+        return "created", line.split("|", 1)[1]
+    if rc == 0 and line.startswith("OFF|"):
+        return "off", line.split("|", 1)[1]
+    if rc == 0 and line == "SKIPPED":
+        return "skipped", "Windows didn't create one (System Protection may be off)."
+    msg = err or out or "Unknown error"
+    if re.search(r"disabled|turned off|0x80070422", msg, re.I):
+        return "off", msg
+    return "error", msg
+
+
+def open_system_restore(parent=None):
+    """Open Windows' System Restore (to go back to a restore point)."""
+    try:
+        subprocess.Popen([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "rstrui.exe")])
+    except OSError as e:
+        kw = {"parent": parent} if parent is not None else {}
+        messagebox.showerror("System Restore", f"Couldn't open System Restore ({e}).", **kw)
+
+
+def enable_system_protection():
+    """Turn System Protection on for the system drive. Returns (ok, message)."""
+    try:
+        rc, out, err = _powershell("Enable-ComputerRestore -Drive \"$env:SystemDrive\\\" -ErrorAction Stop")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return rc == 0, (err or out)
 
 
 # --------------------------------------------------------------------------
@@ -12060,7 +12122,14 @@ class DriverList(tk.Canvas):
         lx = sx0 - px(10)
         self.create_text(lx, cy, text=label, anchor="e", font=self.f_sub,
                          fill=c["muted"] if busy else c["text"])
-        self._hits.append((lx - self.f_sub.measure(label) - px(4), 0, sx1 + px(4), hh, "restore"))
+        lx0 = lx - self.f_sub.measure(label)
+        self._hits.append((lx0 - px(4), 0, sx1 + px(4), hh, "restore"))
+        link = "Open System Restore"                               # the way back after a bad driver
+        rx = lx0 - px(26)
+        if rx - self.f_head.measure(link) > x + lw + px(12) + self.f_sub.measure("·   " + info) + px(20):
+            self.create_text(rx, cy, text=link, anchor="e", font=self.f_head, fill=c["accent"])
+            self.create_text(rx + px(13), cy, text="·", anchor="center", font=self.f_sub, fill=c["muted"])
+            self._hits.append((rx - self.f_head.measure(link) - px(4), 0, rx + px(4), hh, "rstrui"))
 
     def _thumb(self, w, h):
         total, view = len(self.rows) * self.row_h, h - self.head_h
@@ -12192,6 +12261,8 @@ class DriverList(tk.Canvas):
             self.on_toggle_all()
         elif hit == "restore":
             self.restore_var.set(not self.restore_var.get())
+        elif hit == "rstrui":
+            open_system_restore(self)
         else:
             i = self._row_at(e.y)
             if i is not None:
@@ -16515,17 +16586,27 @@ class App(tk.Tk):
             self.progress_to(0.04, 0.12)
             if restore_point:
                 self.log("Creating restore point...")
-                ok, msg = create_restore_point()
-                if ok:
-                    self.log("Restore point request sent. (Windows skips it if System "
-                             "Protection is off or one was made in the last 24h.)"
-                             + (f" {msg}" if msg else ""))
+                status, msg = create_restore_point()
+                if status == "off" and self.ask_from_thread(
+                        "System Protection is off",
+                        "System Protection (restore points) is turned off for your system drive, "
+                        "so no restore point can be made.\n\nTurn it on now? Windows then keeps a "
+                        "few restore points, using a small share of the drive.\n\nChoose No to "
+                        "continue without a restore point, or to cancel next."):
+                    ok, why = enable_system_protection()
+                    self.log("System Protection turned on." if ok else f"Couldn't turn on System Protection: {why}")
+                    if ok:
+                        status, msg = create_restore_point()
+                if status == "created":
+                    self.log(f"Restore point created at {msg}: \"{RESTORE_POINT_NAME}\". If a driver "
+                             "causes trouble, use Open System Restore on this page to go back.")
+                    self.ui(lambda m=msg: self.status.set(f"Restore point created at {m}. Installing..."))
                 else:
-                    self.log(f"Restore point failed: {msg}")
+                    self.log(f"No restore point: {msg}")
                     if not self.ask_from_thread(
-                        "Restore point failed",
-                        "Could not create a restore point:\n\n" + msg[:400] +
-                        "\n\nContinue installing anyway?",
+                        "No restore point",
+                        "A restore point couldn't be created:\n\n" + msg[:400] +
+                        "\n\nContinue installing without one?",
                     ):
                         self.log("Cancelled by user.")
                         self.ui(lambda: self._set_busy(False, "Cancelled.", ok=None))
