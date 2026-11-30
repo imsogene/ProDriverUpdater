@@ -1,0 +1,23 @@
+{
+  "include": ["driver_updater.py"],
+  "exclude": ["build", "dist", "**/__pycache__"],
+  "pythonVersion": "3.14",
+  "pythonPlatform": "Windows",
+  "typeCheckingMode": "standard",
+
+  "reportOptionalSubscript": "none",
+  "reportOptionalMemberAccess": "none",
+  "reportOptionalOperand": "none",
+  "reportOptionalIterable": "none",
+  "reportOptionalCall": "none",
+  "reportIncompatibleMethodOverride": "none",
+
+  "reportCallIssue": "warning",
+  "reportArgumentType": "warning",
+  "reportAttributeAccessIssue": "warning",
+  "reportOperatorIssue": "warning",
+  "reportPossiblyUnboundVariable": "warning",
+
+  "reportRedeclaration": "error",
+  "reportUndefinedVariable": "error"
+}

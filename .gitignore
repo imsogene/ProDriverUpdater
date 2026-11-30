@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Build output (rebuild with build_exe.bat)
+build/
+dist/
+*.spec
+DriverUpdater.exe
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
