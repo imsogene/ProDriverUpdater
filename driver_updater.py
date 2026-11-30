@@ -12463,11 +12463,15 @@ def round_card_corners(card, c, px, flush=False, inner=None, edge=None, radius=C
     except (tk.TclError, KeyError):
         table_top = False
     big = 3 * R
+    # A border's 1-px line must sit on the cap's last pixel column/row (where the card's own
+    # border is), so bordered shapes end 1 px in. A borderless panel fills right to the edge;
+    # ending 1 px in there left a step where the right/bottom caps meet the panel.
+    far = R if edge == "" else R - 1
     for corner, cv in caps:
         cv.delete("all")
         cv.configure(bg=c["bg"])
-        x0 = 0 if corner in ("nw", "sw") else R - 1 - big
-        y0 = 0 if corner in ("nw", "ne") else R - 1 - big
+        x0 = 0 if corner in ("nw", "sw") else far - big
+        y0 = 0 if corner in ("nw", "ne") else far - big
         fill = inner or (c["surface2"] if (table_top and corner in ("nw", "ne")) else c["surface"])
         img = getattr(cv, "_aa_image", None) or AAImage(cv)
         cv._aa_image = img
