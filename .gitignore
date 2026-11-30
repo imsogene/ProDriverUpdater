@@ -13,3 +13,6 @@ DriverUpdater.exe
 Thumbs.db
 .vscode/
 .idea/
+
+# Release files (made by release.ps1)
+release/

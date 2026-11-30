@@ -80,7 +80,7 @@ echo ============================================
 echo.
 echo Double-click it. Windows will ask for Administrator permission.
 echo.
-pause
+if not defined NOPAUSE pause
 exit /b 0
 
 :fail
@@ -89,5 +89,5 @@ echo ****  The build did not finish. Read the messages above.  ****
 echo If you saw "Python was not found; run without arguments to install from
 echo the Microsoft Store", install Python from python.org instead.
 echo.
-pause
+if not defined NOPAUSE pause
 exit /b 1

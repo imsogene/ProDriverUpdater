@@ -2511,8 +2511,205 @@ def build_cleanup_plan(items, ticked, drive="C:\\"):
 # GUI
 # --------------------------------------------------------------------------
 CHECKED, UNCHECKED = "☑", "☐"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1.0"   # bump for every release; the GitHub release tag must match (v1.1.0)
 FONT = "Segoe UI"       # body text  -> Manrope when available
+
+
+# --------------------------------------------------------------------------
+# Updating the app itself, from the newest release on GitHub. A release carries the built
+# DriverUpdater.exe and DriverUpdater.exe.sha256 (make them with release.ps1). The app
+# compares versions, downloads the new exe, checks it, and swaps it in while closed.
+# --------------------------------------------------------------------------
+UPDATE_REPO = "imsogene/ProDriverUpdater"
+UPDATE_ASSET = "DriverUpdater.exe"
+UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+UPDATE_PAGE = f"https://github.com/{UPDATE_REPO}/releases"
+UPDATE_DOWNLOAD_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
+
+
+class UpdateError(Exception):
+    """A failed update step. kind: 'none' (nothing published / repo not public),
+    'offline', 'busy' (GitHub rate limit), 'bad' (a broken or unexpected file), 'fail'."""
+
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def is_frozen_app():
+    """True when running as the built DriverUpdater.exe (which can replace itself)."""
+    return bool(getattr(sys, "frozen", False)) and sys.executable.lower().endswith(".exe")
+
+
+def release_notes_lines(body, limit=4):
+    """The first few lines of a release's notes as plain text (Markdown marks removed)."""
+    out = []
+    for line in (body or "").replace("\r", "").split("\n"):
+        if line.lstrip().startswith("#"):                     # a heading, not a change
+            continue
+        line = re.sub(r"^\s*([-*+]|\d+[.)])\s*", "", line).strip()
+        line = re.sub(r"[*_`]+", "", re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)).strip()
+        if line:
+            out.append(line if len(line) <= 110 else line[:107].rstrip() + "…")
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_latest_release(timeout=15):
+    """The newest published release: dict(version, tag, name, notes, published (datetime or
+    None), page, url, size, sha_url). Raises UpdateError."""
+    req = urllib.request.Request(UPDATE_API, headers={
+        "User-Agent": f"PRO-Driver-Updater/{APP_VERSION}", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            rel = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise UpdateError("none", "No releases are published on GitHub yet (or the repository "
+                                      "is private).")
+        if e.code in (403, 429):
+            raise UpdateError("busy", "GitHub is limiting requests right now. Try again in a few minutes.")
+        raise UpdateError("fail", f"GitHub answered with an error ({e.code}).")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise UpdateError("offline", "Couldn't reach GitHub. Check your internet connection.")
+    except ValueError:
+        raise UpdateError("fail", "GitHub sent an answer that couldn't be read.")
+    tag = str(rel.get("tag_name") or "")
+    if not re.search(r"\d", tag):
+        raise UpdateError("fail", f"The newest release has no version number in its tag ({tag or 'none'}).")
+    assets = {str(a.get("name", "")).lower(): a for a in rel.get("assets") or []}
+    exe = assets.get(UPDATE_ASSET.lower())
+    sha = assets.get(UPDATE_ASSET.lower() + ".sha256")
+    published = None
+    try:
+        published = datetime.datetime.strptime(str(rel.get("published_at")), "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        pass
+    return {"version": tag.lstrip("vV"), "tag": tag, "name": str(rel.get("name") or tag),
+            "notes": release_notes_lines(rel.get("body")), "published": published,
+            "page": str(rel.get("html_url") or UPDATE_PAGE),
+            "url": str(exe.get("browser_download_url", "")) if exe else "",
+            "size": int(exe.get("size") or 0) if exe else 0,
+            "sha_url": str(sha.get("browser_download_url", "")) if sha else ""}
+
+
+def is_newer(version, than=APP_VERSION):
+    return vkey(version) > vkey(than)
+
+
+def download_update(rel, progress, cancelled):
+    """Download the release's exe to %TEMP% and check it (size, a Windows program, and the
+    SHA-256 published with it). progress(done, total); cancelled() -> True stops it.
+    Returns the file's path. Raises UpdateError."""
+    url = rel.get("url") or ""
+    if not url.startswith(UPDATE_DOWNLOAD_PREFIX) or not url.lower().endswith(".exe"):
+        raise UpdateError("bad", f"The release has no {UPDATE_ASSET} to download.")
+    folder = os.path.join(tempfile.gettempdir(), "ProDriverUpdater-update")
+    os.makedirs(folder, exist_ok=True)
+    dest = os.path.join(folder, f"DriverUpdater-{re.sub(r'[^0-9A-Za-z.]', '', rel['version'])}.exe")
+    part = dest + ".part"
+    digest, done = hashlib.sha256(), 0
+    headers = {"User-Agent": f"PRO-Driver-Updater/{APP_VERSION}"}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r, \
+                open(part, "wb") as f:
+            total = int(r.headers.get("Content-Length") or rel.get("size") or 0)
+            while True:
+                if cancelled():
+                    raise UpdateError("cancel", "Download cancelled.")
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                if done == 0 and not chunk.startswith(b"MZ"):
+                    raise UpdateError("bad", "The download isn't a Windows program, so it was not used.")
+                f.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                progress(done, total)
+        if rel.get("size") and done != rel["size"]:
+            raise UpdateError("bad", "The download was incomplete. Please try again.")
+        if rel.get("sha_url"):
+            if not rel["sha_url"].startswith(UPDATE_DOWNLOAD_PREFIX):
+                raise UpdateError("bad", "The release's checksum file is in an unexpected place.")
+            with urllib.request.urlopen(urllib.request.Request(rel["sha_url"], headers=headers),
+                                        timeout=30) as r:
+                want = re.findall(r"[0-9a-fA-F]{64}", r.read(4096).decode("ascii", "replace"))
+            if not want or want[0].lower() != digest.hexdigest():
+                raise UpdateError("bad", "The download's checksum doesn't match the release, so it "
+                                         "was deleted.")
+        os.replace(part, dest)
+        return dest
+    except UpdateError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise UpdateError("offline", f"The download stopped ({e}).")
+    finally:
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+
+
+def install_update(new_exe, wait_pid=None):
+    """Start a small helper that waits for this app to close, swaps the new exe in (putting
+    the old one back if anything fails) and starts it. The caller then closes the app.
+    Only for the built exe (see is_frozen_app). wait_pid: the process to wait for (this
+    one). Raises UpdateError."""
+    wait_pid = int(wait_pid or os.getpid())
+    target = sys.executable
+    if not is_frozen_app():
+        raise UpdateError("fail", "Updating replaces DriverUpdater.exe; this copy runs from source.")
+    if not (os.path.isfile(new_exe) and os.access(os.path.dirname(target) or ".", os.W_OK)):
+        raise UpdateError("fail", "Windows won't let the app replace its own file in this folder.")
+    helper = os.path.join(os.path.dirname(new_exe), "install-update.cmd")
+    # 1. Wait until the app's process has exited (up to two minutes). Windows lets a running
+    #    exe be renamed, so without this the new version could start beside the old one.
+    # 2. Move the old exe aside, retrying while it is still in use (up to a minute), copy the
+    #    new one in (or put the old one back if that fails), and start it.
+    # 3. Delete the old copy once Windows lets go of it, then the helper itself.
+    # 'ping' stands in for 'timeout', which fails without a console window.
+    script = "\r\n".join([
+        "@echo off", "setlocal",
+        f'set "TARGET={target}"', f'set "NEW={new_exe}"', 'set "OLD=%TARGET%.old"',
+        f'set "PID={wait_pid}"', "set /a W=0", "set /a TRIES=0", "set /a C=0",
+        ":waitpid", "set /a W+=1",
+        "if %W% GTR 120 goto move",
+        'tasklist /FI "PID eq %PID%" /NH 2>nul | find " %PID% " >nul',
+        "if errorlevel 1 goto move",
+        "ping -n 2 127.0.0.1 >nul", "goto waitpid",
+        ":move", "set /a TRIES+=1",
+        'if exist "%OLD%" del /f /q "%OLD%" >nul 2>nul',
+        'move /y "%TARGET%" "%OLD%" >nul 2>nul',
+        "if not errorlevel 1 goto swap",
+        "if %TRIES% GEQ 60 goto start",
+        "ping -n 2 127.0.0.1 >nul", "goto move",
+        ":swap",
+        'copy /y "%NEW%" "%TARGET%" >nul 2>nul',
+        'if errorlevel 1 (move /y "%OLD%" "%TARGET%" >nul 2>nul & goto start)',
+        'del /f /q "%NEW%" >nul 2>nul',
+        ":start",
+        'start "" "%TARGET%"',
+        ":cleanup", "set /a C+=1",
+        'del /f /q "%OLD%" >nul 2>nul',
+        'if not exist "%OLD%" goto end',
+        "if %C% GEQ 30 goto end",
+        "ping -n 2 127.0.0.1 >nul", "goto cleanup",
+        ":end",
+        '(goto) 2>nul & del "%~f0"', ""])
+    try:
+        with open(helper, "w", encoding="oem", newline="") as f:
+            f.write(script)
+    except (UnicodeEncodeError, LookupError):
+        raise UpdateError("fail", "The app's folder name has characters the installer can't use.")
+    except OSError as e:
+        raise UpdateError("fail", f"Couldn't prepare the installer ({e}).")
+    try:
+        subprocess.Popen(["cmd.exe", "/c", helper], creationflags=CREATE_NO_WINDOW | 0x00000200,  # new group
+                         close_fds=True, cwd=os.path.dirname(new_exe))
+    except OSError as e:
+        raise UpdateError("fail", f"Couldn't start the installer ({e}).")
 HEAD = "Segoe UI"       # headings, menu, buttons -> Poppins when available
 
 
@@ -3899,8 +4096,8 @@ class GradientButton(tk.Canvas):
     def _parent_bg(self):
         """Background of the container, so the pill blends into cards and pages alike."""
         par = self.master
-        try:
-            return par.cget("bg")                                  # plain tk widgets
+        try:                                                       # plain tk widgets (as #rrggbb:
+            return self.winfo_rgb_hex(par.cget("bg"))              # it may be a name, e.g. a default)
         except tk.TclError:
             pass
         try:
@@ -10246,6 +10443,347 @@ def platform_cpu_name():
         return ""
 
 
+class UpdatePanel(tk.Canvas):
+    """The About card's app update panel: check GitHub for a newer release, show what's new,
+    download it with a progress ring, then restart into the new version.
+    States: idle, checking, current, available, downloading, ready, error, none."""
+
+    GRADS = {"accent": ("#6a2ee0", "#c84fe6"), "good": ("#0e9f6e", "#5eead4"),
+             "bad": ("#c2410c", "#fb923c"), "muted": ("#4b4766", "#8d87a8")}
+    MOVING = ("checking", "downloading", "available")       # states with an animation
+
+    def __init__(self, parent, app):
+        super().__init__(parent, height=app.px(130), highlightthickness=0, bd=0)
+        self.app, self.px = app, app.px
+        self.state, self.rel, self.err, self.path = "idle", None, None, None
+        self.p = self.shown_p = 0.0                         # download progress 0..1 (real / drawn)
+        self.done_b = self.total_b = 0
+        self.speed, self._speed_mark = 0.0, (0.0, 0)
+        self.checked_at, self.phase, self._job = None, 0.0, None
+        self._cancel = threading.Event()
+        self._link = None
+        self.f_head = tkfont.Font(root=self, family=HEAD, size=13, weight="bold")
+        self.f_sub = tkfont.Font(root=self, family=FONT, size=10)
+        self.f_chip = tkfont.Font(root=self, family=HEAD, size=9, weight="bold")
+        self.f_pct = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
+        self.f_link = tkfont.Font(root=self, family=FONT, size=9, weight="bold")
+        self.btn_host = tk.Frame(self, bd=0, highlightthickness=0,
+                                 bg=(getattr(app, "c", None) or PALETTES["dark"])["surface"])
+        self.btn = GradientButton(self.btn_host, text="Check for updates", style="Accent.TButton",
+                                  command=self._primary)
+        self.btn.pack(side="left")
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.tag_bind("link", "<Button-1>", lambda _e: self._open_page())
+        self.tag_bind("link", "<Enter>", lambda _e: self.configure(cursor="hand2"))
+        self.tag_bind("link", "<Leave>", lambda _e: self.configure(cursor=""))
+
+    # ---- actions ----------------------------------------------------------------------
+    def check(self, quiet=False):
+        """Ask GitHub for the newest release (in the background)."""
+        if self.state in ("checking", "downloading"):
+            return
+        self.state, self.err = "checking", None
+        self._changed()
+
+        def work():
+            try:
+                rel, err = fetch_latest_release(), None
+            except UpdateError as e:
+                rel, err = None, e
+            except Exception as e:                              # never leave it spinning
+                rel, err = None, UpdateError("fail", f"Something went wrong ({e}).")
+            self.app.ui(lambda: self._checked(rel, err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _checked(self, rel, err):
+        self.checked_at = time.time()
+        if err is not None:
+            self.state, self.err = ("none" if err.kind == "none" else "error"), err
+        else:
+            self.rel = rel
+            self.state = "available" if is_newer(rel["version"]) else "current"
+        self._changed()
+
+    def download(self):
+        if self.app.busy:
+            self._fail(UpdateError("fail", "Another task is running. Update when it has finished."))
+            return
+        rel = self.rel
+        self.state, self.err, self.p, self.shown_p = "downloading", None, 0.0, 0.0
+        self.done_b, self.total_b, self.speed = 0, rel.get("size") or 0, 0.0
+        self._speed_mark = (time.perf_counter(), 0)
+        self._cancel.clear()
+        self._changed()
+
+        def progress(done, total):                           # (in the download thread)
+            self.done_b, self.total_b = done, total or self.total_b
+            self.p = done / self.total_b if self.total_b else 0.0
+            t, b = self._speed_mark
+            now = time.perf_counter()
+            if now - t >= 0.5:
+                self.speed = (done - b) / (now - t)
+                self._speed_mark = (now, done)
+
+        def work():
+            try:
+                path, err = download_update(rel, progress, self._cancel.is_set), None
+            except UpdateError as e:
+                path, err = None, e
+            except Exception as e:
+                path, err = None, UpdateError("fail", f"The download failed ({e}).")
+            self.app.ui(lambda: self._downloaded(path, err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _downloaded(self, path, err):
+        if err is not None:
+            if err.kind == "cancel":
+                self.state = "available"
+                self._changed()
+            else:
+                self._fail(err)
+            return
+        self.path, self.p, self.state = path, 1.0, "ready"
+        self._changed()
+
+    def install(self):
+        if self.app.busy:
+            self._fail(UpdateError("fail", "Another task is running. Update when it has finished."))
+            return
+        try:
+            install_update(self.path)
+        except UpdateError as e:
+            self._fail(e)
+            return
+        self.app.after(150, self.app.destroy)                # the helper takes it from here
+
+    def _fail(self, err):
+        self.state, self.err = "error", err
+        self._changed()
+
+    def _primary(self):
+        s = self.state
+        if s in ("idle", "current", "error", "none"):
+            self.check()
+        elif s == "available":
+            if is_frozen_app() and self.rel.get("url"):
+                self.download()
+            else:
+                self._open_page()
+        elif s == "downloading":
+            self._cancel.set()
+        elif s == "ready":
+            self.install()
+
+    def _open_page(self):
+        webbrowser.open((self.rel or {}).get("page") or UPDATE_PAGE)
+
+    # ---- animation ----------------------------------------------------------------------
+    def _changed(self):
+        self._buttons()
+        self.redraw()
+        if self.state in self.MOVING and self._job is None and windows_animations_on():
+            self._job = start_pulse(self)
+
+    def _tick(self):
+        self._job = None
+        dt = pulse_step(self, 1.0)
+        self.phase += dt
+        self.shown_p += (self.p - self.shown_p) * min(1.0, dt * 8)
+        try:
+            if not self.winfo_viewable():                     # not on screen: look again later
+                self._job = self.after(400, self._tick)
+                return
+        except tk.TclError:
+            return
+        self.redraw()
+        if self.state in self.MOVING:
+            self._job = next_pulse(self)
+
+    def _buttons(self):
+        s, frozen = self.state, is_frozen_app()
+        label, style, state = {
+            "idle": ("Check for updates", "Accent.TButton", "normal"),
+            "checking": ("Checking…", "Accent.TButton", "disabled"),
+            "current": ("Check again", "TButton", "normal"),
+            "available": (("Download & install" if frozen and self.rel and self.rel.get("url")
+                           else "Open release page"), "Accent.TButton", "normal"),
+            "downloading": ("Cancel", "TButton", "normal"),
+            "ready": ("Restart & update", "Accent.TButton", "normal"),
+            "error": ("Try again", "Accent.TButton", "normal"),
+            "none": ("Check again", "TButton", "normal"),
+        }[s]
+        self.btn.configure(text=label, style=style, state=state)
+
+    # ---- drawing ---------------------------------------------------------------------------
+    def _texts(self):
+        """(headline, detail line) for the current state."""
+        s, rel, v = self.state, self.rel or {}, (self.rel or {}).get("version", "")
+        if s == "idle":
+            return "Check for updates", f"You have version {APP_VERSION}. Updates come from the official GitHub releases."
+        if s == "checking":
+            return "Checking for updates…", "Asking GitHub for the newest release"
+        if s == "current":
+            ago = dash_ago(self.checked_at)
+            return "You're up to date", f"Version {APP_VERSION} is the newest release  ·  checked {ago}"
+        if s == "available":
+            parts = []
+            if rel.get("published"):
+                parts.append("Released " + rel["published"].strftime("%d %b %Y").lstrip("0"))
+            if rel.get("size"):
+                parts.append(fmt_bytes(rel["size"], 1))
+            if not is_frozen_app():
+                parts.append("running from source: update it with git pull")
+            elif not rel.get("url"):
+                parts.append(f"this release has no {UPDATE_ASSET} attached")
+            return f"Version {v} is available", "  ·  ".join(parts) or "A newer version is ready to download"
+        if s == "downloading":
+            done = fmt_bytes(self.done_b, 1)
+            total = f" of {fmt_bytes(self.total_b, 1)}" if self.total_b else ""
+            speed = f"  ·  {fmt_bytes(self.speed, 1)}/s" if self.speed > 0 else ""
+            return f"Downloading version {v}", f"{done}{total}{speed}"
+        if s == "ready":
+            return f"Version {v} is ready to install", ("Checked and verified. The app closes, updates "
+                                                        "itself and opens again in a few seconds.")
+        if s == "none":
+            return "No releases published yet", str(self.err or "")
+        return "The update didn't finish", str(self.err or "")
+
+    @aa_drawn
+    def redraw(self):
+        self.delete("all")
+        c = getattr(self.app, "c", None)
+        W = self.winfo_width()
+        if not c or W < 200:
+            return
+        px, s = self.px, self.state
+        surf = c["surface"]
+        tint = blend(surf, c["accent"], 0.07)
+        self.configure(bg=surf)
+        if self.btn_host.cget("bg") != tint:
+            self.btn_host.configure(bg=tint)
+            self.btn._draw()
+        pad, R = px(20), px(30)
+        bx, hy = pad + px(8) + R, pad + px(8) + R             # badge centre (it heads the panel)
+        x0 = bx + R + px(24)                                  # text column
+        bw = self.btn.winfo_reqwidth()
+        text_w = max(px(160), W - x0 - bw - pad * 2 - px(12))
+        # the panel behind it all, with a soft accent tint (first, so everything sits on it;
+        # at the current height: if the content needs another, the resize redraws it)
+        round_rect(self, 1, 1, W - 2, int(float(self.cget("height"))) - 2, px(16), fill=tint,
+                   outline=blend(surf, c["accent"], 0.28), width=max(1, px(1.2)))
+
+        head, sub = self._texts()
+        y = hy - px(28)
+        t = self.create_text(x0, y, text=head, anchor="nw", font=self.f_head, fill=c["text"])
+        y = self.bbox(t)[3] + px(4)
+        t = self.create_text(x0, y, text=sub, anchor="nw", font=self.f_sub, width=text_w,
+                             fill=c["bad"] if s == "error" else c["muted"])
+        y = self.bbox(t)[3]
+
+        rel = self.rel or {}
+        if s in ("available", "downloading", "ready") and rel:  # Installed 1.1.0  ->  New 1.2.0
+            y += px(12)
+            cy = y + px(12)
+            a = f"Installed {APP_VERSION}"
+            aw = self.f_chip.measure(a) + px(22)
+            round_rect(self, x0, cy - px(12), x0 + aw, cy + px(12), px(12), fill=surf,
+                       outline=blend(surf, c["muted"], 0.5), width=max(1, px(1.2)))
+            self.create_text(x0 + aw / 2, cy, text=a, font=self.f_chip, fill=c["muted"])
+            ax = x0 + aw + px(10)
+            self.create_line(ax, cy, ax + px(16), cy, fill=c["muted"], width=max(1.5, px(1.6)), capstyle="round")
+            self.create_line(ax + px(11), cy - px(5), ax + px(16), cy, ax + px(11), cy + px(5),
+                             fill=c["muted"], width=max(1.5, px(1.6)), capstyle="round", joinstyle="round")
+            b = f"New {rel['version']}"
+            nx = ax + px(26)
+            nw = self.f_chip.measure(b) + px(22)
+            g0, g1 = self.GRADS["accent"]
+            round_rect(self, nx, cy - px(12), nx + nw, cy + px(12), px(12), fill=blend(g0, g1, 0.5), outline="")
+            self.create_text(nx + nw / 2, cy, text=b, font=self.f_chip, fill="#ffffff")
+            y = cy + px(12)
+        if s in ("available", "ready") and rel.get("notes"):   # what's new
+            y += px(14)
+            self.create_text(x0, y, text="WHAT'S NEW", anchor="nw", font=self.f_link, fill=c["accent"])
+            y += px(20)
+            for line in rel["notes"]:
+                self.create_oval(x0 + px(2), y + px(7), x0 + px(7), y + px(12), fill=c["accent"], outline="")
+                t = self.create_text(x0 + px(16), y, text=line, anchor="nw", font=self.f_sub, width=text_w - px(16),
+                                     fill=c["text"])
+                y = self.bbox(t)[3] + px(4)
+
+        # the action button, and a link to the release page under it
+        self.create_window(W - pad - px(4), hy, window=self.btn_host, anchor="e")
+        if rel or s == "none":
+            lt = self.create_text(W - pad - px(4) - bw / 2, hy + px(34),
+                                  text="Release notes on GitHub ↗" if rel else "Open GitHub releases ↗",
+                                  font=self.f_link, fill=c["accent"], tags=("link",))
+            self._link = self.bbox(lt)
+
+        H = int(max(hy + R + px(8), y) + pad + px(4))
+        self._badge(c, bx, hy, R, tint)
+        if int(float(self.cget("height"))) != H:
+            self.configure(height=H)
+
+    def _badge(self, c, cx, cy, R, under):
+        """The round badge: a lit gradient disc with a glyph for the state, a glow while an
+        update waits, a spinner while checking and a progress ring while downloading."""
+        px, s = self.px, self.state
+        kind = {"current": "good", "error": "bad", "none": "muted"}.get(s, "accent")
+        g0, g1 = self.GRADS[kind]
+        if s == "available":                                  # a soft halo that breathes
+            k = 0.5 + 0.5 * math.sin(self.phase * 2.6)
+            for i, a in enumerate((0.10, 0.18, 0.28)):
+                rr = R + px(4) + px(10) * (1 - i / 3) * (0.75 + 0.25 * k)
+                self.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, fill=blend(under, g1, a), outline="")
+        if s == "downloading" or (s == "ready"):              # progress ring around the badge
+            rr, w = R + px(7), max(3, px(4))
+            self.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=blend(under, c["muted"], 0.25), width=w)
+            ext = 359.9 * max(0.0, min(1.0, self.shown_p if s == "downloading" else 1.0))
+            if ext > 1:
+                self.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=90, extent=-ext, style="arc",
+                                outline=g1, width=w)
+        if s == "checking":                                    # a spinner on a faint track
+            rr, w = R + px(7), max(3, px(4))
+            self.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=blend(under, c["muted"], 0.2), width=w)
+            self.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=-self.phase * 300, extent=100,
+                            style="arc", outline=g1, width=w)
+        # the disc: a gradient lit from the top left
+        steps = 32                                             # fine enough that no rings show
+        for i in range(steps):                                 # (smooth: drawn anti-aliased)
+            f = 1 - i / steps
+            ox, oy = -R * 0.16 * (1 - f), -R * 0.2 * (1 - f)
+            self.create_oval(cx + ox - R * f, cy + oy - R * f, cx + ox + R * f, cy + oy + R * f,
+                             fill=blend(g0, g1, i / (steps - 1)), outline="")
+        wcol, lw = "#ffffff", max(2.5, px(3))
+        if s == "downloading":
+            self.create_text(cx, cy, text=f"{int(self.shown_p * 100)}%", font=self.f_pct, fill=wcol)
+        elif s == "current" or s == "ready":                   # a check mark
+            self.create_line(cx - R * 0.36, cy + R * 0.02, cx - R * 0.08, cy + R * 0.3, cx + R * 0.38, cy - R * 0.28,
+                             fill=wcol, width=lw, capstyle="round", joinstyle="round")
+        elif s in ("error", "none"):                           # !
+            self.create_line(cx, cy - R * 0.38, cx, cy + R * 0.1, fill=wcol, width=lw, capstyle="round")
+            d = lw * 0.62
+            self.create_oval(cx - d, cy + R * 0.34 - d, cx + d, cy + R * 0.34 + d, fill=wcol, outline="")
+        elif s == "available":                                 # download arrow into a tray
+            self.create_line(cx, cy - R * 0.42, cx, cy + R * 0.12, fill=wcol, width=lw, capstyle="round")
+            self.create_line(cx - R * 0.24, cy - R * 0.1, cx, cy + R * 0.14, cx + R * 0.24, cy - R * 0.1,
+                             fill=wcol, width=lw, capstyle="round", joinstyle="round")
+            self.create_line(cx - R * 0.38, cy + R * 0.22, cx - R * 0.38, cy + R * 0.4, cx + R * 0.38, cy + R * 0.4,
+                             cx + R * 0.38, cy + R * 0.22, fill=wcol, width=lw, capstyle="round", joinstyle="round")
+        else:                                                  # idle / checking: two turning arrows
+            rr = R * 0.42
+            turn = (self.phase * 200) if s == "checking" else 0
+            for base in (40, 220):
+                self.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=base - turn, extent=120, style="arc",
+                                outline=wcol, width=lw)
+                a = math.radians(base - turn + 120)
+                ax, ay = cx + rr * math.cos(a), cy - rr * math.sin(a)
+                dx, dy = -math.sin(a), -math.cos(a)
+                nx, ny = math.cos(a), -math.sin(a)
+                hl, hw = R * 0.2, R * 0.16
+                self.create_polygon(ax + dx * hl, ay + dy * hl, ax + nx * hw, ay + ny * hw,
+                                    ax - nx * hw, ay - ny * hw, fill=wcol, outline=wcol)
+
+
 class SettingsTab(ttk.Frame):
     """Appearance: dark/light theme and how much of the background blur shows through."""
 
@@ -10306,9 +10844,21 @@ class SettingsTab(ttk.Frame):
             ai, text="\u25CF Administrator" if admin else "\u25CF Not elevated (scan only)",
             style="CardGood.TLabel" if admin else "CardWarn.TLabel", font=(FONT, 10, "bold"))
         self.about_admin.pack(anchor="w", pady=(px(8), 0))
+        ttk.Frame(ai, style="Divider.TFrame", height=1).pack(fill="x", pady=(px(16), px(16)))
+        self.update_panel = UpdatePanel(ai, app)
+        self.update_panel.pack(fill="x")
+        self._auto_checked = False
+        self.bind("<Map>", self._first_show, add="+")
+
+    def _first_show(self, _e=None):
+        """Look for an app update the first time Settings is opened in a session."""
+        if not self._auto_checked:
+            self._auto_checked = True
+            self.after(400, self.update_panel.check)
 
     def apply_colors(self, c):
         self.scale.set_colors(c["surface"], c["surface2"], c["accent"])
+        self.update_panel.redraw()
 
     def _moved(self, _value=None):
         v = self.scale.get()
@@ -10322,11 +10872,8 @@ class SettingsTab(ttk.Frame):
         app = self.app
         for name, style in self.theme_button_styles(app.theme).items():
             getattr(self, "btn_" + name).configure(style=style)
-
-    def theme_button_styles(self, theme):
-        """Style of the Dark / Light buttons when `theme` is active (the active one is filled).
-        Also tells background pre-rendering what these buttons will look like."""
-        return {name: "Accent.TButton" if theme == name else "TButton" for name in ("dark", "light")}
+        # (These lines used to sit after the return in theme_button_styles, so they never ran:
+        # the blur percentage and its explanation were never shown.)
         v = app.settings["blur"]
         self.scale.set(v, notify=False)
         self.pct_lbl.configure(text="Off" if v == 0 else f"{v}%")
@@ -10340,6 +10887,11 @@ class SettingsTab(ttk.Frame):
             msg = ("Blur is on. Cards, tables and logs stay solid so text is easy to read; the "
                    "sidebar and background are frosted glass.")
         self.note.configure(text=msg)
+
+    def theme_button_styles(self, theme):
+        """Style of the Dark / Light buttons when `theme` is active (the active one is filled).
+        Also tells background pre-rendering what these buttons will look like."""
+        return {name: "Accent.TButton" if theme == name else "TButton" for name in ("dark", "light")}
 
 
 # --------------------------------------------------------------------------
