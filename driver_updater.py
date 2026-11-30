@@ -2671,6 +2671,8 @@ def junk_walk(ctx, idx, claimed, cancel, progress, now, stats, dups=None):
 
 JUNK_CAT_ORDER = {"Cache / temp": 0, "Recycle Bin": 1, "Old installer": 2, "Leftover folder": 3,
                   "Large unused file": 4, "Duplicate": 5}
+# single files that Deep scan offers to send to the Recycle Bin (one at a time, after asking)
+JUNK_RECYCLABLE = {"Old installer", "Large unused file", "Duplicate"}
 
 
 def scan_junk(ctx, programs, cancel, progress, now=None, partial=None):
@@ -5747,6 +5749,14 @@ class JunkList(tk.Canvas):
         self.create_text(tx, ly, text=label, anchor="w", font=self.f_pill, fill=c["accent"])
         lw = self.f_pill.measure(label)
         self._hits.append((tx - px(4), ly - px(10), tx + lw + px(4), ly + px(10), "explore", it))
+        if it["kind"] == "file" and it["cat"] in JUNK_RECYCLABLE:     # act on it: to the Recycle Bin
+            rx = tx + lw + px(18)
+            self.create_text(rx - px(9), ly, text="·", anchor="center", font=self.f_sub, fill=c["muted"])
+            rlabel = "Send to Recycle Bin"
+            self.create_text(rx, ly, text=rlabel, anchor="w", font=self.f_pill, fill=c["accent"])
+            rw = self.f_pill.measure(rlabel)
+            self._hits.append((rx - px(4), ly - px(10), rx + rw + px(4), ly + px(10), "recycle", it))
+            lw += rw + px(18)
         if it.get("where") and it["where"] not in (it["name"], "duplicate"):
             self.create_text(tx + lw + px(16), ly, text="·  " + it["where"], anchor="w",
                              font=self.f_sub, fill=c["muted"])
@@ -5815,6 +5825,9 @@ class JunkList(tk.Canvas):
         if action == "explore":
             self.tab.open_item(it)
             return
+        if action == "recycle":
+            self.tab.recycle_item(it)
+            return
         i = self._line_at(e.y)
         if i is None:
             return
@@ -5839,9 +5852,10 @@ class JunkList(tk.Canvas):
 
 
 class JunkTab(ttk.Frame):
-    """Read-only junk finder. A status card on top, a bar showing where the space goes, a
-    Safe / Review filter, the findings grouped by category, and a cleanup-plan bar. Nothing
-    here deletes or moves anything: the plan is text for the user to act on."""
+    """Junk finder. A status card on top, a bar showing where the space goes, a Safe / Review
+    filter, the findings grouped by category, and a cleanup-plan bar. The scan only reads; the
+    plan is text for the user to act on. The one change it can make: a single flagged file (a
+    large unused file, a duplicate copy, an old installer) sent to the Recycle Bin, after asking."""
 
     def __init__(self, app, parent):
         px = app.px
@@ -6209,6 +6223,36 @@ class JunkTab(ttk.Frame):
         except tk.TclError:
             pass
 
+    def recycle_item(self, it):
+        """Move one flagged file (a large unused file, a duplicate copy, an old installer) to the
+        Recycle Bin, after asking. It can be restored from there."""
+        app = self.app
+        if app.busy or not self.enabled or it["id"] not in self.by_id:
+            return
+        if not os.path.isfile(it["path"]):
+            app.status.set("That file isn't there any more.")
+            return
+        note = ("\n\nThe older copy it duplicates is kept." if it["cat"] == "Duplicate" else "")
+        if not messagebox.askyesno(
+                "Send to Recycle Bin",
+                f"Move this file to the Recycle Bin?\n\n{it['name']}  ({fmt_disk(it['size'])})\n{it['path']}"
+                f"{note}\n\nYou can restore it from the Recycle Bin.", parent=app):
+            return
+        try:
+            recycle(it["path"])
+        except OSError as exc:
+            app.log(f"[FAILED] Couldn't move {it['path']} to the Recycle Bin: {exc}")
+            messagebox.showerror("Send to Recycle Bin", f"Windows didn't move it:\n\n{exc}", parent=app)
+            return
+        app.log(f"[OK]     Moved to the Recycle Bin: {it['path']} ({fmt_disk(it['size'])})")
+        self.items = [i for i in self.items if i["id"] != it["id"]]
+        self.by_id.pop(it["id"], None)
+        self.ticked.discard(it["id"])
+        self.list.opened.discard(it["id"])
+        app.status.set(f"Moved {it['name']} to the Recycle Bin ({fmt_disk(it['size'])}).")
+        self.list.rebuild(keep_top=True)
+        self._render()
+
     def open_item(self, it):
         try:
             if it["kind"] == "recycle":
@@ -6225,7 +6269,8 @@ class JunkTab(ttk.Frame):
 
 class CleanupPage(ttk.Frame):
     """Cleanup, in two sections: Quick clean (the Cleaner: deletes only what you tick, after
-    asking) and Deep scan (the Junk finder: read-only, writes a cleanup plan). A segmented
+    asking) and Deep scan (the Junk finder: writes a cleanup plan; single files can go to the
+    Recycle Bin). A segmented
     control on top picks the section; the last one used opens next time."""
 
     HINTS = ("Clears temp files, browser data and the Recycle Bin. Deletes only what you tick, after asking.",
