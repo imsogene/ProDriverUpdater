@@ -31,7 +31,7 @@ if (git ls-remote --tags origin "refs/tags/$tag") { throw "$tag already exists o
 # Build (the build script's pauses are skipped with NOPAUSE)
 $started = Get-Date
 $env:NOPAUSE = "1"
-cmd /c build_exe.bat
+cmd /c "`"$PSScriptRoot\build_exe.bat`""          # full path: some shells don't search the current folder
 if ($LASTEXITCODE -ne 0) { throw "The build failed (see above)." }
 $exe = Get-Item "DriverUpdater.exe" -ErrorAction SilentlyContinue
 if (-not $exe -or $exe.LastWriteTime -lt $started) { throw "The build didn't produce a new DriverUpdater.exe." }
