@@ -2952,6 +2952,11 @@ def load_settings():
     dash = _clean_dash(saved.get("dash"))
     if dash is not None:
         data["dash"] = dash
+    skip = saved.get("skip")                     # {page: {row key: skipped version}}
+    if isinstance(skip, dict):
+        data["skip"] = {str(p)[:40]: {str(k)[:300]: str(v)[:60] for k, v in list(d.items())[:500]
+                                      if isinstance(k, str) and isinstance(v, str)}
+                        for p, d in list(skip.items())[:20] if isinstance(d, dict)}
     return data
 
 
@@ -7088,7 +7093,7 @@ class UpdaterList(DragScrollbar, tk.Canvas):
     def rebuild(self):
         px, tab = self.px, self.tab
         rows, y = [], 0
-        out = [r for r in tab.outdated if r["key"] not in tab.hidden]
+        out = tab._visible_out()                         # (not hidden, not a skipped version)
         rows.append({"t": "sec", "key": "out", "label": tab.cfg["sec_out"], "n": len(out), "y": y, "h": px(46)})
         y += px(46)
         if out:
@@ -7315,6 +7320,8 @@ class ProgramsTab(ttk.Frame):
         self.checked = self.checking = False
         self.outdated, self.current, self.note = [], [], ""
         self.ticked, self.hidden = set(), set()
+        # versions the user chose to skip, remembered between runs: row key -> skipped version
+        self.skips = app.settings.setdefault("skip", {}).setdefault(title, {})
         self.icons = {}
         self.icon_px = px(34)
         self.last_check = 0
@@ -7353,6 +7360,8 @@ class ProgramsTab(ttk.Frame):
         self.again = tk.Label(sin, text="Check again", bd=0, cursor="hand2", font=(FONT, 10, "bold"))
         self.again.pack(side="right")
         self.again.bind("<Button-1>", lambda _e: self.start_check())
+        self.skipped_lbl = tk.Label(sin, text="", bd=0, cursor="hand2", font=(FONT, 10, "bold"))
+        self.skipped_lbl.bind("<Button-1>", self._skipped_menu)
         self.last_lbl = ttk.Label(sin, text="", style="CardMuted.TLabel")
         self.last_lbl.pack(side="right", padx=(0, px(12)))
 
@@ -7381,8 +7390,65 @@ class ProgramsTab(ttk.Frame):
             webbrowser.open(url)
             self.app.status.set(f"Opened the download page for {r['name']}.")
 
+    def _is_skipped(self, r):
+        """Skipped until something newer than the skipped version is offered."""
+        s = self.skips.get(r.get("key"))
+        if not s:
+            return False
+        latest = r.get("latest") or "-"
+        return latest == s or (vkey(latest) != (0, 0, 0, 0) and vkey(latest) <= vkey(s))
+
     def _visible_out(self):
-        return [r for r in self.outdated if r["key"] not in self.hidden]
+        return [r for r in self.outdated if r["key"] not in self.hidden and not self._is_skipped(r)]
+
+    def _counts(self):
+        """(updates, versions past support) among what's shown (skipped ones don't count)."""
+        out = [r for r in self.outdated if not self._is_skipped(r)]
+        return (sum(1 for r in out if r["status"] == "update"), sum(1 for r in out if r["status"] == "eol"))
+
+    def _badge(self, err=False):
+        n_up, n_eol = self._counts()
+        n_att = n_up + n_eol
+        self.app.set_nav_badge(self, "!" if err else str(n_att) if n_att else "✓",
+                               "bad" if err else "warn" if n_att else "good")
+
+    def _skip(self, r):
+        """Skip this version: hidden from now on, until a newer one is offered."""
+        self.skips[r["key"]] = r.get("latest") or "-"
+        self.ticked.discard(r["key"])
+        save_settings(self.app.settings)
+        self.app.status.set(f"Skipping {r['name']} {r.get('latest', '')}. "
+                            "It shows again when a newer version comes out.")
+        self._after_skip_change()
+
+    def _unskip(self, keys):
+        for k in keys:
+            self.skips.pop(k, None)
+        save_settings(self.app.settings)
+        self._after_skip_change()
+
+    def _after_skip_change(self):
+        if self.checked:
+            n_up, _n_eol = self._counts()
+            self.app.dash_record("pkg:" + self.label, updates=n_up, items=len(self.outdated) + len(self.current),
+                                 err=False)
+            self._badge()
+        self.refresh()
+
+    def _skipped_menu(self, e):
+        """The skipped versions, each of which can be offered again."""
+        c, m = self.app.c, self.menu
+        m.delete(0, "end")
+        m.configure(bg=c["surface2"], fg=c["text"], activebackground=c["accent"],
+                    activeforeground=c["accent_text"], bd=0, font=(FONT, 10))
+        names = {r["key"]: r["name"] for r in self.outdated + self.current}
+        for key, ver in sorted(self.skips.items(), key=lambda kv: names.get(kv[0], kv[0]).lower()):
+            name = names.get(key) or key.split("|", 1)[-1]
+            m.add_command(label=f"Stop skipping {name} {ver}", command=lambda k=key: self._unskip([k]))
+        if len(self.skips) > 1:
+            m.add_separator()
+            m.add_command(label="Stop skipping all", command=lambda: self._unskip(list(self.skips)))
+        m.tk_popup(e.x_root, e.y_root)
 
     def _selectable(self):
         return [r for r in self._visible_out() if r["selectable"]]
@@ -7422,6 +7488,8 @@ class ProgramsTab(ttk.Frame):
             m.add_command(label="Copy winget command", command=lambda: self._copy_cmd(r))
         m.add_separator()
         m.add_command(label="Hide until next check", command=lambda: self._hide(r))
+        if r.get("status") in ("update", "eol") and (r.get("latest") or "-") != "-":
+            m.add_command(label=f"Skip version {r['latest']}", command=lambda: self._skip(r))
         m.tk_popup(x, y)
 
     def _copy_cmd(self, r):
@@ -7474,6 +7542,12 @@ class ProgramsTab(ttk.Frame):
             self.btn_now.configure(text=f"Update Now ({k})" if k else "Update Now",
                                    state="normal" if (ready and k) else "disabled", command=self.update_now)
         self.last_lbl.configure(text=f"Last checked {dash_ago(self.last_check)}" if self.last_check else "")
+        if self.skips:                                       # "Skipped (2)": offer them again
+            self.skipped_lbl.configure(text=f"Skipped ({len(self.skips)})")
+            if not self.skipped_lbl.winfo_manager():
+                self.skipped_lbl.pack(side="right", padx=(0, self.app.px(16)), before=self.last_lbl)
+        elif self.skipped_lbl.winfo_manager():
+            self.skipped_lbl.pack_forget()
         self.list.rebuild()
 
     def set_enabled(self, enabled):
@@ -7482,6 +7556,7 @@ class ProgramsTab(ttk.Frame):
 
     def configure_tags(self, c):
         self.again.configure(bg=c["surface"], fg=c["accent"], activebackground=c["surface"])
+        self.skipped_lbl.configure(bg=c["surface"], fg=c["muted"], activebackground=c["surface"])
         self.list._imgs.clear()
         self.logo.redraw()
         self.list.redraw()
@@ -7583,17 +7658,15 @@ class ProgramsTab(ttk.Frame):
             r.setdefault("icon_ref", "")
         self.outdated, self.current, self.note = out, cur, note
         self.hidden.clear()
-        self.ticked = {r["key"] for r in out if r["selectable"]}
-        n_up = sum(1 for r in out if r["status"] == "update")
+        self.ticked = {r["key"] for r in out if r["selectable"] and not self._is_skipped(r)}
+        n_up, n_eol = self._counts()                                   # skipped versions don't count
         self.app.dash_record("pkg:" + self.label, updates=n_up, items=len(out) + len(cur), err=bool(err))
-        n_att = n_up + sum(1 for r in out if r["status"] == "eol")      # same count as the header
-        self.app.set_nav_badge(self, "!" if err else str(n_att) if n_att else "✓",
-                               "bad" if err else "warn" if n_att else "good")
+        n_att = n_up + n_eol                                           # same count as the header
+        self._badge(bool(err))
         if err:
             msg = f"{self.label}: check failed - see log."
             messagebox.showerror(self.label, "Couldn't check for updates:\n\n" + err[:400], parent=self.app)
         else:
-            n_eol = sum(1 for r in out if r["status"] == "eol")
             msg = (f"{self.label}: {n_up} update(s) available." if n_up else
                    f"{self.label}: {n_eol} version(s) past end of support - see Download." if n_eol
                    else f"{self.label}: nothing to update.")
