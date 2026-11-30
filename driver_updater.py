@@ -1737,6 +1737,136 @@ def backups_dir():
     return path
 
 
+def restore_from_recycle(path):
+    """Put a file or folder this app sent to the Recycle Bin back where it was (the newest
+    copy deleted from that place). Returns (ok, message)."""
+    if os.path.exists(path):
+        return False, "Something with that name is already back in its place."
+    path = os.path.abspath(path)
+    script = (
+        "$ErrorActionPreference='Stop'; $want=" + _ps_quote(path) + ";"
+        " $dir=[IO.Path]::GetDirectoryName($want); $n=[IO.Path]::GetFileName($want);"
+        " $nb=[IO.Path]::GetFileNameWithoutExtension($want); $best=$null; $bestT=[datetime]::MinValue;"
+        " $rb=(New-Object -ComObject Shell.Application).Namespace(10);"
+        " foreach($i in @($rb.Items())){ $from=[string]$i.ExtendedProperty('System.Recycle.DeletedFrom');"
+        "  if($from.TrimEnd('\\') -ne $dir.TrimEnd('\\')){continue};"
+        "  $real=[IO.Path]::GetFileName([string]$i.Path); $ext=[IO.Path]::GetExtension($real);"
+        "  if($i.Name -ne $n -and $i.Name -ne $nb -and ($i.Name + $ext) -ne $n){continue};"
+        "  $t=$i.ExtendedProperty('System.Recycle.DateDeleted'); if(-not $t){$t=[datetime]::MinValue};"
+        "  if($t -ge $bestT){$best=$i; $bestT=$t} };"
+        " if(-not $best){'NOTFOUND'; exit};"
+        " $src=[string]$best.Path; New-Item -ItemType Directory -Force -Path $dir | Out-Null;"
+        " Move-Item -LiteralPath $src -Destination $want;"
+        " $info=Join-Path ([IO.Path]::GetDirectoryName($src)) ('$I' + [IO.Path]::GetFileName($src).Substring(2));"
+        " if(Test-Path -LiteralPath $info){Remove-Item -LiteralPath $info -Force}; 'OK'")
+    try:
+        rc, out, err = _powershell(script, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    if "NOTFOUND" in out:
+        return False, "It's no longer in the Recycle Bin (emptied, or restored already)."
+    if rc != 0 or "OK" not in out:
+        return False, (err or out or "Windows didn't move it back").strip()[:300]
+    return True, f"Restored {path}"
+
+
+# ---- activity history: what the app changed, and how to undo it where that is possible ---------
+HISTORY_MAX = 300
+_history_lock = threading.Lock()
+
+
+def history_path():
+    base = settings_path()
+    return os.path.join(os.path.dirname(base), "history.json") if base else ""
+
+
+def load_history():
+    """Newest last. Each: {t, title, detail, kind, undo (dict or None), undone (bool)}."""
+    try:
+        with open(history_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for h in data if isinstance(data, list) else []:
+        if isinstance(h, dict) and _finite(h.get("t")) and isinstance(h.get("title"), str):
+            out.append({"t": float(h["t"]), "title": h["title"][:300], "detail": str(h.get("detail", ""))[:600],
+                        "kind": str(h.get("kind", "other"))[:20],
+                        "undo": h["undo"] if isinstance(h.get("undo"), dict) else None,
+                        "undone": bool(h.get("undone"))})
+    return out[-HISTORY_MAX:]
+
+
+def _save_history(items):
+    path = history_path()
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(items[-HISTORY_MAX:], fh)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def add_history(title, detail="", kind="other", undo=None):
+    """Record one change (safe from any thread). undo: how to reverse it (see undo_history)."""
+    with _history_lock:
+        items = load_history()
+        items.append({"t": time.time(), "title": title, "detail": detail, "kind": kind, "undo": undo,
+                      "undone": False})
+        _save_history(items)
+
+
+def mark_history_undone(t):
+    with _history_lock:
+        items = load_history()
+        for h in items:
+            if h["t"] == t:
+                h["undone"] = True
+        _save_history(items)
+
+
+UNDO_LABELS = {"startup": "Switch it back", "delay": "Put the old start back", "recycle": "Restore from Recycle Bin",
+               "reg": "Restore the registry key", "unskip": "Offer that version again",
+               "plan": "Put the old schedule back", "power": "Cancel it", "restore": "Open System Restore"}
+
+
+def undo_history_worker(h):
+    """Undo a history entry's change; for the kinds that need no app page. Runs off the UI
+    thread. Returns (ok, message)."""
+    u = h.get("undo") or {}
+    kind = u.get("type")
+    if kind in ("startup", "delay"):
+        pythoncom.CoInitialize()
+        try:
+            e = next((x for x in read_startup_entries() if x["id"] == u.get("id")), None)
+            if e is None:
+                return False, "That startup entry no longer exists."
+            if kind == "startup":
+                set_startup_enabled(e, bool(u.get("enabled")))
+            else:
+                secs = int(u.get("prev", 0))
+                set_startup_delay(e, secs)
+                if not secs:
+                    set_startup_enabled(e, True)
+        finally:
+            pythoncom.CoUninitialize()
+        return True, "Done."
+    if kind == "recycle":
+        return restore_from_recycle(str(u.get("path", "")))
+    if kind == "reg":
+        f = str(u.get("file", ""))
+        if not os.path.isfile(f):
+            return False, "The backup file is gone."
+        rc, out, err = run_cmd(["reg", "import", f], timeout=60)
+        return (True, "Registry key restored.") if rc == 0 else (False, (err or out).strip()[:300])
+    if kind == "plan":
+        return set_check_schedule(u.get("prev") if u.get("prev") in CHECK_PLANS else None)
+    return False, "This change can't be undone from here."
+
+
 def remove_registry_key(path):
     """Export the key to a .reg backup (double-click it to restore), then delete it.
     Returns the backup file. Raises RuntimeError."""
@@ -5475,6 +5605,8 @@ class PackageTab(ttk.Frame):
             if rc in ((0,) if own_cmd else (0, WINGET_NO_UPGRADE)):
                 ok += 1
                 app.log(f"[OK]     {r['name']}")
+                add_history(f"Updated {r['name']}" + (f" to {r['latest']}" if r.get("latest") not in (None, "", "-") else ""),
+                            f"from {r['installed']}" if r.get("installed") not in (None, "", "-") else "", "update")
             else:
                 failed += 1
                 code = f"{rc:#010x}" if rc is not None else "error"
@@ -6349,6 +6481,8 @@ class JunkTab(ttk.Frame):
             messagebox.showerror("Send to Recycle Bin", f"Windows didn't move it:\n\n{exc}", parent=app)
             return
         app.log(f"[OK]     Moved to the Recycle Bin: {it['path']} ({fmt_disk(it['size'])})")
+        add_history(f"Sent {it['name']} to the Recycle Bin", f"{it['path']}  ·  {fmt_disk(it['size'])}", "clean",
+                    {"type": "recycle", "path": it["path"]})
         self.items = [i for i in self.items if i["id"] != it["id"]]
         self.by_id.pop(it["id"], None)
         self.ticked.discard(it["id"])
@@ -7285,6 +7419,8 @@ class UninstallTab(ttk.Frame):
                 self._removed.append(e)
                 restart = restart or "restart" in detail
                 app.log(f"[OK]     {e['name']} was removed" + (f" ({detail})" if detail else ""))
+                add_history(f"Uninstalled {e['name']}", " ".join(x for x in (e.get("version", ""), e.get("publisher", ""))
+                                                                  if x), "uninstall")
             elif status == "cancelled":
                 skipped += 1
                 app.log(f"Skipped: {e['name']} - {detail}")
@@ -7393,9 +7529,13 @@ class LeftoversDialog(tk.Toplevel):
                     if it["kind"] == "folder":
                         recycle(it["path"])
                         app.log(f"[OK]     Moved to the Recycle Bin: {it['path']}")
+                        add_history("Removed a leftover folder", it["path"], "uninstall",
+                                    {"type": "recycle", "path": it["path"]})
                     else:
                         backup = remove_registry_key(it["path"])
                         app.log(f"[OK]     Removed {it['path']} (backup: {backup})")
+                        add_history("Removed a leftover registry key", it["path"], "uninstall",
+                                    {"type": "reg", "file": backup})
                     done += 1
                 except Exception as exc:
                     failed += 1
@@ -7418,6 +7558,138 @@ class LeftoversDialog(tk.Toplevel):
             pass
         if self.on_close:
             self.on_close()
+
+
+class HistoryDialog(tk.Toplevel):
+    """Activity history: everything the app changed, newest first, with Undo where the
+    change can be reversed (startup switches, delays, files in the Recycle Bin, removed
+    registry keys, skipped versions, schedules)."""
+
+    KIND_NAMES = {"driver": "Drivers", "update": "Updates", "startup": "Startup", "clean": "Cleanup",
+                  "uninstall": "Uninstall", "power": "Shutdown", "other": "Other"}
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        c, px = app.c, app.px
+        self.title("Activity history")
+        self.configure(bg=c["surface"])
+        self.transient(app)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        body = ttk.Frame(self, style="Card.TFrame", padding=(px(22), px(18)))
+        body.pack(fill="both", expand=True)
+        self.head = ttk.Label(body, text="", style="CardText.TLabel", font=(HEAD, 13, "bold"))
+        self.head.pack(anchor="w")
+        ttk.Label(body, text="What this app changed on your PC, newest first. Pick a line and press Undo to "
+                             "reverse it where that's possible.", style="CardMuted.TLabel", wraplength=px(760),
+                  justify="left").pack(anchor="w", pady=(px(4), px(12)))
+        wrap = ttk.Frame(body, style="Card.TFrame")
+        wrap.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(wrap, columns=("when", "what", "area", "undo"), show="headings", height=14,
+                                 selectmode="browse")
+        for col, text, w, anchor in (("when", "When", 120, "w"), ("what", "What happened", 430, "w"),
+                                     ("area", "Area", 100, "w"), ("undo", "Undo", 190, "w")):
+            self.tree.heading(col, text=text, anchor="w")
+            self.tree.column(col, width=px(w), anchor=anchor, stretch=(col == "what"))
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.tag_configure("done", foreground=c["muted"])
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._selected())
+        self.detail = ttk.Label(body, text="", style="CardMuted.TLabel", wraplength=px(760), justify="left")
+        self.detail.pack(anchor="w", fill="x", pady=(px(10), 0))
+        row = ttk.Frame(body, style="Card.TFrame")
+        row.pack(anchor="e", pady=(px(14), 0))
+        self.btn = GradientButton(row, text="Undo", style="Accent.TButton", command=self._undo, state="disabled")
+        self.btn.pack(side="left")
+        GradientButton(row, text="Close", command=self.destroy).pack(side="left", padx=(px(8), 0))
+        self.items = []
+        self.fill()
+        self.update_idletasks()
+        self.geometry(f"+{app.winfo_rootx() + px(100)}+{app.winfo_rooty() + px(90)}")
+        set_titlebar_dark(self, app.theme == "dark")
+        self.focus_set()
+
+    def fill(self):
+        self.items = list(reversed(load_history()))
+        sel = self.tree.selection()
+        self.tree.delete(*self.tree.get_children())
+        now = datetime.datetime.now()
+        for i, h in enumerate(self.items):
+            dt = datetime.datetime.fromtimestamp(h["t"])
+            when = dt.strftime("Today %H:%M" if dt.date() == now.date() else
+                               "Yesterday %H:%M" if (now.date() - dt.date()).days == 1 else "%d %b %H:%M")
+            u = (h.get("undo") or {}).get("type")
+            undo = "Undone" if h["undone"] else UNDO_LABELS.get(u, "-") if u else "-"
+            self.tree.insert("", "end", iid=str(i), values=(when, h["title"], self.KIND_NAMES.get(h["kind"], "Other"), undo),
+                             tags=("done",) if h["undone"] else ())
+        n = len(self.items)
+        self.head.configure(text=f"Activity history · {n} change{'s' if n != 1 else ''}" if n
+                            else "Activity history")
+        if not n:
+            self.detail.configure(text="Nothing yet. Installs, updates, clean-ups, removals and startup "
+                                       "changes made in this app show up here.")
+        if sel and self.tree.exists(sel[0]):
+            self.tree.selection_set(sel[0])
+        self._selected()
+
+    def _current(self):
+        sel = self.tree.selection()
+        return self.items[int(sel[0])] if sel else None
+
+    def _selected(self):
+        h = self._current()
+        if h is None:
+            self.btn.configure(state="disabled", text="Undo")
+            return
+        u = (h.get("undo") or {}).get("type")
+        self.detail.configure(text=h["detail"] or h["title"])
+        can = bool(u) and not h["undone"]
+        self.btn.configure(state="normal" if can else "disabled", text=UNDO_LABELS.get(str(u), "Undo") if can else "Undo")
+
+    def _undo(self):
+        h = self._current()
+        if h is None or h["undone"] or not h.get("undo"):
+            return
+        app = self.app
+        if app.busy:
+            app.status.set("Wait until the current task finishes.")
+            return
+        if not messagebox.askyesno("Undo", f"{UNDO_LABELS.get(str(h['undo'].get('type')), 'Undo')}?\n\n{h['title']}",
+                                   parent=self):
+            return
+        u = h["undo"]
+        if u.get("type") in ("unskip", "power", "restore"):          # these belong to an app page
+            self._finish(h, *app.undo_on_page(u))
+            return
+        self.btn.configure(state="disabled", text="Undoing…")
+
+        def work():
+            try:
+                ok, msg = undo_history_worker(h)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            app.ui(lambda: self._finish(h, ok, msg))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish(self, h, ok, msg):
+        app = self.app
+        if ok and h["undo"].get("type") != "restore":                # opening System Restore isn't an undo yet
+            mark_history_undone(h["t"])
+            add_history(f"Undid: {h['title']}", msg if msg != "Done." else "", h["kind"])
+            app.log(f"[OK]     Undid: {h['title']}")
+            app.status.set(f"Undid: {h['title']}")
+            app.after_undo(h["undo"])
+        elif not ok:
+            app.log(f"[FAILED] Undo of '{h['title']}': {msg}")
+        try:
+            if self.winfo_exists():
+                self.fill()
+                if not ok:
+                    messagebox.showerror("Undo", f"Couldn't undo it:\n\n{msg}", parent=self)
+        except tk.TclError:
+            pass
 
 
 UPDATER_GRADIENT = ("#7c5cff", "#2f8cff")
@@ -7926,6 +8198,8 @@ class ProgramsTab(ttk.Frame):
         self.skips[r["key"]] = r.get("latest") or "-"
         self.ticked.discard(r["key"])
         save_settings(self.app.settings)
+        add_history(f"Skipped {r['name']} {r.get('latest', '')}".strip(), self.label, "update",
+                    {"type": "unskip", "page": self.label, "key": r["key"]})
         self.app.status.set(f"Skipping {r['name']} {r.get('latest', '')}. "
                             "It shows again when a newer version comes out.")
         self._after_skip_change()
@@ -8253,6 +8527,8 @@ class ProgramsTab(ttk.Frame):
             if rc in ((0,) if own_cmd else (0, WINGET_NO_UPGRADE)):
                 ok += 1
                 app.log(f"[OK]     {r['name']}")
+                add_history(f"Updated {r['name']}" + (f" to {r['latest']}" if r.get("latest") not in (None, "", "-") else ""),
+                            f"from {r['installed']}" if r.get("installed") not in (None, "", "-") else "", "update")
             else:
                 failed += 1
                 code = f"{rc:#010x}" if rc is not None else "error"
@@ -8419,6 +8695,10 @@ class StartupTab(ttk.Frame):
                 set_startup_enabled(e, True)
             app.log(f"[OK]     {e['name']} will start " + (f"{fmt_delay(secs)} after sign-in" if secs
                                                          else "straight away when you sign in"))
+            add_history(f"{e['name']} starts " + (f"{fmt_delay(secs)} after sign-in" if secs else "straight away again"),
+                        "Delayed start", "startup",
+                        {"type": "delay", "id": e["id"], "prev": int(e.get("delay") or 0)}
+                        if e.get("delay") or e.get("enabled") else None)
             ok, msg = True, (f"{e['name']} now starts {fmt_delay(secs)} after you sign in." if secs
                              else f"{e['name']} starts straight away again.")
         except Exception as exc:
@@ -8638,6 +8918,9 @@ class StartupTab(ttk.Frame):
                 set_startup_enabled(e, want)
                 ok += 1
                 app.log(f"[OK]     {e['name']} will {'start' if want else 'no longer start'} with Windows")
+                add_history(f"{e['name']} {'will start' if want else 'no longer starts'} with Windows",
+                            e.get("source", ""), "startup",
+                            {"type": "startup", "id": e["id"], "enabled": not want})
             except Exception as exc:
                 failed += 1
                 app.log(f"[FAILED] {e['name']}: {exc}")
@@ -9906,6 +10189,9 @@ class CleanerTab(ttk.Frame):
         if skipped:
             msg += f"; {skipped:,} in use or protected were skipped"
         self.log(f"[OK] Cleaner: {msg}.")
+        if freed or files:
+            add_history(f"Cleaned up {fmt_clean_size(freed)}", f"{files:,} files: "
+                        + ", ".join(sorted({it['label'] for _t, it in sel}))[:300], "clean")
 
         def done():
             self.app._set_busy(False, msg + "." if not failed else msg + " - some items failed, see log.",
@@ -10283,6 +10569,8 @@ class ShutdownTab(ttk.Frame):
         self.app.settings["shutdown_action"] = action
         save_settings(self.app.settings)
         self.app.log(f"{noun} scheduled for {fmt_when(self.target)}.")
+        add_history(f"{noun} scheduled for {fmt_when(self.target)}", "Shutdown Scheduler", "power",
+                    {"type": "power", "at": self.target})
         self._close_warning()
         self._refresh_status()
         return True
@@ -14356,6 +14644,8 @@ def palette_items(app, q):
          lambda: app.set_theme(other), f"theme {other} dark light appearance mode"),
         ("Open System Restore", "Windows · go back to a restore point", "Drivers",
          lambda: open_system_restore(app), "system restore rollback restore point undo driver"),
+        ("Activity history", "Everything this app changed, with Undo", "Dashboard",
+         app.show_history, "history activity log undo changes recent revert"),
         ("Check for app updates of PRO Driver Updater", "Settings · About", "Settings",
          go("Settings", lambda: app.settings_tab.update_panel.check()), "update pro driver updater version about new"),
     ]
@@ -14547,9 +14837,15 @@ class DashboardTab(ttk.Frame):
         self.hello.pack(anchor="w")
         self.last_lbl = ttk.Label(left, text="", style="CardMuted.TLabel", justify="left")
         self.last_lbl.pack(anchor="w", pady=(px(1), 0))
-        self.sched_lbl = ttk.Label(left, text="", style="CardLink.TLabel", cursor="hand2")
-        self.sched_lbl.pack(anchor="w", pady=(px(1), 0))
+        links = ttk.Frame(left, style="Card.TFrame")
+        links.pack(anchor="w", pady=(px(1), 0))
+        self.sched_lbl = ttk.Label(links, text="", style="CardLink.TLabel", cursor="hand2")
+        self.sched_lbl.pack(side="left")
         self.sched_lbl.bind("<Button-1>", self._schedule_menu)
+        ttk.Label(links, text="·", style="CardMuted.TLabel").pack(side="left", padx=px(8))
+        hist = ttk.Label(links, text="Activity history", style="CardLink.TLabel", cursor="hand2")
+        hist.pack(side="left")
+        hist.bind("<Button-1>", lambda _e: app.show_history())
         self.plan = app.settings.get("check_plan")         # shown at once; confirmed from the task below
         self.after(1500, self._read_plan)
         self.user = UserChip(right, app)
@@ -15024,7 +15320,10 @@ class DashboardTab(ttk.Frame):
     def _plan_set(self, plan, ok, msg):
         app = self.app
         if ok:
+            old = self.plan
             self._plan_ready(plan)
+            add_history("Automatic check: " + (CHECK_PLANS[plan][0].lower() if plan else "turned off"), "Dashboard",
+                        "other", {"type": "plan", "prev": old})
             app.log(f"Automatic check: {CHECK_PLANS[plan][0].lower()}." if plan else "Automatic check turned off.")
             app.status.set(f"Check everything will run {CHECK_PLANS[plan][0].lower()}, even when the app is closed."
                            if plan else "Automatic check turned off.")
@@ -17024,6 +17323,47 @@ class App(tk.Tk):
             return
         self.after(50, self.win_controls._draw)
 
+    # ---- activity history --------------------------------------------------
+    def show_history(self):
+        d = getattr(self, "_history_dlg", None)
+        try:
+            if d is not None and d.winfo_exists():
+                d.fill()
+                d.lift()
+                d.focus_set()
+                return
+        except tk.TclError:
+            pass
+        self._history_dlg = HistoryDialog(self)
+
+    def undo_on_page(self, u):
+        """Undo kinds that go through an app page. Returns (ok, message)."""
+        kind = u.get("type")
+        if kind == "unskip":
+            tab = next((t for t in self.pkg_tabs if t.label == u.get("page")), None)
+            if tab is None:
+                return False, "That page isn't there any more."
+            tab._unskip([u.get("key")])
+            return True, ""
+        if kind == "power":
+            st = self.shutdown_tab
+            if not st.target or abs(st.target - float(u.get("at", 0))) > 2:
+                return False, "That one isn't scheduled any more."
+            st.cancel()
+            return (st.target is None), ("" if st.target is None else "Windows didn't cancel it.")
+        if kind == "restore":
+            open_system_restore(self)
+            return True, ""
+        return False, "This change can't be undone from here."
+
+    def after_undo(self, u):
+        """Bring the page an undo touched up to date."""
+        kind = u.get("type")
+        if kind in ("startup", "delay") and self.startup.scanned and not self.busy:
+            self.startup.start_scan()
+        elif kind == "plan":
+            self.dashboard._read_plan()
+
     def close_app(self):
         if self.busy and self._task_critical and not messagebox.askyesno(
                 "Still working",
@@ -18133,6 +18473,7 @@ class App(tk.Tk):
         self.run_task(self._install_worker, (ids, bool(self.restore_var.get())), critical=True)
 
     def _install_worker(self, ids, restore_point=True):
+        status = ""
         try:
             self.progress_to(0.04, 0.12)
             if restore_point:
@@ -18166,6 +18507,12 @@ class App(tk.Tk):
             self.progress_to(0.15, 0.93, 0.35)   # one long Windows Update call: creep slowly
             outcome = install_driver_updates(ids, self.log)
             self.log(f"Done: {outcome['ok']} succeeded, {outcome['failed']} failed.")
+            names = [self.updates[i]["title"] for i in self.selected if i in self.updates
+                     and outcome.get("results", {}).get(self.updates[i]["id"], (False,))[0]]
+            if names:
+                add_history(f"Installed {len(names)} driver update{'s' if len(names) != 1 else ''}",
+                            "; ".join(names)[:500], "driver",
+                            {"type": "restore"} if restore_point and status == "created" else None)
             self.ui(lambda: self._install_done(outcome))
         except Exception as e:
             self.log(f"ERROR: {e}")
