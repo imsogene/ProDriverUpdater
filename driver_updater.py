@@ -2557,7 +2557,8 @@ class PackageTab(ttk.Frame):
     """One software tab: a table of items, a Check button and an Update button."""
 
     STATUS_TEXT = {"update": "Update available", "ok": "Up to date", "eol": "Out of support",
-                   "info": "Info", "unknown": "Couldn't compare", "manual": "Update manually"}
+                   "info": "Info", "unknown": "Couldn't compare", "manual": "Update manually",
+                   "untracked": "Can't be compared"}
     STATUS_TAG = {"update": "st_update", "ok": "st_ok", "eol": "st_update",
                   "info": "st_info", "unknown": "st_info", "manual": "st_update"}
 
@@ -6000,6 +6001,14 @@ class ProgramsTab(ttk.Frame):
             m.add_command(label=f"Skip version {r['latest']}", command=lambda: self._skip(r))
         m.tk_popup(x, y)
 
+    def _open_site(self, r):
+        """The maker's page from the program's own entry, else a web search for its latest version."""
+        url = r.get("site") or ("https://www.bing.com/search?q=" +
+                                urllib.parse.quote_plus(f"{clean_app_name(r['name'])} latest version download"))
+        webbrowser.open(url)
+        self.app.status.set(f"Opened {'the maker' + chr(39) + 's site' if r.get('site') else 'a web search'} "
+                            f"for {r['name']}.")
+
     def _copy_cmd(self, r):
         self.clipboard_clear()
         self.clipboard_append(f'winget upgrade --id "{r["id"]}" --exact')
@@ -6016,7 +6025,8 @@ class ProgramsTab(ttk.Frame):
 
     def _tabs(self):
         return [("Outdated", "down", len(self._visible_out()) if self.checked else None),
-                ("Up to date", "tick", len(self._visible_current()) if self.checked else None),
+                ("Up to date", "tick", sum(1 for r in self._visible_current() if r.get("status") != "untracked")
+                 if self.checked else None),
                 ("Skipped & Ignored", "skip", len(self._aside_keys()))]
 
     def _aside_keys(self):
@@ -6031,7 +6041,8 @@ class ProgramsTab(ttk.Frame):
             n, word = update_importance(r.get("installed"), latest, st)
             new, imp = (latest if latest != "-" else "\u2014"), ("dots", n, word.split(" (")[0])
         else:
-            new = "Up to date" if self.view == 1 else (latest if latest != "-" else self.STATUS_TEXT.get(st, ""))
+            new = ("Not checked" if st == "untracked" else "Up to date" if self.view == 1 else
+                   (latest if latest != "-" else self.STATUS_TEXT.get(st, "")))
             imp = ""
         return {"key": r["key"], "title": r["name"], "sub": sub,
                 "cols": {"cur": r.get("installed") or "\u2014", "new": new, "imp": imp},
@@ -6065,10 +6076,17 @@ class ProgramsTab(ttk.Frame):
                                 "rows": rows})
             return out
         if self.view == 1:
-            rows = [self._row(r) for r in sorted(self._visible_current(), key=lambda r: r["name"].lower())]
-            n = len(rows)
-            return [{"key": "ok", "name": self.cfg.get("sec_ok", "Up to date"), "icon": "tick",
-                     "count": f"{n} item{'s' if n != 1 else ''}", "tick": None, "rows": rows}] if rows else []
+            vis = sorted(self._visible_current(), key=lambda r: r["name"].lower())
+            out = []
+            for gkey, name, icon, rs in (
+                    ("ok", self.cfg.get("sec_ok", "Up to date"), "tick", [r for r in vis if r.get("status") != "untracked"]),
+                    ("untracked", "Not in any catalog (can't be compared)", "eye",
+                     [r for r in vis if r.get("status") == "untracked"])):
+                if rs:
+                    out.append({"key": gkey, "name": name, "icon": icon, "tick": None,
+                                "count": f"{len(rs)} item{'s' if len(rs) != 1 else ''}",
+                                "rows": [self._row(r) for r in rs]})
+            return out
         out = []
         vis = self._visible_out()
         for st, icon in self.GROUPS:
@@ -6172,6 +6190,9 @@ class ProgramsTab(ttk.Frame):
                 btns.append(("Open download page", "link", lambda: self.open_download(r)))
             if r["id"] and not r.get("cmd") and " " not in r["id"] and "\\" not in r["id"]:
                 btns.append(("Copy winget command", "copy", lambda: self._copy_cmd(r)))
+        elif st == "untracked":
+            btns.append(("Open the maker's site" if r.get("site") else "Search the web", "link",
+                         lambda: self._open_site(r)))
             if st in ("update", "eol") and latest != "-":
                 btns.append((f"Skip {latest}", "skip", lambda: (self._skip(r), self._deselect())))
             btns.append(("Ignore updates", "hide", lambda: (self._ignore(r), self._deselect())))
@@ -6204,6 +6225,12 @@ class ProgramsTab(ttk.Frame):
         latest = r.get("latest") or "-"
         rows = [("Current version", r.get("installed") or "-")]
         btns = []
+        if st == "untracked":
+            rows += [("Available version", "Can't be compared"), ("Last updated", short_date(r.get("date")) or "\u2014")]
+            UpdateInfoDialog(self.app, r["name"], rows,
+                             [("Open the maker's site" if r.get("site") else "Search the web", "primary",
+                               lambda: self._open_site(r)), ("Close", "outline", None)])
+            return
         if self.view == 0 and st in ("update", "eol"):
             n, word = update_importance(r.get("installed"), latest, st)
             rows += [("Available version", latest if latest != "-" else "\u2014"), ("Importance", ("dots", n, word))]
@@ -6286,8 +6313,9 @@ class ProgramsTab(ttk.Frame):
     def _check_worker(self, cancel):
         self.app.log(f"Checking {self.label}...")
         try:
+            untracked, self._deep_progress = [], None
             if self.label == "Programs":
-                out, cur, note = check_programs_full()
+                out, cur, note, untracked = check_programs_full()
             else:                                         # Python / .NET / VC++ checkers
                 rows, note = self.checker()
                 order = {"update": 0, "eol": 1, "manual": 2, "unknown": 3}
@@ -6303,11 +6331,31 @@ class ProgramsTab(ttk.Frame):
                 return
             err = None
             try:
-                match_installed(out + cur, read_installed_programs())
+                progs = read_installed_programs()
             except Exception:
-                match_installed(out + cur, [])
+                progs = []
+            match_installed(out + cur, progs)
             n_all = len(out) + len(cur)
             self.app.ui(lambda: self._step("match", f"{n_all} checked"))
+            if untracked:
+                self.app.log(f"Searching deeper: {len(untracked)} programs winget can't compare...")
+
+                def progress(done, total):
+                    self._deep_progress = (done, total)
+                    self.app.ui(lambda: self.app.status.set(
+                        f"Searching deeper for newer versions... {done} of {total}"))
+                found, unchecked = deep_search_programs(untracked, progs, progress=progress, cancel=cancel)
+                if cancel.is_set():
+                    self.app.ui(self._check_aborted)
+                    return
+                match_installed(found + unchecked, progs)
+                out += found
+                cur += unchecked
+                for r in found:
+                    self.app.log(f"Deeper search: {r['name']} {r['installed']} -> {r['latest']} ({r['found']})")
+                k = len(found)
+                self.app.ui(lambda: self._step("deep", f"{k} more found" if k else "nothing more",
+                                                "warn" if k else "good"))
         except Exception as exc:
             out, cur, note, err = [], [], "", str(exc)
             self.app.ui(lambda: self._step("check", "error", "bad"))
@@ -6360,6 +6408,7 @@ class ProgramsTab(ttk.Frame):
             r.setdefault("publisher", "")
             r.setdefault("icon_ref", "")
         self.outdated, self.current, self.note = out, cur, note
+        self.panel.list.shut.add("untracked")                # long: folded until opened
         self.hidden.clear()
         self.ticked = {r["key"] for r in out if r["selectable"] and not self._set_aside(r)}
         n_up, n_eol = self._counts()                                   # skipped versions don't count
@@ -6412,7 +6461,7 @@ class ProgramsTab(ttk.Frame):
         names = "\n".join(f"  - {r['name']}  ({r['installed']} → {r['latest']})" for r in chosen[:15])
         if len(chosen) > 15:
             names += f"\n  ...and {len(chosen) - 15} more"
-        n_pip = sum(1 for r in chosen if r.get("cmd"))
+        n_pip = sum(1 for r in chosen if r.get("cmd") and r["cmd"][0] != "winget")
         how = "with winget" if not n_pip else "with pip" if n_pip == len(chosen) else "with winget and pip"
         pip_note = "pip rows run 'python -m pip install --upgrade pip' for that Python.\n\n" if n_pip else ""
         noun = "program" if self.label == "Programs" else "item"
@@ -10813,7 +10862,10 @@ class PackageScanOrb(ScanOrb):
         super().__init__(tab, tab.app)
 
     def steps(self):
-        return [("check", self.CHECK_STEP.get(self.kind, "Newer versions")), ("match", "Installed apps")]
+        out = [("check", self.CHECK_STEP.get(self.kind, "Newer versions")), ("match", "Installed apps")]
+        if self.kind == "programs":
+            out.append(("deep", "Deeper search"))        # apps winget can't compare, by name
+        return out
 
     def step_result(self, key):
         return self.tab._steps.get(key)
@@ -10831,13 +10883,17 @@ class PackageScanOrb(ScanOrb):
         self.tab.abort_check()
 
     def step_tau(self, i):
-        return ((12.0 if self.kind == "programs" else 5.0), 2.0)[i] if i < 2 else 1.2
+        return ((12.0 if self.kind == "programs" else 5.0), 2.0, 30.0)[i] if i < 3 else 1.2
 
     def idle_hint(self):
         return self.tab.cfg["idle_sub"] + " Nothing is installed unless you choose it."
 
     def scan_hint(self, revealed):
         res = self.tab._steps.get("check")
+        deep = getattr(self.tab, "_deep_progress", None)
+        if revealed >= 2 and deep and res and res[1] != "bad":
+            return (f"{res[0][:1].upper()}{res[0][1:]} · searching deeper for the apps winget can't compare "
+                    f"({deep[0]} of {deep[1]})")
         if revealed >= 1 and res and res[1] != "bad":
             return f"{res[0][:1].upper()}{res[0][1:]} · matching them with your installed apps"
         return self.tab.cfg["busy_sub"]

@@ -832,15 +832,16 @@ def make_row(name, installed="", latest="", status="info", winget_id="",
 
 
 # ---- Programs (winget) ----------------------------------------------------
-def parse_winget_table(text):
-    """Parse `winget upgrade` output. Returns (items, saw_table).
-    Columns are located from the header line, so it also copes with other languages."""
+def parse_winget_table(text, min_cols=4):
+    """Parse `winget upgrade` / `list` output (or `search`, min_cols=3: its 3rd column, the
+    version, lands in "installed"). Returns (items, saw_table). Columns are located from the
+    header line, so it also copes with other languages."""
     lines = text.splitlines()  # also splits on the \r winget uses for its spinner
     items, saw, table_no, i = [], False, 0, 0
     while i < len(lines):
         if i > 0 and re.fullmatch(r"\s*-{5,}\s*", lines[i]):
             cols = [m.start() for m in re.finditer(r"\S+(?: \S+)*", lines[i - 1])]
-            if len(cols) >= 4:
+            if len(cols) >= min_cols:
                 saw = True
                 ends = cols[1:] + [None]
                 j = i + 1
@@ -852,11 +853,11 @@ def parse_winget_table(text):
                             len(line) > c and line[c - 1] != " " for c in cols[1:]):
                         break
                     f = [line[s:e].strip() for s, e in zip(cols, ends)]
-                    if len(f) >= 4 and f[1]:
+                    if len(f) >= min_cols and f[1]:
                         items.append({
                             "name": f[0], "id": f[1],
                             "installed": re.sub(r"^[<>~]\s*", "", f[2]),
-                            "available": f[3],
+                            "available": f[3] if len(f) > 3 else "",
                             "source": f[4] if len(f) > 4 else "",
                             "explicit": table_no >= 1,
                             "truncated": "\u2026" in f[0] or "\u2026" in f[1],
@@ -900,27 +901,252 @@ def check_programs():
 
 
 def check_programs_full():
-    """For the Programs tab: (outdated rows, up-to-date rows, note).
+    """For the Programs tab: (outdated rows, up-to-date rows, note, untracked).
     Outdated comes from `winget upgrade` (as before). Up to date = programs winget tracks
-    (source winget / msstore) that `winget list` shows with no newer version. Programs winget
-    doesn't know are not claimed to be up to date."""
+    (source winget / msstore) that `winget list` shows with no newer version. untracked:
+    winget list's entries it can't compare (installed by their own setup, or Store listings
+    of desktop apps, which update themselves), for deep_search_programs."""
     outdated, note = check_programs()
-    current = []
+    current, untracked = [], []
     try:
         rc, out, err = run_cmd(["winget", "list", "--accept-source-agreements"], timeout=300)
         items, saw = parse_winget_table(out)
         waiting = {r["id"].lower() for r in outdated if r["id"]}
         for it in items:
             src = (it.get("source") or "").strip().lower()
-            if (src in ("winget", "msstore") and not it["available"].strip() and not it["truncated"]
-                    and it["id"].lower() not in waiting):
+            if it["truncated"] or it["id"].lower() in waiting:
+                continue
+            if src == "msstore" and it["id"].upper().startswith("XP") and not it["available"].strip():
+                untracked.append(it)          # a desktop app listed in the Store: the Store doesn't update it
+            elif src in ("winget", "msstore") and not it["available"].strip():
                 current.append(make_row(it["name"], it["installed"], "", "ok", it["id"]))
+            elif not src and it["id"].upper().startswith("ARP\\"):
+                untracked.append(it)
         if not saw:
             note += " Couldn't read the list of up-to-date programs."
     except Exception as exc:
         note += f" Couldn't read the list of up-to-date programs ({exc})."
     current.sort(key=lambda r: r["name"].lower())
-    return outdated, current, note
+    return outdated, current, note, untracked
+
+
+# ---- deeper search: programs winget can't compare ------------------------------------------
+DEEP_SKIP_RE = re.compile(r"^(steam app \d+|microsoft (visual c\+\+|\.net|windows|edge webview|update health)|"
+                          r"update for|security update|hotfix|windows driver package)", re.I)
+CHOCO_SEARCH = ("https://community.chocolatey.org/api/v2/Search()?searchTerm={q}"
+                "&targetFramework=''&includePrerelease=false&$top=8")
+
+
+def clean_app_name(name):
+    """'Foo Bar 2.3.1 (x64)' -> 'Foo Bar': what a catalog would call it."""
+    n = re.sub(r"[\(\[]?\b(x64|x86|amd64|arm64|64-bit|32-bit|64 bit|32 bit)\b[\)\]]?", " ", name or "", flags=re.I)
+    n = re.sub(r"\s+v?\d+(\.\d+)+\S*\s*$", "", n.strip())
+    return re.sub(r"\s{2,}", " ", n).strip(" -\u2013")
+
+
+def _has_version(v):
+    return bool(re.search(r"\d", v or "")) and (v or "").strip().lower() not in ("unknown", "-")
+
+
+def _deep_cache_path():
+    base = os.path.dirname(settings_path() or os.path.join(tempfile.gettempdir(), "x"))
+    return os.path.join(base, "deep-search.json")
+
+
+def _winget_by_name(name):
+    """A winget package whose name is exactly this one: (id, version, name) or None.
+    winget sometimes fails outright when several searches run at once (0x8A150001, no output):
+    that is retried, and raises RuntimeError if it keeps failing, so it's never taken (or
+    cached) as "not found"."""
+    rc = out = ""
+    for attempt in range(4):
+        rc, out, err = run_cmd(["winget", "search", "--name", name, "--source", "winget",
+                                "--accept-source-agreements", "--disable-interactivity"], timeout=90)
+        if u32(rc) in (0, 0x8A150014) or re.search(r"No package found", out or "", re.I):   # 14: none found
+            break
+        time.sleep(0.4 + attempt * 0.8)
+    else:
+        raise RuntimeError(f"winget search failed ({u32(rc):#010x})")
+    items, _saw = parse_winget_table(out, min_cols=3)
+    want = _norm_app(name)
+    for it in items:
+        if _norm_app(it["name"]) == want and _has_version(it["installed"]) and not it["truncated"]:
+            return it["id"], it["installed"], it["name"]
+    return None
+
+
+def _same_maker(publisher, other):
+    """Does a catalog entry's maker (winget id prefix, Chocolatey authors) match the program's
+    publisher? Generic names ("Nexus") are shared by different products, so a name alone is
+    never enough."""
+    a = {w for w in _norm_app(publisher).split() if len(w) > 2 and w not in
+         ("inc", "llc", "ltd", "gmbh", "corp", "corporation", "the", "software", "technologies", "co")}
+    b = _norm_app(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", other or "")).split() + _norm_app(other).split()
+    joined = _norm_app(other).replace(" ", "")
+    return bool(a) and any(w in b or w in joined for w in a)
+
+
+def _choco_by_name(name):
+    """Chocolatey's newest package of exactly this name: (version, project page) or None.
+    Raises RuntimeError when Chocolatey asks us to slow down."""
+    url = CHOCO_SEARCH.format(q=urllib.parse.quote("'" + name.replace("'", "") + "'"))
+    req = urllib.request.Request(url, headers={"User-Agent": "PRO-Driver-Updater"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            xml = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            raise RuntimeError("Chocolatey rate limit")
+        return None
+    want = _norm_app(name)
+    for entry in re.findall(r"<entry>.*?</entry>", xml, re.S):
+        def g(tag):
+            m = re.search(r"<d:" + tag + r"[^>]*>([^<]*)</d:" + tag + ">", entry)
+            return m.group(1) if m else ""
+        if _norm_app(g("Title")) == want and g("IsLatestVersion") == "true":
+            return g("Version"), g("ProjectUrl"), g("Authors")
+    return None
+
+
+def deep_search_programs(untracked, progs=(), progress=None, cancel=None, workers=3, cache_hours=20):
+    """Look up the programs winget can't compare in winget's catalog by name, then on
+    Chocolatey. Returns (outdated rows, unchecked rows). A program found newer on winget can
+    be updated with `winget install` (same package, installed over it); one found only on
+    Chocolatey gets its maker's page. The rest come back unchecked (status "untracked").
+    A catalog entry only counts when its maker matches the program's publisher (progs: from
+    read_installed_programs). Results are cached for cache_hours (deep-search.json next to
+    the settings)."""
+    pubs = {}
+    for e in progs or ():
+        pubs.setdefault(_norm_app(e.get("name")), e.get("publisher") or "")
+    import concurrent.futures
+    try:
+        with open(_deep_cache_path(), encoding="utf-8") as f:
+            cache = json.load(f)
+        if not isinstance(cache, dict):
+            cache = {}
+    except Exception:
+        cache = {}
+    now, ttl = time.time(), cache_hours * 3600
+    jobs, seen = [], {}
+    for it in untracked:
+        if DEEP_SKIP_RE.search(it["name"]):
+            continue
+        clean = clean_app_name(it["name"])
+        if len(_norm_app(clean)) < 3:
+            continue
+        seen.setdefault(_norm_app(clean), []).append(it)
+        if len(seen[_norm_app(clean)]) == 1:
+            jobs.append(clean)
+    choco_ok = [True]
+    results = {}
+    todo = []
+    for clean in jobs:
+        hit = cache.get(clean)
+        if isinstance(hit, dict) and now - hit.get("t", 0) < ttl:
+            results[clean] = hit
+        else:
+            todo.append(clean)
+    done = [len(jobs) - len(todo)]
+
+    def tick():
+        done[0] += 1
+        if progress:
+            progress(min(done[0], len(jobs)), len(jobs))
+
+    def on_winget(clean):
+        res: "dict[str, typing.Any]" = {"t": now}
+        try:
+            w = _winget_by_name(clean)
+            if w:
+                res["winget"] = list(w)
+        except Exception:
+            res = {}                                     # failed: not "not found", nothing cached
+        return clean, res
+
+    def on_choco(clean):
+        res = results[clean]
+        if not choco_ok[0]:
+            res.pop("t", None)                           # not looked up: don't cache it
+            return
+        try:
+            ch = _choco_by_name(clean)
+            if ch:
+                res["choco"] = list(ch)
+        except Exception:
+            choco_ok[0] = False                          # rate-limited or offline: winget only from here on
+            res.pop("t", None)
+
+    # winget's own searches clash when many run at once, so few at a time; Chocolatey is a
+    # web service and takes more. Each finished program counts once.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(on_winget, c) for c in todo]
+        for fut in concurrent.futures.as_completed(futs):
+            if cancel is not None and cancel.is_set():
+                for f2 in futs:
+                    f2.cancel()
+                return [], []
+            clean, res = fut.result()
+            results[clean] = res
+            if res.get("winget") or not res:
+                tick()
+    need = [c for c in todo if results[c].get("t") and not results[c].get("winget")]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(on_choco, c) for c in need]
+        for fut in concurrent.futures.as_completed(futs):
+            if cancel is not None and cancel.is_set():
+                for f2 in futs:
+                    f2.cancel()
+                return [], []
+            tick()
+    for c in todo:
+        if results[c].get("t"):
+            cache[c] = results[c]
+    try:
+        cache = {k: v for k, v in cache.items() if isinstance(v, dict) and now - v.get("t", 0) < ttl}
+        with open(_deep_cache_path(), "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
+
+    outdated, unchecked = [], []
+    for norm, its in seen.items():
+        it = its[0]
+        clean = clean_app_name(it["name"])
+        res: "dict[str, typing.Any]" = results.get(clean) or {}
+        have = it["installed"]
+        pub = pubs.get(_norm_app(it["name"])) or pubs.get(norm) or ""
+        if res.get("winget") and not _same_maker(pub, res["winget"][0].split(".")[0]):
+            res = dict(res, winget=None, other=res["winget"][2])
+        if res.get("choco") and not _same_maker(pub, (res["choco"] + ["", ""])[2]):
+            res = dict(res, choco=None)
+        row = None
+        if res.get("winget") and _has_version(have):
+            wid, ver, wname = res["winget"]
+            if vkey(ver) > vkey(have):
+                row = make_row(it["name"], have, ver, "update", wid,
+                               f"Found on winget as {wname}; updating installs its newest version over this one.",
+                               cmd=["winget", "install", "--id", wid, "--exact", "--silent",
+                                    "--accept-package-agreements", "--accept-source-agreements",
+                                    "--disable-interactivity"], selectable=True)
+        elif res.get("choco") and _has_version(have):
+            ver, page = res["choco"][:2]
+            if vkey(ver) > vkey(have):
+                row = make_row(it["name"], have, ver, "manual", "",
+                               "A newer version is listed on Chocolatey. Get it from the maker's site.",
+                               url=page)
+        if row is not None:
+            row["found"] = "winget" if res.get("winget") else "chocolatey"
+            outdated.append(row)
+        else:
+            known = res.get("winget") or res.get("choco")
+            listed = (known[1] if res.get("winget") else known[0]) if known else ""
+            unchecked.append(make_row(it["name"], have, "", "untracked", "",
+                                      f"The newest version listed in a catalog is {listed}, not newer than yours. "
+                                      "It may update itself; its maker's site has the latest." if known else
+                                      "Not in winget's or Chocolatey's catalog, so it can't be compared. "
+                                      "It may update itself; its maker's site has the latest."))
+    return outdated, unchecked
 
 
 def _norm_app(name):
@@ -944,6 +1170,7 @@ def match_installed(rows, progs):
         r["publisher"] = pub
         r["icon_ref"] = (e or {}).get("icon", "")
         r["date"] = (e or {}).get("date", "") or ""
+        r["site"] = r.get("site") or (e or {}).get("site", "") or ""
         r["key"] = f"{r.get('id') or ''}|{r['name']}"
     return rows
 
@@ -1895,6 +2122,9 @@ def read_installed_programs():
                         "risky": bool(RISKY_RE.search(name + " " + pub)),
                         "hive": hive, "view": view, "subkey": sub,
                         "location": str(_qv(k, "InstallLocation") or "").strip(),
+                        "site": next((str(u).strip() for u in (_qv(k, "URLUpdateInfo"), _qv(k, "URLInfoAbout"),
+                                                                 _qv(k, "HelpLink"))
+                                      if u and str(u).strip().lower().startswith(("http://", "https://"))), ""),
                         "icon": str(_qv(k, "DisplayIcon") or "").strip(),
                     })
                 finally:
