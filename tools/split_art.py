@@ -3,6 +3,7 @@
     py -3.14 tools/split_art.py welcome      (the Welcome cards' icons)
     py -3.14 tools/split_art.py uninstall    (the Uninstaller's picture)
     py -3.14 tools/split_art.py cleanup      (the Cleanup page's category icons)
+    py -3.14 tools/split_art.py intro        (the pictures on the scan screens)
 
 Reads art/<set>/*.png (1:1 RGBA images made with KIE's gpt-image-2-6/economy-text-to-image,
 transparent background), and for each:
@@ -336,12 +337,43 @@ def cleanup():
     return art
 
 
+def intro():
+    """The pictures beside each scan screen's 'what a scan does' notes. sheet_a.png and
+    sheet_b.png are 2x2 sheets (four drawings each, so they match); each quarter is cut
+    out to its own file, then trimmed and scaled like the others; sheet_c.png is a single
+    drawing (the Uninstaller's). Kept at 300 px."""
+    global SIZE
+    SIZE = 300
+    art = {}
+    for sheet, names in (("sheet_a", (("drivers", "programs"), ("cleanup", "startup"))),
+                         ("sheet_b", (("python", "dotnet"), ("vcredist", None)))):
+        w, h, px = load(sheet)
+        cw, ch = w // 2, h // 2
+        for row in range(2):
+            for col in range(2):
+                name = names[row][col]
+                if not name:
+                    continue
+                q = bytearray(cw * ch * 4)
+                for y in range(ch):
+                    src = ((row * ch + y) * w + col * cw) * 4
+                    q[y * cw * 4:(y + 1) * cw * 4] = px[src:src + cw * 4]
+                with open(os.path.join(ART, f"_{name}.png"), "wb") as f:
+                    f.write(du.png_rgba_encode(cw, ch, q))
+                art["intro_" + name] = split("_" + name, lambda b, w, h: "art", {})
+    w, h, px = load("sheet_c")                     # one drawing on its own (the Uninstaller's)
+    with open(os.path.join(ART, "_uninstall.png"), "wb") as f:
+        f.write(du.png_rgba_encode(w, h, px))
+    art["intro_uninstall"] = split("_uninstall", lambda b, w, h: "art", {})
+    return art
+
+
 def main():
     global ART, OUT
     which = sys.argv[1] if len(sys.argv) > 1 else "welcome"
     ART = os.path.join(ROOT, "art", which)
     OUT = os.path.join(ART, "parts")
-    art = {"welcome": welcome, "uninstall": uninstall, "updaters": updaters, "cleanup": cleanup}[which]()
+    art = {"welcome": welcome, "uninstall": uninstall, "updaters": updaters, "cleanup": cleanup, "intro": intro}[which]()
     table = which.upper() + "_ART"
     lines = [f"# Made by tools/split_art.py from art/{which}/*.png (KIE, gpt-image-2-6 economy).",
              table + " = {"]

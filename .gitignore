@@ -16,3 +16,7 @@ Thumbs.db
 
 # Release files (made by release.ps1)
 release/
+
+# Local scratch (not part of the app)
+live_view/
+kie_test.png
