@@ -19132,11 +19132,13 @@ class App(tk.Tk):
         for nav in (self.side_nav, self.foot_nav, self.side_who):
             nav.set_compact(compact)
         self._fit_tagline()
-        # same left edge in both modes, so the logo, menu button and dot never shift sideways
-        # top padding clears the panel's rounded corner, so the logo is never painted over
-        self.brand.configure(padding=(px(14), px(28), px(12), px(10 if compact else 18)))
+        # Same left edge and the same height in both modes, so the logo, menu button and every
+        # icon below stay exactly where they are when the sidebar collapses or opens (a shorter
+        # brand area made the list jump up as the slide ended). The top padding clears the
+        # panel's rounded corner, so the logo is never painted over.
+        self.brand.configure(padding=(px(14), px(28), px(12), px(18)))
         self.logo_lbl.pack_configure(anchor="w")
-        self.hamburger.pack_configure(anchor="w", pady=(px(10 if compact else 12), 0))
+        self.hamburger.pack_configure(anchor="w", pady=(px(12), 0))
         if getattr(self, "c", None):
             self._update_logo(self.c)
 
@@ -19148,7 +19150,11 @@ class App(tk.Tk):
         """Show the tagline under the logo only in the full sidebar on a window tall enough;
         on a short window its line goes to the page list so every item stays visible."""
         h = self.side.winfo_height()
-        want = not getattr(self, "_layout_compact", False) and (h <= 1 or h >= self.px(self.SHORT_SIDEBAR))
+        want = h <= 1 or h >= self.px(self.SHORT_SIDEBAR)
+        # In the icons-only rail the line keeps its place (blank), so nothing below moves.
+        text = " " if getattr(self, "_layout_compact", False) else "Keep your PC up to date"
+        if self.tagline.cget("text") != text:
+            self.tagline.configure(text=text)
         if want and not self.tagline.winfo_manager():
             self.tagline.pack(anchor="w", pady=(self.px(2), 0), before=self.hamburger)
         elif not want and self.tagline.winfo_manager():
