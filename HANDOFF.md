@@ -2,7 +2,7 @@
 
 ## Where things stand
 - **Released:** v1.2.0 is published on GitHub (https://github.com/imsogene/ProDriverUpdater, public repo). The exe and its `.sha256` are attached. The app's update panel finds the release, downloads it and verifies the checksum.
-- **Code:** `main` is pushed and the working tree is clean. Everything is in one file, `driver_updater.py` (about 18k lines, Python 3.14 + Tkinter).
+- **Code:** three files (Python 3.14 + Tkinter): `driver_updater.py`, the window and every page (run this one); `pdu_core.py`, the work without any window (drivers, winget, clean-up, uninstalling, startup apps, history, settings, scheduled checks, `APP_VERSION`); `pdu_art.py`, embedded artwork data only. The window does `from pdu_core import *`.
 - **Ideas list:** `ROADMAP.md` marks what shipped (✅) and what is still open.
 
 ## What 1.2.0 added (commits bcffb07..8b86d7d, plus ad29b3f..1e8f85d before them)
@@ -28,14 +28,14 @@
 
 ## How to work on it
 - **Run:** `py -3.14 driver_updater.py`. Use Python 3.14, not 3.15 (3.15's Tk leaks canvas memory).
-- **Type check:** `pyright --outputjson driver_updater.py`. Keep it at 0 errors (about 100 warnings are old and expected).
+- **Type check:** `pyright --outputjson driver_updater.py pdu_core.py pdu_art.py`. Keep it at 0 errors.
 - **Build:** `build_exe.bat` produces `DriverUpdater.exe` (set `NOPAUSE=1` to skip the pauses).
 - **Release:**
-  1. Raise `APP_VERSION`, then commit and push.
+  1. Raise `APP_VERSION` in `pdu_core.py`, then commit and push.
   2. Run `powershell -ExecutionPolicy Bypass -File .\release.ps1 -Notes "..."`. It builds, writes the SHA-256, pushes the tag and opens the GitHub release page.
   3. Drag in both files by hand (the exe is too big for Claude to upload), then press Publish.
 - **Testing approach that worked:**
-  - Write small scripts that patch `du.save_settings` (and `du.windows_popup` / `du.set_check_schedule` when needed).
+  - Write small scripts that patch `du.save_settings` (and `du.windows_popup` / `du.set_check_schedule` when needed). A function in `pdu_core` that calls another core function sees only a patch made on `pdu_core` itself (`import pdu_core; pdu_core.save_settings = ...`).
   - Start `du.App()`, drive it with `app.after(...)`, take screenshots, and check that `%APPDATA%\ProDriverUpdater\crash.log` didn't change.
   - Use the `DRIVER_UPDATER_SETTINGS` environment variable to send settings and history to a temp folder.
 - **This PC has a faulty CPU core** (P-core 2, logical CPUs 4–5). It causes "impossible" Python errors. Keep tests off those CPUs with affinity mask `0xFFFFFFCF`. In PowerShell 5.1, set it as `[IntPtr][long]4294967247`; the hex form is read as a negative number and fails. If an odd error appears in code you didn't touch, rerun before debugging.

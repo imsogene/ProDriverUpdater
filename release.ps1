@@ -1,7 +1,7 @@
 # Publish a new version of PRO Driver Updater, so the app's Settings > About update panel
 # can install it.
 #
-#   1. Raise APP_VERSION in driver_updater.py (e.g. "1.2.0"), commit and push.
+#   1. Raise APP_VERSION in pdu_core.py (e.g. "1.2.0"), commit and push.
 #   2. Run:  powershell -ExecutionPolicy Bypass -File .\release.ps1
 #            (optional: -Notes "- Faster scans`n- New update panel")
 #
@@ -16,8 +16,8 @@ $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot
 $repo = "imsogene/ProDriverUpdater"
 
-$m = Select-String -Path "driver_updater.py" -Pattern '^APP_VERSION = "([0-9][0-9.]*)"' | Select-Object -First 1
-if (-not $m) { throw "APP_VERSION not found in driver_updater.py" }
+$m = Select-String -Path "pdu_core.py" -Pattern '^APP_VERSION = "([0-9][0-9.]*)"' | Select-Object -First 1
+if (-not $m) { throw "APP_VERSION not found in pdu_core.py" }
 $version = $m.Matches[0].Groups[1].Value
 $tag = "v$version"
 Write-Host "Releasing PRO Driver Updater $version ($tag)" -ForegroundColor Cyan

@@ -13,7 +13,7 @@ transparent background), and for each:
     SIZE x SIZE picture in the same frame, so they line up when drawn at the same place,
   - finds each part's pivot (where it turns or stretches from), as fractions of the frame.
 Writes art/<set>/parts/*.png to look at, and art/<set>/<set>_art.py with the
-WELCOME_ART / UNINSTALL_ART table to paste into driver_updater.py.
+WELCOME_ART / UNINSTALL_ART table to paste into pdu_art.py.
 """
 import base64
 import math
