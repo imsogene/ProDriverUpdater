@@ -9699,12 +9699,18 @@ class StartupTab(ttk.Frame):
         self.pending_bar = StartupPendingBar(area, self)
         self.toast = StartupToast(area, self)
         self.bind_all("<Escape>", lambda _e: self.details.hide(), add="+")
+        # the scan screen over the whole page until the first scan has finished
+        self._steps, self._abort = {}, False
+        self.orb = StartupScanOrb(self)
+        self.orb.place(x=0, y=0, relwidth=1, relheight=1)
+        self.orb.kick()
 
     # ---- theming / state --------------------------------------------------
     def configure_tags(self, c):
         self.area.configure(bg=c["bg"])
         self.list._imgs.clear()                      # icons are blended onto the old colours
         self._render()
+        self.orb._draw()
 
     def set_enabled(self, enabled):
         self.enabled = enabled
@@ -9712,6 +9718,8 @@ class StartupTab(ttk.Frame):
         for w in (self.btn_scan, self.entry):
             w.configure(state=st)
         self._render()
+        if self.orb.mode == "idle":
+            self.orb._draw()                         # Scan dims while another task runs
 
     def _refresh_btn(self):
         self.pending_bar.sync()
@@ -9869,28 +9877,42 @@ class StartupTab(ttk.Frame):
 
     def _delay_done(self, ok, msg):
         self.app._set_busy(False, msg, ok=ok)
-        self.start_scan()
+        self.start_scan(quiet=True)
 
     # ---- scan ----------------------------------------------------------------
-    def start_scan(self):
+    def start_scan(self, quiet=False):
+        """quiet: refresh the page without the scan screen (after Apply or a delay change)."""
         if self.app.busy:
             return
         self.app.set_nav_badge(self, "…", "muted")
-        self.scanning = True
+        self.scanning, self._abort = True, False
+        if not quiet:
+            self._steps = {}
+            self.orb.begin_scan()
         self.app._set_busy(True, "Scanning startup apps...")      # (redraws the page, greyed)
         self.app.run_task(self._scan_worker)
+
+    def _step(self, key, result):
+        self.app.ui(lambda: self._steps.__setitem__(key, result))
 
     def _scan_worker(self):
         self.app.log("Scanning startup apps...")
         pythoncom.CoInitialize()             # startup-folder shortcuts are read through COM
         try:
             entries, err = read_startup_entries(), None
+            self._step("read", (f"{len(entries)} found", None))
             try:
                 verify_startup_entries(entries)
+                bad = sum(1 for e in entries if e.get("verify_kind") == "bad")
+                self._step("verify", (f"{bad} need{'s' if bad == 1 else ''} a look", "bad") if bad
+                           else ("All checked", "good"))
             except Exception as exc:          # list still useful without the signature check
                 self.app.log(f"Could not verify startup apps: {exc}")
+                self._step("verify", ("Couldn't check", "warn"))
             delays = startup_delays()         # delayed starts set up here: they do start (later)
             impact, self.impact_info = boot_impact()
+            self._step("impact", ("Measured", "good") if isinstance(self.impact_info, float) else
+                       ("Needs admin", "warn") if self.impact_info == "admin" else ("Not measured yet", None))
             for e in entries:
                 e["impact"] = match_impact(e, impact)
                 e["delay"] = delays.get(e["id"], 0)
@@ -9898,13 +9920,28 @@ class StartupTab(ttk.Frame):
                     e["enabled"] = True
         except Exception as exc:
             entries, err = [], str(exc)
+            for k in ("read", "verify", "impact"):
+                self._step(k, ("error", "bad"))
         finally:
             pythoncom.CoUninitialize()
         if err:
             self.app.log(f"ERROR: could not read startup apps: {err}")
         self.app.ui(lambda: self._scan_done(entries, err))
 
+    def abort_scan(self):
+        """Abort Scan: the screen goes back to its start button at once; the scan's result,
+        when it comes, is dropped (reading the startup list can't be stopped half-way)."""
+        self._abort = True
+        self.orb.abort()
+
     def _scan_done(self, entries, err):
+        if self._abort:
+            self.scanning, self._abort = False, False
+            self.app.set_nav_badge(self, str(sum(1 for e in self.entries.values() if e["enabled"]))
+                                   if self.entries else None, "muted")
+            self.app._set_busy(False, "Startup scan aborted.", ok=None)
+            self.orb._draw()
+            return
         self.scanned, self.scanning = True, False
         self.entries = {e["id"]: e for e in entries}
         self.pending = {k: v for k, v in self.pending.items()
@@ -9928,6 +9965,8 @@ class StartupTab(ttk.Frame):
                 if e["verify_kind"] == "bad":
                     self.app.log(f"Check: {e['name']} - {e['verified']} ({e['target']})")
         self.app._set_busy(False, msg, ok=not err)
+        if self.orb.mode == "scan":                      # the count pops up, then the page shows
+            self.orb.finish(len(self.starters(False)), bool(err))
 
     def _icon_worker(self, todo):
         """The programs' own icons, read in the background; the list fills them in as they arrive."""
@@ -10009,7 +10048,7 @@ class StartupTab(ttk.Frame):
                             f"Sign-in load {fmt(after)}, was {fmt(before)}. It takes effect the next time you sign in.")
         self._before = None
         self.pending.clear()
-        self.start_scan()
+        self.start_scan(quiet=True)
 
 
 CLEAN_TILES = {"temp": "#f59e0b", "chrome_cache": "#14b8a6", "edge_cache": "#3b82f6", "dumps": "#ef4444",
@@ -10990,6 +11029,90 @@ class PackageScanOrb(ScanOrb):
                                 hx + math.cos(t - 2.4) * k, hy - math.sin(t - 2.4) * k,
                                 fill="#ffffff", outline="")
         UpdaterLogo._symbol(self, cx, cy, s, g1)
+
+
+class StartupScanOrb(ScanOrb):
+    """The Startup Apps page's scan screen: an animated power symbol in the orb (see
+    draw_idle_center), then three steps: the startup entries, their signatures, and
+    Windows' measured impact."""
+
+    OUTER, INNER, GLOW, RIM, RING = "#3b1fa3", "#8b5cf6", "#7b4fe8", "#d2bcff", "#ffa45f"
+    START_LABEL = "Scan"
+
+    def __init__(self, tab):
+        self.tab = tab
+        super().__init__(tab, tab.app)
+
+    def steps(self):
+        return [("read", "Startup entries"), ("verify", "Signatures"), ("impact", "Measured impact")]
+
+    def step_result(self, key):
+        return self.tab._steps.get(key)
+
+    def busy_here(self):
+        return self.tab.scanning
+
+    def page_enabled(self):
+        return self.tab.enabled
+
+    def start(self):
+        self.tab.start_scan()
+
+    def request_abort(self):
+        self.tab.abort_scan()
+
+    def step_tau(self, i):
+        return (0.8, 2.5, 1.0)[i] if i < 3 else 1.0
+
+    def idle_hint(self):
+        return ("See which apps start when you sign in, how they're signed, and how much they slow it "
+                "down. Nothing changes until you press Apply.")
+
+    def scan_hint(self, revealed):
+        return "Reading startup entries and checking each app's signature"
+
+    def finish_lines(self, total, failed):
+        if failed:
+            return "Scan failed", "the details say why"
+        return str(total), "start at sign-in" if total != 1 else "starts at sign-in"
+
+    def finish_hint(self, total, failed):
+        return "The scan didn't finish." if failed else "Here's what starts with Windows"
+
+    def draw_idle_center(self, cx, cy, rr, ready):
+        """The power symbol. At rest it breathes, with a soft glow pulsing behind it; pointed
+        at, a spark runs round its ring, the switch line dips like a key being pressed and
+        the glow brightens."""
+        p = self._p_now
+        anim = windows_animations_on()
+        t = self.t if anim else 0.0
+        h = self.hov
+        R = rr * 0.34                                       # the ring's radius
+        py = cy - rr * 0.12
+        breathe = 0.5 + 0.5 * math.sin(t * 1.8)
+        ink = "#ffffff" if ready else blend(self.INNER, "#ffffff", 0.55)
+        wd = rr * (0.085 + 0.006 * breathe)
+        if p is not None:
+            for k, (f, a) in enumerate(((1.75, 0.05), (1.45, 0.07), (1.2, 0.09))):   # the glow
+                g = R * f * (1 + 0.04 * breathe + 0.08 * h)
+                p.oval(cx - g, py - g, cx + g, py + g, fill="#ffffff",
+                       alpha=(a + 0.05 * h) * (0.75 + 0.25 * breathe) * (1.0 if ready else 0.5), smooth=k == 2)
+            box = (cx - R, py - R, cx + R, py + R)
+            gap = 38                                        # degrees each side of the top left open
+            p.arc(*box, 90 + gap, 360 - 2 * gap, ink, wd)
+            if h > 0.02 and ready:                          # the spark running round the ring
+                head = (90 + gap + (t * 260) % (360 - 2 * gap))
+                tail = min(70.0, head - 90 - gap)
+                if tail > 1:
+                    p.arc(*box, head - tail, tail, blend(ink, self.RING, h), wd * 1.05)
+            dip = R * 0.10 * h * (0.6 + 0.4 * math.sin(t * 6))
+            p.line((cx, py - R * 1.18 + dip, cx, py - R * 0.18 + dip), ink, wd)
+        else:                                               # (only if drawn without a painter)
+            self.create_arc(cx - R, py - R, cx + R, py + R, start=128, extent=284, style="arc",
+                            outline=ink, width=max(2, int(wd)))
+            self.create_line(cx, py - R * 1.18, cx, py - R * 0.18, fill=ink, width=max(2, int(wd)))
+        self.create_text(cx, cy + rr * 0.52, text=self.START_LABEL, font=self._font("label", rr * 0.16),
+                         fill=ink)
 
 
 class CleanerTab(ttk.Frame):
@@ -18501,7 +18624,7 @@ class App(tk.Tk):
         """Bring the page an undo touched up to date."""
         kind = u.get("type")
         if kind in ("startup", "delay") and self.startup.scanned and not self.busy:
-            self.startup.start_scan()
+            self.startup.start_scan(quiet=True)
         elif kind == "plan":
             self.dashboard._read_plan()
 
