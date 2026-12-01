@@ -10082,20 +10082,8 @@ class StartupTab(ttk.Frame):
         changes = [(self.entries[i], want) for i, want in self.pending.items() if i in self.entries]
         if app.busy or not changes:
             return
-        lines = [("  + start: " if want else "  - don't start: ") + e["name"] for e, want in changes[:15]]
-        if len(changes) > 15:
-            lines.append(f"  ...and {len(changes) - 15} more")
-        ms = [e["name"] for e, want in changes
-              if not want and "microsoft" in e["publisher"].lower()]
-        warn = ("\n\nCareful: these come from Microsoft and may be part of Windows (for example "
-                "the Windows Security tray icon):\n" + "\n".join("  - " + n for n in ms[:8])) if ms else ""
-        if not messagebox.askyesno(
-                "Apply startup changes",
-                f"Change {len(changes)} startup app(s)?\n\n" + "\n".join(lines) + warn +
-                "\n\nThis takes effect the next time you sign in. Apps that are already running "
-                "keep running. You can switch them back here or in Task Manager.",
-                icon="question", default="yes", parent=app):
-            return
+        # no confirmation: the toggles are the choice, Apply carries it out, and the toast
+        # afterwards says what changed (any of it can be switched back the same way)
         before, unit, _m = self.sign_in_load(False)
         off = sum(1 for e, want in changes if not want and not e.get("delay"))
         self._before = (before, self.sign_in_load(True)[0], unit, off)     # for the toast when it's done
