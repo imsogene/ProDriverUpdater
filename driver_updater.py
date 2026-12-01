@@ -4866,6 +4866,73 @@ def _hex_rgb(h):
     return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
 
 
+class _PillDiskCache:
+    """Finished pill pictures kept as PNGs between runs (render_pill is pure Python and the
+    window has ~25 of them at start). Keyed by the drawing's arguments and a hash of
+    render_pill's code, so a change to the drawing never reuses an old picture."""
+    _data, _dirty, _tag = None, False, ""
+
+    @classmethod
+    def _path(cls):
+        base = os.path.dirname(settings_path() or os.path.join(tempfile.gettempdir(), "x"))
+        return os.path.join(base, "pill-cache.bin")
+
+    @classmethod
+    def load(cls):
+        if cls._data is None:
+            cls._tag = hashlib.md5(render_pill.__code__.co_code + repr(render_pill.__code__.co_consts).encode()
+                                   ).hexdigest()[:12]
+            cls._data = {}
+            try:
+                import marshal
+                with open(cls._path(), "rb") as f:
+                    d = marshal.loads(zlib.decompress(f.read()))
+                if isinstance(d, dict) and d.get("tag") == cls._tag:
+                    cls._data = d.get("pills", {})
+            except Exception:
+                pass
+        return cls._data
+
+    @classmethod
+    def save(cls):
+        if not cls._dirty or not cls._data:
+            return
+        try:
+            import marshal
+            pills = dict(list(cls._data.items())[-400:])         # the newest 400
+            with open(cls._path(), "wb") as f:
+                f.write(zlib.compress(marshal.dumps({"tag": cls._tag, "pills": pills}), 6))
+            cls._dirty = False
+        except Exception:
+            pass
+
+
+def pill_photo(master, w, h, grad, bg, state, chev, inner_bg, stroke):
+    """render_pill as a PhotoImage, from the disk cache when it has it."""
+    cache = _PillDiskCache.load()
+    key = repr((w, h, grad, bg, state, chev, inner_bg, stroke))
+    png = cache.get(key)
+    if png is not None:
+        try:
+            return tk.PhotoImage(master=master, data=base64.b64encode(png).decode("ascii"), format="png")
+        except tk.TclError:
+            pass
+    pixels = render_pill(w, h, grad, bg, state, chev, inner_bg=inner_bg, stroke=stroke)
+    img = tk.PhotoImage(master=master, width=w, height=h)
+    img.put(pixels, to=(0, 0))
+    try:
+        rgb = bytes.fromhex(pixels.translate(str.maketrans("", "", "{}# ")))
+        if len(rgb) == w * h * 3:
+            rgba = bytearray(w * h * 4)
+            rgba[0::4], rgba[1::4], rgba[2::4] = rgb[0::3], rgb[1::3], rgb[2::3]
+            rgba[3::4] = b"\xff" * (w * h)
+            cache[key] = png_rgba_encode(w, h, bytes(rgba))
+            _PillDiskCache._dirty = True
+    except ValueError:
+        pass
+    return img
+
+
 def render_pill(w, h, grad, bg, state, chevron_col, inner_bg=None, stroke=2):
     """Anti-aliased material-style pill button, as a Tk PhotoImage pixel string.
       state "rest":   gradient outline, chevron on the right
@@ -5034,10 +5101,8 @@ class PillTabs(tk.Canvas):
         if img is None:
             if len(self._imgs) > 200:                    # bounded: tabs x states x themes is ~20
                 self._imgs.clear()
-            img = tk.PhotoImage(master=self, width=w, height=self.pill_h)
-            img.put(render_pill(w, self.pill_h, grad, c["bg"], state, chev,
-                                inner_bg=SideNav._hit_colour(c["bg"]),
-                                stroke=max(2, self.px(2))), to=(0, 0))
+            img = pill_photo(self, w, self.pill_h, grad, c["bg"], state, chev,
+                             SideNav._hit_colour(c["bg"]), max(2, self.px(2)))
             self._imgs[key] = img
         return img
 
@@ -5271,10 +5336,7 @@ class GradientButton(tk.Canvas):
             if len(GradientButton._cache) > 600:
                 GradientButton._cache.clear()
             w, h, grad, bg, state, chev = key
-            img = tk.PhotoImage(master=self, width=w, height=h)
-            img.put(render_pill(w, h, grad, bg, state, chev,
-                                inner_bg=SideNav._hit_colour(bg),
-                                stroke=max(2, self.px(2))), to=(0, 0))
+            img = pill_photo(self, w, h, grad, bg, state, chev, SideNav._hit_colour(bg), max(2, self.px(2)))
             GradientButton._cache[key] = img
         return img
 
@@ -21473,6 +21535,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.close_app)
         self.scheduled_run = False   # started by the automatic-check task (see main)
         self.tray = None             # notification-area icon (see ensure_tray)
+        self.after(8000, _PillDiskCache.save)                # pills drawn at start, for next time
         self.bind("<Unmap>", self._on_unmap, add="+")
         self.after(1200, self.sync_tray)
         self.busy = False
@@ -22405,6 +22468,7 @@ class App(tk.Tk):
         if getattr(self, "tray", None) is not None:
             self.tray.stop()
             self.tray = _TRAY = None
+        _PillDiskCache.save()
         self.destroy()
 
     # ---- collapsible sidebar ------------------------------------------------
