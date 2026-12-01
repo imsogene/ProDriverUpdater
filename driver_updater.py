@@ -30,6 +30,9 @@ import hashlib
 import base64
 import struct
 import zlib
+import io
+import fnmatch
+import zipfile
 import shutil
 import tempfile
 import datetime
@@ -125,7 +128,7 @@ def get_installed_drivers():
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
         "Get-CimInstance Win32_PnPSignedDriver | "
         "Where-Object { $_.DeviceName } | "
-        "Select-Object DeviceName,DeviceClass,Manufacturer,DriverProviderName,DriverVersion,"
+        "Select-Object DeviceName,DeviceClass,Manufacturer,DriverProviderName,DriverVersion,DeviceID,HardWareID,InfName,"
         "@{n='DriverDate';e={if($_.DriverDate){$_.DriverDate.ToString('yyyy-MM-dd')}else{''}}} | "
         "Sort-Object DeviceName | ConvertTo-Json -Compress"
     )
@@ -389,7 +392,26 @@ class IntelBlocked(RuntimeError):
     This is expected, not a fault: the user compares versions by hand instead."""
 
 
-def fetch_intel_latest():
+def fetch_intel_latest(catalog=None):
+    """Intel's newest Wi-Fi package, from Intel's catalog (see fetch_intel_catalog); falls back
+    to reading Intel's Wi-Fi driver page. Returns {'version','url','sha512'|'sha1'}."""
+    try:
+        catalog = catalog if catalog is not None else fetch_intel_catalog()
+    except RuntimeError:
+        catalog = []
+    best = None
+    for entry in catalog:
+        for f in entry.get("Files") or []:
+            m = re.fullmatch(re.escape(INTEL_DOWNLOAD_PREFIX) + r"\d+/WiFi-(\d+(?:\.\d+)+)-Driver64-Win10-Win11\.exe",
+                             f.get("Url") or "")
+            if m and not entry.get("IsBeta") and (best is None or version_tuple(m[1]) > version_tuple(best["version"])):
+                best = {"version": m[1], "url": f["Url"], "sha512": None, "sha1": (f.get("Hash") or "").lower()}
+    if best:
+        return best
+    return _fetch_intel_page()
+
+
+def _fetch_intel_page():
     """Read Intel's Wi-Fi driver page. Returns {'version','url','sha512'}.
     Raises IntelBlocked if Intel refuses automated requests, or RuntimeError if
     the page can't be read or understood, so the app never claims something it
@@ -437,7 +459,12 @@ def download_intel_installer(info, progress):
             done += len(chunk)
             progress(done, total)
     verified = False
-    if info.get("sha512"):
+    if info.get("sha1"):
+        if hashlib.sha1(open(dest, "rb").read()).hexdigest() != info["sha1"]:
+            _remove_quietly(dest)
+            raise RuntimeError("Checksum mismatch - the download was deleted.")
+        verified = True
+    elif info.get("sha512"):
         if digest.hexdigest().lower() != info["sha512"].lower():
             try:
                 os.remove(dest)
@@ -524,7 +551,14 @@ def download_nvidia_installer(info, progress):
     if not url.startswith(NVIDIA_DOWNLOAD_PREFIX) or not url.lower().endswith(".exe"):
         raise RuntimeError("Refusing to download from an unexpected address.")
     dest = os.path.join(tempfile.gettempdir(), os.path.basename(url))
-    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+    _download_file(url, dest, progress)
+    _require_signer(dest, ("nvidia",), "NVIDIA")
+    return dest
+
+
+def _download_file(url, dest, progress, headers=None, hasher=None):
+    """Stream url to dest in 1 MB chunks, reporting progress(done, total); feeds hasher."""
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA, **(headers or {})})
     with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         done = 0
@@ -533,20 +567,227 @@ def download_nvidia_installer(info, progress):
             if not chunk:
                 break
             f.write(chunk)
+            if hasher is not None:
+                hasher.update(chunk)
             done += len(chunk)
             progress(done, total)
-    probe = [{"target": dest}]
+
+
+def _remove_quietly(path):
+    try:
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _require_signer(path, words, company, cleanup=None):
+    """The file must carry a valid Authenticode signature whose signer names the company
+    (any of words); otherwise it (or cleanup) is deleted and RuntimeError is raised."""
+    probe = [{"target": path}]
     try:
         verify_startup_entries(probe, timeout=300)
     except Exception as e:
         probe[0]["verified"], probe[0]["publisher"] = f"couldn't check ({e})", ""
-    if probe[0].get("verified") != "Signed" or "nvidia" not in (probe[0].get("publisher") or "").lower():
-        try:
-            os.remove(dest)
-        except OSError:
-            pass
-        raise RuntimeError("The download isn't validly signed by NVIDIA "
+    signer = (probe[0].get("publisher") or "").lower()
+    if probe[0].get("verified") != "Signed" or not any(w in signer for w in words):
+        _remove_quietly(cleanup or path)
+        raise RuntimeError(f"The download isn't validly signed by {company} "
                            f"({probe[0].get('verified')}), so it was deleted.")
+
+
+VENDOR_SOURCES = {"nvidia": "NVIDIA", "intel": "Intel", "amd": "AMD"}   # updates installed by their maker's installer
+
+
+# --------------------------------------------------------------------------
+# Intel: the catalog Intel's own Driver & Support Assistant reads (hardware IDs, versions,
+# download addresses and SHA-1 hashes), so any Intel device can be checked, not only Wi-Fi.
+# --------------------------------------------------------------------------
+INTEL_CATALOG_URL = "https://dsadata.intel.com/data/en"
+
+
+def fetch_intel_catalog():
+    """Intel's software list: [{'Name', 'Version', 'Files': [...], 'Components': [...]}]."""
+    req = urllib.request.Request(INTEL_CATALOG_URL, headers={"User-Agent": BROWSER_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read(20 << 20)
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            data = json.loads(z.read("software-configurations.json"))
+    except Exception as e:
+        raise RuntimeError(f"could not read Intel's driver list ({e})")
+    if not isinstance(data, list):
+        raise RuntimeError("Intel's driver list wasn't understood")
+    return data
+
+
+def full_version(v):
+    """'32.0.101.7092' -> (32, 0, 101, 7092): every part (graphics drivers differ in the last)."""
+    return tuple(int(p) for p in re.findall(r"\d+", v or "")[:4])
+
+
+def _os_tag():
+    return "windows-11" if sys.getwindowsversion().build >= 22000 else "windows-10"
+
+
+def _hwid_parts(hwid):
+    """'PCI\\VEN_8086&DEV_7AF0&SUBSYS_00948086&REV_11' -> {'VEN_8086', 'DEV_7AF0', ...}"""
+    body = (hwid or "").upper().split("\\")
+    return set((body[1] if len(body) > 1 else body[0]).split("&"))
+
+
+def _detect_match(pattern, part_sets):
+    """Intel's detection value ('VEN_8086&DEV_2725&SUBSYS_*8086') against a device's IDs."""
+    want = pattern.upper().split("&")
+    return any(all(any(fnmatch.fnmatchcase(p, w) for p in parts) for w in want) for parts in part_sets)
+
+
+def intel_catalog_updates(installed, catalog):
+    """Intel devices on this PC whose driver Intel has a newer version of. Returns
+    [{'device', 'have', 'version', 'name', 'url', 'sha1', 'size', 'date', 'klass', 'page'}]."""
+    tag, found = _os_tag(), []
+    for d in installed:
+        ids = [d.get("HardWareID") or "", d.get("DeviceID") or ""]
+        joined = " ".join(ids).upper()
+        if "VEN_8086" not in joined and "VID_8087" not in joined:
+            continue
+        part_sets = [_hwid_parts(i) for i in ids if i]
+        best = None
+        for entry in catalog:
+            if entry.get("IsBeta"):
+                continue
+            files = [f for f in entry.get("Files") or []
+                     if (f.get("Url") or "").startswith(INTEL_DOWNLOAD_PREFIX)
+                     and any(o.startswith(tag) and o.endswith("-64") for o in f.get("OperatingSystems") or [])]
+            if not files:
+                continue
+            for comp in entry.get("Components") or []:
+                osx = comp.get("OperatingSystemOverrides") or []
+                if (comp.get("DetectionType") != "Default" or not comp.get("Version")
+                        or (osx and not any(o.startswith(tag) and o.endswith("-64") for o in osx))):
+                    continue
+                if not any(_detect_match(p, part_sets) for p in comp.get("DetectionValues") or []):
+                    continue
+                v = full_version(comp["Version"])
+                if best is None or v > best[0]:
+                    best = (v, comp, entry, files[0])
+        have = d.get("DriverVersion") or ""
+        if best and best[0] > full_version(have):
+            v, comp, entry, f = best
+            found.append({
+                "device": d.get("DeviceName") or "Intel device", "have": have, "version": comp["Version"],
+                "name": re.sub(r"[®™*]", "", entry.get("Name") or "Intel driver").strip(),
+                "package": entry.get("Version") or "", "url": f["Url"], "sha1": (f.get("Hash") or "").lower(),
+                "size": f"{(f.get('Size') or 0) / (1 << 20):.0f} MB" if f.get("Size") else "",
+                "date": (entry.get("DisplayReleaseDate") or "")[:10], "klass": d.get("DeviceClass") or "",
+                "page": entry.get("Url") or ""})
+    return found
+
+
+def download_intel_package(info, progress):
+    """Download an Intel package, check its SHA-1 against Intel's catalog and its signature,
+    and return the installer to run (a zip is unpacked and its top-level setup used)."""
+    url = info["url"]
+    low = url.lower()
+    if not url.startswith(INTEL_DOWNLOAD_PREFIX) or not low.endswith((".exe", ".zip")):
+        raise RuntimeError("Refusing to download from an unexpected address.")
+    dest = os.path.join(tempfile.gettempdir(), os.path.basename(url))
+    digest = hashlib.sha1()
+    _download_file(url, dest, progress, hasher=digest)
+    if not info.get("sha1") or digest.hexdigest().lower() != info["sha1"]:
+        _remove_quietly(dest)
+        raise RuntimeError("The download doesn't match Intel's checksum, so it was deleted.")
+    if low.endswith(".exe"):
+        _require_signer(dest, ("intel",), "Intel")
+        return dest
+    folder = dest[:-4]
+    _remove_quietly(folder)
+    with zipfile.ZipFile(dest) as z:
+        root = os.path.realpath(folder)
+        for m in z.infolist():
+            target = os.path.realpath(os.path.join(folder, m.filename))
+            if not (target == root or target.startswith(root + os.sep)):
+                raise RuntimeError("Intel's package contains an unsafe path.")
+        z.extractall(folder)
+    _remove_quietly(dest)
+    tops = sorted((n for n in os.listdir(folder) if n.lower().endswith(".exe")),
+                  key=lambda n: (not n.lower().startswith(("setup", "install")), n.lower()))
+    if not tops:
+        os.startfile(folder)
+        raise RuntimeError("Intel's package has no installer to start; its folder was opened instead.")
+    exe = os.path.join(folder, tops[0])
+    _require_signer(exe, ("intel",), "Intel", cleanup=folder)
+    return exe
+
+
+# --------------------------------------------------------------------------
+# AMD Radeon: AMD's driver page names the newest Adrenalin release; its small auto-detect
+# installer picks the right driver for the card itself.
+# --------------------------------------------------------------------------
+AMD_DRIVERS_PAGE = "https://www.amd.com/en/support/download/drivers.html"
+AMD_DOWNLOAD_PREFIX = "https://drivers.amd.com/drivers/"
+_DISPLAY_CLASS_KEY = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+
+def find_amd_gpus(installed):
+    """AMD Radeon graphics in the installed-driver list."""
+    return [d for d in installed if (d.get("DeviceClass") or "").upper() == "DISPLAY"
+            and re.search(r"\bamd\b|radeon|advanced micro|\bati\b",
+                          f"{d.get('DeviceName') or ''} {d.get('DriverProviderName') or ''}", re.I)]
+
+
+def amd_installed_version():
+    """The Adrenalin release installed ('25.10.1'), from the display driver's registry key."""
+    import winreg
+    best = ""
+    try:
+        cls = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS_KEY)
+    except OSError:
+        return ""
+    with cls:
+        for i in range(64):
+            try:
+                sub = winreg.EnumKey(cls, i)
+            except OSError:
+                break
+            try:
+                with winreg.OpenKey(cls, sub) as k:
+                    v = str(winreg.QueryValueEx(k, "RadeonSoftwareVersion")[0])
+            except OSError:
+                continue
+            if full_version(v) > full_version(best):
+                best = v
+    return best
+
+
+def fetch_amd_latest():
+    """{'version', 'url', 'date'} of AMD's newest WHQL Adrenalin auto-detect installer."""
+    req = urllib.request.Request(AMD_DRIVERS_PAGE, headers={"User-Agent": BROWSER_UA,
+                                                           "Accept-Language": "en-US,en;q=0.9"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            html = r.read().decode("utf-8", "replace")
+    except Exception as e:
+        raise RuntimeError(f"could not reach AMD ({e})")
+    found = re.findall(r"(https://drivers\.amd\.com/drivers/installer/[\d.]+/whql/"
+                       r"amd-software-adrenalin-edition-(\d+\.\d+\.\d+)-minimalsetup-(\d{6})_web\.exe)", html)
+    if not found:
+        raise RuntimeError("AMD's driver page layout was not recognised")
+    url, ver, ymd = max(found, key=lambda m: full_version(m[1]))
+    return {"version": ver, "url": url, "date": f"20{ymd[:2]}-{ymd[2:4]}-{ymd[4:]}"}
+
+
+def download_amd_installer(info, progress):
+    """Download AMD's auto-detect installer (AMD's server wants its own site as referrer)
+    and check it's signed by AMD."""
+    url = info["url"]
+    if not url.startswith(AMD_DOWNLOAD_PREFIX) or not url.lower().endswith(".exe"):
+        raise RuntimeError("Refusing to download from an unexpected address.")
+    dest = os.path.join(tempfile.gettempdir(), os.path.basename(url))
+    _download_file(url, dest, progress, headers={"Referer": "https://www.amd.com/"})
+    _require_signer(dest, ("advanced micro devices", "amd"), "AMD")
     return dest
 
 
@@ -1841,6 +2082,82 @@ def backups_dir():
     return path
 
 
+def driver_backups_dir():
+    path = os.path.join(backups_dir(), "Drivers")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def devices_for_updates(installed, updates):
+    """The installed devices the chosen updates replace a driver of (matched by device name)."""
+    by_name = {}
+    for d in installed:
+        by_name.setdefault((d.get("DeviceName") or "").strip().lower(), d)
+    out = []
+    for u in updates:
+        d = by_name.get((u.get("model") or "").strip().lower())
+        if d is not None and d not in out:
+            out.append(d)
+    return out
+
+
+def backup_drivers(devices, log, keep_days=120):
+    """Copy each device's current third-party driver package (pnputil /export-driver) before
+    it is replaced, so it can be put back. Windows' own inbox drivers need no copy. Returns
+    [{'device', 'hwid', 'version', 'folder'}] for the ones saved. Copies older than keep_days
+    are removed."""
+    root = driver_backups_dir()
+    cutoff = time.time() - keep_days * 86400
+    for name in os.listdir(root):
+        p = os.path.join(root, name)
+        try:
+            if os.path.isdir(p) and os.path.getmtime(p) < cutoff:
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
+    saved = []
+    for d in devices:
+        inf = (d.get("InfName") or "").strip()
+        hwid = (d.get("HardWareID") or "").strip()
+        if not re.fullmatch(r"oem\d+\.inf", inf, re.I) or not hwid:
+            continue
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", d.get("DeviceName") or "device")[:60]
+        folder = os.path.join(root, f"{time.strftime('%Y%m%d-%H%M%S')}_{safe}")
+        os.makedirs(folder, exist_ok=True)                      # pnputil needs the folder to exist
+        rc, out, err = run_cmd(["pnputil", "/export-driver", inf, folder], timeout=600)
+        if rc == 0 and glob.glob(os.path.join(folder, "*.inf")):
+            saved.append({"device": d.get("DeviceName") or "", "hwid": hwid,
+                          "version": d.get("DriverVersion") or "", "folder": folder})
+            log(f"Backed up the current driver of {d.get('DeviceName')} ({d.get('DriverVersion')}).")
+        else:
+            _remove_quietly(folder)
+            log(f"Couldn't back up the driver of {d.get('DeviceName')}: {(err or out).strip()[:200]}")
+    return saved
+
+
+def rollback_drivers(backups):
+    """Put backed-up drivers back, forcing each onto its device even though it is older (what
+    Device Manager's Roll Back does). Returns (ok, message)."""
+    done, errors, reboot_any = [], [], False
+    for b in backups:
+        infs = sorted(glob.glob(os.path.join(b.get("folder") or "", "*.inf")))
+        if not infs:
+            errors.append(f"{b.get('device')}: the backup is gone")
+            continue
+        reboot = ctypes.c_int(0)
+        f = ctypes.WinDLL("newdev", use_last_error=True).UpdateDriverForPlugAndPlayDevicesW
+        f.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                      ctypes.POINTER(ctypes.c_int)]
+        f.restype = ctypes.c_int
+        if f(None, b["hwid"], infs[0], 1, ctypes.byref(reboot)):        # 1 = INSTALLFLAG_FORCE
+            done.append(f"{b.get('device')} is back on {b.get('version')}")
+            reboot_any = reboot_any or bool(reboot.value)
+        else:
+            errors.append(f"{b.get('device')}: Windows refused ({ctypes.FormatError(ctypes.get_last_error()).strip()})")
+    msg = "; ".join(done + errors) + (". Restart the PC to finish." if reboot_any else "")
+    return (not errors and bool(done)), msg or "Nothing to roll back."
+
+
 def restore_from_recycle(path):
     """Put a file or folder this app sent to the Recycle Bin back where it was (the newest
     copy deleted from that place). Returns (ok, message)."""
@@ -1934,7 +2251,8 @@ def mark_history_undone(t):
 
 UNDO_LABELS = {"startup": "Switch it back", "delay": "Put the old start back", "recycle": "Restore from Recycle Bin",
                "reg": "Restore the registry key", "unskip": "Offer that version again",
-               "plan": "Put the old schedule back", "power": "Cancel it", "restore": "Open System Restore"}
+               "plan": "Put the old schedule back", "power": "Cancel it", "restore": "Open System Restore",
+               "driver": "Roll back the driver"}
 
 
 def undo_history_worker(h):
@@ -1968,6 +2286,8 @@ def undo_history_worker(h):
         return (True, "Registry key restored.") if rc == 0 else (False, (err or out).strip()[:300])
     if kind == "plan":
         return set_check_schedule(u.get("prev") if u.get("prev") in CHECK_PLANS else None)
+    if kind == "driver":
+        return rollback_drivers(u.get("backups") or [])
     return False, "This change can't be undone from here."
 
 
@@ -11917,8 +12237,9 @@ class DriverResults:
         if d["state"] == "installing":
             note = "Installing\u2026 Don't shut down the PC; the screen may flicker while drivers change."
         elif self.view == 0:
-            note = ("A restore point is made before anything is installed." if a.restore_var.get() else
-                    "No restore point will be made first.")
+            note = ("A restore point and a copy of each replaced driver are made first, so History can "
+                    "roll back." if a.restore_var.get() else
+                    "No restore point, but each replaced driver is copied first so History can roll back.")
         else:
             note = f"Last scanned {dash_ago(d['at'])}." if d.get("at") else "Scan to list your drivers."
         scan = "Scan now" if d["state"] == "new" else "Try again" if d["state"] == "error" else "Scan again"
@@ -13720,12 +14041,12 @@ class CleanerScanOrb(ScanOrb):
 
 class DriverScanOrb(ScanOrb):
     """The Drivers page's scan screen: the app's logo with 'Scan Drivers' in the orb, and the
-    scan's three steps (installed drivers, Windows Update, Intel Wi-Fi) below."""
+    scan's steps (installed drivers, Windows Update, then Intel, NVIDIA and AMD) below."""
 
     START_LABEL = "Scan Drivers"
     MIN_SCAN_S = 3.0
-    STEPS = [("installed", "Installed drivers"), ("wu", "Windows Update"), ("intel", "Intel Wi-Fi"),
-             ("nvidia", "NVIDIA graphics")]
+    STEPS = [("installed", "Installed drivers"), ("wu", "Windows Update"), ("intel", "Intel devices"),
+             ("nvidia", "NVIDIA graphics"), ("amd", "AMD graphics")]
 
     def __init__(self, app, host):
         self._logos = {}
@@ -13747,10 +14068,10 @@ class DriverScanOrb(ScanOrb):
         self.app.abort_driver_scan()
 
     def step_tau(self, i):
-        return (1.5, 15.0, 3.0, 3.0)[i] if i < 4 else 1.2   # Windows Update is the slow one
+        return (1.5, 15.0, 3.0, 3.0, 2.0)[i] if i < 5 else 1.2   # Windows Update is the slow one
 
     def idle_hint(self):
-        return ("Checks Windows Update, Intel (for Wi-Fi) and NVIDIA (for graphics) for newer drivers. "
+        return ("Checks Windows Update, then Intel, NVIDIA and AMD themselves, for newer drivers. "
                 "Nothing is installed unless you choose it.")
 
     def scan_hint(self, revealed):
@@ -22641,25 +22962,28 @@ class App(tk.Tk):
 
         intel_adapters = find_intel_wifi(installed)
         intel_latest, intel_err = None, None
+        intel = self._intel_check(installed, updates)
         if intel_adapters:
-            self.log("Checking Intel's site for the latest Wi-Fi driver...")
             try:
-                intel_latest = fetch_intel_latest()
+                intel_latest = fetch_intel_latest(self._intel_catalog)
                 self.log(f"Intel's latest Wi-Fi package: {intel_latest['version']}")
             except IntelBlocked as e:
                 intel_err = e
                 self.log(f"{e} - compare versions by hand on the Intel Wi-Fi tab.")
             except Exception as e:
                 intel_err = e
-                self.log(f"Intel check failed: {e}")
-        intel = ("no adapter" if not intel_adapters else f"latest {intel_latest['version']}" if intel_latest
-                 else "check by hand")
-        self.ui(lambda: self._drv_step("intel", intel))
+                self.log(f"Intel Wi-Fi check failed: {e}")
+        self.ui(lambda: self._drv_step("intel", *intel))
         if cancel.is_set():
             self.ui(self._drv_aborted)
             return
         nv = self._nvidia_check(installed, updates)
         self.ui(lambda: self._drv_step("nvidia", *nv))
+        if cancel.is_set():
+            self.ui(self._drv_aborted)
+            return
+        amd = self._amd_check(installed, updates)
+        self.ui(lambda: self._drv_step("amd", *amd))
         if cancel.is_set():
             self.ui(self._drv_aborted)
             return
@@ -22693,6 +23017,61 @@ class App(tk.Tk):
             "title": f"NVIDIA - Display - {info['version']}", "manufacturer": "NVIDIA", "model": name,
             "klass": "Display", "date": info["date"], "size": info["size"],
             "note": f"installed {have} \u00b7 from NVIDIA" if have else "from NVIDIA"})
+        return f"{info['version']} available", "warn"
+
+    def _intel_check(self, installed, updates):
+        """Compare every Intel device's driver with Intel's own catalog (what Intel's Driver &
+        Support Assistant reads); newer ones join the updates unless Windows Update offers one
+        for the same device. Returns the scan step's (text, kind)."""
+        self._intel_catalog = None
+        ids = " ".join(f"{d.get('HardWareID') or ''} {d.get('DeviceID') or ''}" for d in installed).upper()
+        if "VEN_8086" not in ids and "VID_8087" not in ids:
+            return "no Intel devices", None
+        self.log("Checking Intel's driver catalog...")
+        try:
+            self._intel_catalog = fetch_intel_catalog()
+            found = intel_catalog_updates(installed, self._intel_catalog)
+        except Exception as e:
+            self.log(f"Intel check failed: {e}")
+            return "couldn't check", "bad"
+        wu_models = {(u.get("model") or "").lower() for u in updates}
+        added = 0
+        for f in found:
+            self.log(f"Intel: {f['device']} has {f['have']}, Intel offers {f['version']} ({f['name']} {f['package']})")
+            if f["device"].lower() in wu_models:
+                continue
+            updates.append({
+                "id": f"intel:{f['device']}:{f['version']}", "source": "intel", "vendor": f, "installed": f["have"],
+                "title": f"Intel - {driver_kind(f['klass']) if f['klass'] else 'Driver'} - {f['version']}",
+                "manufacturer": "Intel", "model": f["device"], "klass": f["klass"], "date": f["date"],
+                "size": f["size"], "note": f"installed {f['have']} \u00b7 from Intel"})
+            added += 1
+        return (f"{added} update{'s' if added != 1 else ''}", "warn") if added else ("up to date", "good")
+
+    def _amd_check(self, installed, updates):
+        """AMD Radeon: compare the installed Adrenalin release with AMD's newest one."""
+        gpus = find_amd_gpus(installed)
+        if not gpus:
+            return "no AMD card", None
+        name = gpus[0].get("DeviceName") or "AMD Radeon graphics"
+        have = amd_installed_version()
+        self.log(f"Checking AMD for the latest Adrenalin driver (installed: {have or 'unknown'})...")
+        try:
+            info = fetch_amd_latest()
+        except Exception as e:
+            self.log(f"AMD check failed: {e}")
+            return "couldn't check", "bad"
+        self.log(f"AMD's latest Adrenalin driver: {info['version']} ({info['date']})")
+        if have and full_version(info["version"]) <= full_version(have):
+            return "up to date", "good"
+        if any(re.search(r"\bamd\b|advanced micro|\bati\b", u.get("manufacturer") or "", re.I)
+               and driver_kind(u.get("klass")) == "Display" for u in updates):
+            return "on Windows Update", "warn"
+        updates.append({
+            "id": "amd:" + info["version"], "source": "amd", "vendor": info, "installed": have,
+            "title": f"AMD - Display - Adrenalin {info['version']}", "manufacturer": "AMD", "model": name,
+            "klass": "Display", "date": info["date"], "size": "about 50 MB (setup)",
+            "note": f"installed {have} \u00b7 from AMD" if have else "from AMD"})
         return f"{info['version']} available", "warn"
 
     def abort_driver_scan(self):
@@ -22822,6 +23201,7 @@ class App(tk.Tk):
         self._intel_refresh()
 
     def _scan_done(self, installed, updates, errors, intel_adapters, intel_latest, intel_err):
+        self._installed = installed
         self._update_intel_tab(intel_adapters, intel_latest, intel_err)
         if installed:
             self.inst_list.set_items([{
@@ -22933,14 +23313,15 @@ class App(tk.Tk):
         ):
             return
         self._drv_failed = {}
-        # NVIDIA's driver comes from NVIDIA: its own installer runs once the Windows Update ones are in
+        # NVIDIA's, Intel's and AMD's drivers come from them: their own installers run once the
+        # Windows Update ones are in
         self._nv_pending = [(iid, self.updates[iid]) for iid in self.updates
-                            if iid in self.selected and self.updates[iid].get("source") == "nvidia"]
+                            if iid in self.selected and self.updates[iid].get("source") in VENDOR_SOURCES]
         nv_ids = {iid for iid, _u in self._nv_pending}
         for iid in self.selected:
             self.drv_list.set_status(iid, "busy", "Waiting\u2026" if iid in nv_ids else "Installing\u2026")
         self._drv_set("installing", k=len(chosen))
-        ids = [u["id"] for u in chosen if u.get("source") != "nvidia"]
+        ids = [u["id"] for u in chosen if u.get("source") not in VENDOR_SOURCES]
         if not ids:
             self._start_nvidia_install()
             return
@@ -22979,14 +23360,24 @@ class App(tk.Tk):
                         self.ui(lambda: self._set_busy(False, "Cancelled.", ok=None))
                         return
 
+            backups = []
+            if self.settings.get("driver_backup", True):
+                self.log("Backing up the drivers being replaced...")
+                backups = backup_drivers(devices_for_updates(
+                    getattr(self, "_installed", None) or [],
+                    [u for u in self.updates.values() if u["id"] in ids]), self.log)
             self.progress_to(0.15, 0.93, 0.35)   # one long Windows Update call: creep slowly
             outcome = install_driver_updates(ids, self.log)
             self.log(f"Done: {outcome['ok']} succeeded, {outcome['failed']} failed.")
             names = [self.updates[i]["title"] for i in self.selected if i in self.updates
                      and outcome.get("results", {}).get(self.updates[i]["id"], (False,))[0]]
             if names:
+                models = {(self.updates[i].get("model") or "").lower() for i in self.selected if i in self.updates
+                          and outcome.get("results", {}).get(self.updates[i]["id"], (False,))[0]}
+                kept = [b for b in backups if b["device"].lower() in models]
                 add_history(f"Installed {len(names)} driver update{'s' if len(names) != 1 else ''}",
                             "; ".join(names)[:500], "driver",
+                            {"type": "driver", "backups": kept} if kept else
                             {"type": "restore"} if restore_point and status == "created" else None)
             self.ui(lambda: self._install_done(outcome))
         except Exception as e:
@@ -23000,7 +23391,7 @@ class App(tk.Tk):
         # rescan below (see _scan_done).
         results = outcome.get("results", {})
         for iid, u in self.updates.items():
-            if iid not in self.selected or u.get("source") == "nvidia":
+            if iid not in self.selected or u.get("source") in VENDOR_SOURCES:
                 continue
             ok, text = results.get(u["id"], (False, "No longer offered"))
             if ok:
@@ -23016,58 +23407,81 @@ class App(tk.Tk):
         if outcome["reboot"]:
             msg += "\n\nA restart is required to finish installing."
         if getattr(self, "_nv_pending", None):
-            msg += "\n\nNext: the NVIDIA driver is downloaded and NVIDIA's installer opens."
+            msg += ("\n\nNext: the " + " and ".join(VENDOR_SOURCES[u["source"]] for _i, u in self._nv_pending)
+                    + " drivers are downloaded and checked, then their own installers open.")
         messagebox.showinfo("Install complete", msg, parent=self)
         if getattr(self, "_nv_pending", None):
             self._start_nvidia_install()
             return
         self.start_scan()
 
-    # ---- NVIDIA's installer ------------------------------------------------
+    # ---- NVIDIA's, Intel's and AMD's installers -------------------------------
     def _start_nvidia_install(self):
         pending, self._nv_pending = list(getattr(self, "_nv_pending", None) or []), []
         if not pending:
             return
-        iid, u = pending[0]
-        self.drv_list.set_status(iid, "busy", "Downloading\u2026")
-        self._set_busy(True, f"Downloading the NVIDIA driver {u['nv']['version']} ({u['nv']['size']})...")
-        self.run_task(self._nvidia_worker, (iid, u, bool(self.restore_var.get())))
+        for iid, _u in pending:
+            self.drv_list.set_status(iid, "busy", "Waiting\u2026")
+        self._set_busy(True, "Downloading drivers from their makers...")
+        self.run_task(self._vendor_worker, (pending, bool(self.restore_var.get())))
 
-    def _nvidia_worker(self, iid, u, restore_point):
-        info, last = u["nv"], [-1]
-        try:
-            if restore_point:
-                self.log("Creating restore point...")
-                status, msg = create_restore_point()
-                self.log(f"Restore point created at {msg}." if status == "created" else f"No restore point: {msg}")
+    def _vendor_worker(self, pending, restore_point):
+        """Download each driver from its maker, check it (signature, and Intel's checksum), and
+        open its installer. One failing doesn't stop the others."""
+        if restore_point:
+            self.log("Creating restore point...")
+            status, msg = create_restore_point()
+            self.log(f"Restore point created at {msg}." if status == "created" else f"No restore point: {msg}")
+        backups = []
+        if self.settings.get("driver_backup", True):
+            self.log("Backing up the drivers being replaced...")
+            backups = backup_drivers(devices_for_updates(getattr(self, "_installed", None) or [],
+                                                         [u for _i, u in pending]), self.log)
+        opened, errors = 0, []
+        for n, (iid, u) in enumerate(pending):
+            src = u.get("source")
+            maker = VENDOR_SOURCES.get(src, "the maker")
+            info = u.get("nv") or u.get("vendor") or {}
+            last = [-1]
+            self.ui(lambda iid=iid: self.drv_list.set_status(iid, "busy", "Downloading\u2026"))
 
-            def progress(done, total):
+            def progress(done, total, iid=iid, maker=maker, n=n):
                 pct = int(done * 100 / total) if total else 0
                 if pct != last[0]:
                     last[0] = pct
-                    self.ui(lambda: (self.status.set(f"Downloading the NVIDIA driver... {pct}%"),
+                    self.ui(lambda: (self.status.set(f"Downloading the {maker} driver... {pct}%"),
                                      self.drv_list.set_status(iid, "busy", f"Downloading {pct}%")))
-                    self.progress_to(0.95 * pct / 100, 0.95 * pct / 100)
-            self.log(f"Downloading NVIDIA {info['name']} {info['version']} from {info['url']}")
-            path = download_nvidia_installer(info, progress)
-            self.log(f"Downloaded {path} (signed by NVIDIA). Starting NVIDIA's installer...")
-            os.startfile(path)              # NVIDIA's own installer: it asks for its approvals and options
-            add_history(f"Started the NVIDIA driver {info['version']} install", u.get("model") or "", "driver", None)
+                    k = (n + pct / 100) / len(pending)
+                    self.progress_to(0.95 * k, 0.95 * k)
+            try:
+                self.log(f"Downloading {maker} {u.get('model') or ''} {info.get('version', '')} from {info.get('url')}")
+                if src == "nvidia":
+                    path = download_nvidia_installer(info, progress)
+                elif src == "intel":
+                    path = download_intel_package(info, progress)
+                else:
+                    path = download_amd_installer(info, progress)
+                self.log(f"Downloaded and checked {path}. Starting {maker}'s installer...")
+                os.startfile(path)          # the maker's own installer: it asks for its approvals and options
+                kept = [b for b in backups if b["device"].lower() == (u.get("model") or "").lower()]
+                add_history(f"Started the {maker} driver {info.get('version', '')} install",
+                            u.get("model") or "", "driver", {"type": "driver", "backups": kept} if kept else None)
+                opened += 1
+                self.ui(lambda iid=iid: self.drv_list.set_status(iid, "ok", "Installer opened"))
+            except Exception as e:
+                self.log(f"ERROR: {maker} driver download failed: {e}")
+                errors.append(f"{maker}: {e}")
+                self.ui(lambda iid=iid: self.drv_list.set_status(iid, "failed", "Download failed"))
 
-            def done():
-                self.drv_list.set_status(iid, "ok", "Installer opened")
-                self._drv_set("updates")
-                self._set_busy(False, "NVIDIA's installer is running. Follow its window, then scan again.")
-            self.ui(done)
-        except Exception as e:
-            self.log(f"ERROR: NVIDIA driver download failed: {e}")
-
-            def failed(err=str(e)):
-                self.drv_list.set_status(iid, "failed", "Download failed")
-                self._drv_set("updates")
-                self._set_busy(False, "NVIDIA driver download failed - see the details.", ok=False)
-                messagebox.showerror("NVIDIA driver", err, parent=self)
-            self.ui(failed)
+        def done():
+            self._drv_set("updates")
+            if errors:
+                self._set_busy(False, "A driver download failed - see the details.", ok=False)
+                messagebox.showerror("Driver download", "\n\n".join(errors), parent=self)
+            else:
+                self._set_busy(False, f"{'Its installer is' if opened == 1 else 'Their installers are'} "
+                                      "running. Follow the window, then scan again.")
+        self.ui(done)
 
 
 # --------------------------------------------------------------------------
