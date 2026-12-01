@@ -15795,14 +15795,14 @@ class NotificationPanel(tk.Canvas):
             cx = W - px(28)
             if hov:                                          # the row's clear button
                 on_x = self.hover == ("x", i)
-                xr = px(13)
+                xr, xx = px(10), cx - px(1)                   # small, centred where the arrow was
                 if on_x:
-                    self.create_oval(cx - xr, cy - xr, cx + xr, cy + xr, outline="",
-                                     fill=blend(blend(surf, c["accent"], 0.12), c["bad"], 0.22))
-                xc, xs = (c["bad"] if on_x else c["muted"]), px(4.5)
+                    self.create_oval(xx - xr, cy - xr, xx + xr, cy + xr, outline="",
+                                     fill=blend(blend(surf, c["accent"], 0.12), c["bad"], 0.16))
+                xc, xs = (c["bad"] if on_x else c["muted"]), px(3.2)
                 for a1, b1 in ((-1, -1), (-1, 1)):
-                    self.create_line(cx + a1 * xs, cy + b1 * xs, cx - a1 * xs, cy - b1 * xs, fill=xc,
-                                     width=max(2, px(2)), capstyle="round")
+                    self.create_line(xx + a1 * xs, cy + b1 * xs, xx - a1 * xs, cy - b1 * xs, fill=xc,
+                                     width=max(1.5, px(1.6)), capstyle="round")
             else:
                 self.create_line(cx + dx - px(4), cy - px(6), cx + dx + px(2), cy, cx + dx - px(4), cy + px(6),
                                  fill=fade(c["muted"]), width=max(2, px(2)), capstyle="round", joinstyle="round")
