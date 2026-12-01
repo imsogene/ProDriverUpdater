@@ -1,4 +1,4 @@
-# Made by tools/split_welcome_art.py from art/welcome/*.png (KIE, gpt-image-2-6 economy).
+# Made by tools/split_art.py from art/welcome/*.png (KIE, gpt-image-2-6 economy).
 WELCOME_ART = {
     'trash': {
         'lid': {"pivot": (0.2192, 0.2048), "png": (

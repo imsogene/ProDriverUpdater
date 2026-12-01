@@ -1,16 +1,17 @@
-"""Split the Welcome cards' KIE images into the parts that move on their own.
+"""Split the app's KIE images into the parts that move on their own.
 
-    py -3.14 tools/split_welcome_art.py
+    py -3.14 tools/split_art.py welcome      (the Welcome cards' icons)
+    py -3.14 tools/split_art.py uninstall    (the Uninstaller's picture)
 
-Reads art/welcome/{cleanup,rocket,updates}.png (1:1 RGBA images made with KIE's
-gpt-image-2-6/economy-text-to-image, transparent background), and for each:
+Reads art/<set>/*.png (1:1 RGBA images made with KIE's gpt-image-2-6/economy-text-to-image,
+transparent background), and for each:
   - drops stray specks (the model leaves a few semi-transparent dots round the edges),
   - crops a square round what is left and scales it to SIZE x SIZE,
   - sorts its pieces into parts (bin + lid, rocket + flame, ring + arrow), each a full
     SIZE x SIZE picture in the same frame, so they line up when drawn at the same place,
   - finds each part's pivot (where it turns or stretches from), as fractions of the frame.
-Writes art/welcome/parts/*.png to look at, and art/welcome/welcome_art.py with the
-WELCOME_ART table to paste into driver_updater.py.
+Writes art/<set>/parts/*.png to look at, and art/<set>/<set>_art.py with the
+WELCOME_ART / UNINSTALL_ART table to paste into driver_updater.py.
 """
 import base64
 import os
@@ -22,8 +23,7 @@ sys.path.insert(0, ROOT)
 import driver_updater as du  # noqa: E402  (its PNG reader/writer)
 
 SIZE = 256
-ART = os.path.join(ROOT, "art", "welcome")
-OUT = os.path.join(ART, "parts")
+ART = OUT = ""                # set by main(): art/<set> and its parts folder
 STEP = 3                     # first shrink: 1254 -> 418, cheap to search for pieces
 MIN_ALPHA = 24               # below this a pixel counts as empty
 SPECK = 0.004                # pieces smaller than this share of the biggest are dropped
@@ -126,8 +126,9 @@ def to_png(planes, keep):
     return du.png_rgba_encode(SIZE, SIZE, px)
 
 
-def split(name, classify, pivots, cut_y=None):
-    """cut_y=(row, part above, part below): split by that row of the original image."""
+def split(name, classify, pivots, cut=None):
+    """cut(x, y, (r, g, b)) -> part: sort pixel by pixel instead of piece by piece (x, y in
+    the original image), for parts that touch once shrunk."""
     w, h, px = load(name)
     full = premultiplied(w, h, px)
     sw, sh = w // STEP, h // STEP
@@ -151,19 +152,19 @@ def split(name, classify, pivots, cut_y=None):
     frame = resample(full, w, h, fx, fy, side, side, SIZE, SIZE)
     a = frame[3]
     parts = {}
-    if cut_y is not None:
-        # The parts touch once shrunk (the bin's lid sits 5 px over its rim): split by the
-        # row of the gap in the original image instead of by piece.
+    if cut is not None:
         for idx, _ in pieces(a, SIZE, SIZE):
             for i in idx:
+                ox = fx + (i % SIZE + 0.5) * side / SIZE
                 oy = fy + (i // SIZE + 0.5) * side / SIZE
-                part = cut_y[1] if oy < cut_y[0] else cut_y[2]
+                k = 255.0 / a[i]                   # back from premultiplied (alpha is 0..255)
+                part = cut(ox, oy, (frame[0][i] * k, frame[1][i] * k, frame[2][i] * k))
                 parts.setdefault(part, (set(), []))
                 parts[part][0].add(i)
         for part, (keep, boxes) in parts.items():
             xs, ys = [i % SIZE for i in keep], [i // SIZE for i in keep]
             boxes.append((min(xs), min(ys), max(xs) + 1, max(ys) + 1))
-    for idx, box in (pieces(a, SIZE, SIZE) if cut_y is None else ()):
+    for idx, box in (pieces(a, SIZE, SIZE) if cut is None else ()):
         # the piece's box in the original image, for classify()
         ob = (fx + box[0] * side / SIZE, fy + box[1] * side / SIZE,
               fx + box[2] * side / SIZE, fy + box[3] * side / SIZE)
@@ -190,14 +191,14 @@ def split(name, classify, pivots, cut_y=None):
     return entry
 
 
-def main():
+def welcome():
     art = {}
     # Recycle bin: the lid is everything above the gap over the bin's rim (rows 284-288).
     art["trash"] = split(
         "cleanup",
         lambda b, w, h: "bin",
         {"lid": lambda x0, y0, x1, y1: (x0 + 0.02, y1 - 0.01)},          # its hinge: bottom left
-        cut_y=(287, "lid", "bin"))
+        cut=lambda x, y, rgb: "lid" if y < 287 else "bin")
     # Rocket: the flame is the piece below the nozzle.
     art["rocket"] = split(
         "rocket",
@@ -209,8 +210,37 @@ def main():
         lambda b, w, h: "arrow" if abs((b[0] + b[2]) / 2 - w / 2) < w * 0.12
         and abs((b[1] + b[3]) / 2 - h / 2) < h * 0.15 and (b[2] - b[0]) < w * 0.4 else "ring",
         {"ring": lambda x0, y0, x1, y1: ((x0 + x1) / 2, (y0 + y1) / 2)})  # it turns round its middle
-    lines = ["# Made by tools/split_welcome_art.py from art/welcome/*.png (KIE, gpt-image-2-6 economy).",
-             "WELCOME_ART = {"]
+    return art
+
+
+def uninstall():
+    art = {}
+    # The tray: its front panel (lighter blue, from the lip down) goes over the papers and
+    # its inside behind them, so the papers can sink into it. The papers float clear above.
+    art["tray"] = split(
+        "tray",
+        lambda b, w, h: "papers",
+        {},
+        cut=lambda x, y, rgb: ("papers" if y < 820 else
+                               "front" if y >= 930 and rgb[1] > 110 else "back"))
+    # The bin glyph: the lid is above the gap (rows ~370-435).
+    art["bin"] = split(
+        "bin",
+        lambda b, w, h: "bin",
+        {"lid": lambda x0, y0, x1, y1: (x0 + 0.03, y1 - 0.01)},          # its hinge: bottom left
+        cut=lambda x, y, rgb: "lid" if y < 400 else "bin")
+    return art
+
+
+def main():
+    global ART, OUT
+    which = sys.argv[1] if len(sys.argv) > 1 else "welcome"
+    ART = os.path.join(ROOT, "art", which)
+    OUT = os.path.join(ART, "parts")
+    art = {"welcome": welcome, "uninstall": uninstall}[which]()
+    table = which.upper() + "_ART"
+    lines = [f"# Made by tools/split_art.py from art/{which}/*.png (KIE, gpt-image-2-6 economy).",
+             table + " = {"]
     for icon, parts in art.items():
         lines.append(f"    {icon!r}: {{")
         for part, e in parts.items():
@@ -222,9 +252,10 @@ def main():
             lines.append("        )},")
         lines.append("    },")
     lines.append("}")
-    with open(os.path.join(ART, "welcome_art.py"), "w", encoding="ascii") as f:
+    dest = os.path.join(ART, which + "_art.py")
+    with open(dest, "w", encoding="ascii") as f:
         f.write("\n".join(lines) + "\n")
-    print("wrote", os.path.join(ART, "welcome_art.py"))
+    print("wrote", dest)
 
 
 if __name__ == "__main__":
