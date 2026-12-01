@@ -8847,63 +8847,98 @@ def fade_line(cv, x0, x1, y, col, bg, n=14, edge=0.22):
         cv.create_line(x0 + (x1 - x0) * t0, y, x0 + (x1 - x0) * t1, y, fill=blend(bg, col, a), width=1)
 
 
-def draw_switch(cv, x0, cy, w, h, on, c, bg, late=False, dim=False):
-    """An on/off switch (pill and knob) whose left edge is at x0."""
+def draw_switch(cv, x0, cy, w, h, pos, c, bg, late=False, dim=False):
+    """An on/off switch whose left edge is at x0: a true pill (a thick line with round ends,
+    so its ends are half circles) and a knob with a soft shadow. pos: 0 off .. 1 on, in
+    between while it slides; the colour fades with it. Drawn anti-aliased when the canvas
+    is inside an AALayer that exposes its painter (_aa_p), else with plain canvas shapes."""
     r = h / 2
-    if on:
-        fill = blend(c["accent"], "#c084fc", 0.45) if late else c["accent"]
-        round_rect(cv, x0, cy - r, x0 + w, cy + r, r, fill=blend(bg, fill, 0.45 if dim else 1.0), outline="")
+    pos = max(0.0, min(1.0, pos))
+    on_col = blend(c["accent"], "#c084fc", 0.45) if late else c["accent"]
+    off_fill, off_edge = blend(bg, c["muted"], 0.20), blend(bg, c["muted"], 0.42)
+    fill = blend(off_fill, on_col, pos)
+    edge = blend(off_edge, on_col, pos)
+    if dim:
+        fill, edge = blend(bg, fill, 0.5), blend(bg, edge, 0.5)
+    k = r - max(2.0, h * 0.13)                          # the knob's radius
+    kx = x0 + r + (w - 2 * r) * pos
+    knob = "#ffffff" if not dim else blend(bg, "#ffffff", 0.7)
+    p = getattr(cv, "_aa_p", None)
+    if p is not None:
+        p.line((x0 + r, cy, x0 + w - r, cy), edge, h, cap="round")                  # the rim
+        p.line((x0 + r, cy, x0 + w - r, cy), fill, h - max(1.0, h * 0.09), cap="round")
+        sh = max(1.0, h * 0.06)                                                     # the knob's shadow
+        p.oval(kx - k, cy - k + sh, kx + k, cy + k + sh, fill="#000000", alpha=0.18 * (1 - 0.5 * pos) + 0.1)
+        p.oval(kx - k, cy - k, kx + k, cy + k, fill=knob)
     else:
-        round_rect(cv, x0, cy - r, x0 + w, cy + r, r, fill=blend(bg, c["muted"], 0.18),
-                   outline=blend(bg, c["muted"], 0.45), width=1)
-    k = r - max(2.0, h * 0.14)
-    kx = x0 + w - r if on else x0 + r
-    cv.create_oval(kx - k, cy - k, kx + k, cy + k, fill="#ffffff" if not dim else blend(bg, "#ffffff", 0.7), outline="")
+        cv.create_line(x0 + r, cy, x0 + w - r, cy, fill=edge, width=h, capstyle="round")
+        cv.create_line(x0 + r, cy, x0 + w - r, cy, fill=fill, width=max(1, h - 2), capstyle="round")
+        cv.create_oval(kx - k, cy - k, kx + k, cy + k, fill=knob, outline="")
 
 
 class StartupSummary(tk.Canvas):
-    """Top of the Startup Apps page: a gauge of how much starts at sign-in (measured seconds
-    of processor time when Windows has measured it, else the number of apps), a verdict, the
-    counts, and what Apply would change. The gauge's needle glides between values."""
+    """Top of the Startup Apps page: a meter of how much starts at sign-in (the processor
+    seconds Windows measured then, or else how many apps start then) and a short verdict.
+    The meter's arc runs green to amber to red, ends in a glowing knob, and a soft shine
+    travels along it; a new value springs into place and the number counts with it. While
+    changes wait to be applied, the part they take off (or add) pulses."""
 
     def __init__(self, parent, tab):
-        super().__init__(parent, highlightthickness=0, bd=0, height=tab.app.px(150))
+        super().__init__(parent, highlightthickness=0, bd=0, height=tab.app.px(128))
         self.tab, self.px = tab, tab.app.px
         self._aa_p = None
-        self.shown, self._job = 0.0, None
+        self.val = Spring(k=110, z=0.55)                 # the meter's reading (a little bouncy)
+        self._job, self._last, self.t0 = None, time.perf_counter(), time.perf_counter()
         self.f_head = tkfont.Font(root=self, family=HEAD, size=15, weight="bold")
-        self.f_num = tkfont.Font(root=self, family=HEAD, size=24, weight="bold")
+        self.f_num = tkfont.Font(root=self, family=HEAD, size=22, weight="bold")
         self.f_txt = tkfont.Font(root=self, family=FONT, size=10)
-        self.f_pill = tkfont.Font(root=self, family=FONT, size=9, weight="bold")
         self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Map>", lambda _e: self._kick(), add="+")
 
     def update_values(self):
-        """New figures: glide the gauge there (or jump, with animations off)."""
-        target = self.tab.sign_in_load(True)[0]
+        """New figures: the meter springs there (or jumps, with animations off)."""
+        target = self.tab.sign_in_load(True)[0] if self.tab.scanned else 0.0
+        if windows_animations_on():
+            self.val.target = target
+        else:
+            self.val.snap(target)
+        self.redraw()
+        self._kick()
+
+    def _kick(self):
+        if self._job is None:
+            self._last = time.perf_counter()
+            self._job = self.after(16, self._tick)
+
+    def _tick(self):
+        """About 30 frames a second while the page shows (the shine keeps moving); slow
+        polling while it is hidden; nothing at all with animations off."""
+        self._job = None
         if not windows_animations_on():
-            self.shown = target
+            self.val.snap(self.val.target)
             self.redraw()
             return
-        if self._job is None:
-            self._t_last = time.perf_counter()
-            self._job = self.after(1, self._glide)
-
-    def _glide(self):
-        self._job = None
-        target = self.tab.sign_in_load(True)[0]
         now = time.perf_counter()
-        dt, self._t_last = min(0.05, now - self._t_last), now
-        self.shown += (target - self.shown) * min(1.0, dt * 9)
-        if abs(target - self.shown) < 0.01:
-            self.shown = target
-        self.redraw()
-        if self.shown != target:
-            self._job = self.after(16, self._glide)
+        dt, self._last = min(0.05, now - self._last), now
+        try:
+            shown = self.winfo_viewable()
+        except tk.TclError:
+            return
+        if shown:
+            self.val.step(dt)
+            self.redraw()
+        self._job = self.after(33 if shown else 500, self._tick)
 
     @staticmethod
     def level(value, unit):
         lo, hi = (2.0, 4.0) if unit == "s" else (5, 9)
         return "heavy" if value >= hi else "medium" if value >= lo else "light"
+
+    @staticmethod
+    def _ramp(c, f):
+        """The meter's colour at f (0..1) of its 'heavy' mark: green, then amber, then red."""
+        f = max(0.0, min(1.0, f))
+        return blend(c["good"], c["warn"], f * 2) if f < 0.5 else blend(c["warn"], c["bad"], (f - 0.5) * 2)
 
     @aa_drawn
     def redraw(self):
@@ -8919,90 +8954,93 @@ class StartupSummary(tk.Canvas):
         if W < 100:
             return
         round_rect(self, px(1), px(1), W - px(2), H - px(2), px(18), fill=surf, outline=c["border"])
-        cols = {"light": c["good"], "medium": c["warn"], "heavy": c["bad"]}
-        # the gauge: 270 degrees, open at the bottom
-        R, wd = px(48), px(11)
-        gx, gy = px(24) + R + wd, H / 2 + px(4)
+        anim = windows_animations_on()
+        t = time.perf_counter() - self.t0 if anim else 0.0
+        R, wd = px(42), px(9)
+        gx, gy = px(30) + R + wd, H / 2 + px(5)
         box = (gx - R, gy - R, gx + R, gy + R)
+        A0, SWEEP = 225.0, 270.0                           # open at the bottom, filling clockwise
+        p.arc(*box, A0, -SWEEP, blend(surf, c["muted"], 0.13), wd)
+        tx = gx + R + wd + px(32)
+        tw = W - tx - px(24)
         if not tab.scanned:
-            p.arc(*box, 225, -270, blend(surf, c["muted"], 0.16), wd)
-            self.create_text(gx, gy - px(4), text="–", font=self.f_num, fill=c["muted"])
-            tx = gx + R + wd + px(30)
-            self.create_text(tx, H / 2 - px(16), text="Not scanned yet", anchor="w", font=self.f_head, fill=c["text"])
-            self.create_text(tx, H / 2 + px(14), anchor="w", font=self.f_txt, fill=c["muted"], width=W - tx - px(24),
-                             text="Scan to see which apps start when you sign in to Windows, and how much they slow it down.")
+            self.create_text(gx, gy - px(3), text="–", font=self.f_num, fill=c["muted"])
+            self.create_text(tx, H / 2 - px(12), text="Not scanned yet", anchor="w", font=self.f_head,
+                             fill=c["text"])
+            self.create_text(tx, H / 2 + px(14), anchor="w", font=self.f_txt, fill=c["muted"],
+                             text="Scan to see what starts when you sign in.")
             return
         now_v, unit, measured = tab.sign_in_load(False)
         next_v = tab.sign_in_load(True)[0]
+        heavy = 4.0 if unit == "s" else 9.0
         top = float(max(8 if unit == "s" else 12, math.ceil(max(now_v, next_v))))
-        lvl = self.level(next_v, unit)
-        for k in range(9):                                       # ticks round the outside
-            a = math.radians(225 - 270 * k / 8)
-            r0, r1 = R + wd / 2 + px(5), R + wd / 2 + px(9 if k % 4 == 0 else 7)
-            self.create_line(gx + r0 * math.cos(a), gy - r0 * math.sin(a), gx + r1 * math.cos(a), gy - r1 * math.sin(a),
-                             fill=blend(surf, c["muted"], 0.45), width=max(1, px(1.5)))
-        p.arc(*box, 225, -270, blend(surf, c["muted"], 0.14), wd)
+        v = max(0.0, self.val.x)
+        frac = min(1.0, v / top)
+
+        def ang(f):
+            return A0 - SWEEP * f
+        # what Apply takes off (green) or adds (amber), pulsing
         lo, hi = sorted((now_v, next_v))
-        if hi - lo > 0.01:                                       # what Apply takes off (or adds)
-            p.arc(*box, 225 - 270 * lo / top, -270 * (hi - lo) / top,
-                  blend(surf, c["good"] if next_v < now_v else c["warn"], 0.35), wd, cap="butt")
-        if self.shown > 0.005:
-            p.arc(*box, 225, -270 * min(1.0, self.shown / top), cols[lvl], wd)
-        num = f"{self.shown:.1f}" if unit == "s" else f"{int(round(self.shown))}"
-        self.create_text(gx, gy - px(8), text=num, font=self.f_num, fill=c["text"])
-        self.create_text(gx, gy + px(18), text="SECONDS" if unit == "s" else "APPS", font=(FONT, 8, "bold"),
+        if hi - lo > 0.01:
+            pulse = 0.5 + 0.5 * math.sin(t * 4)
+            col = c["good"] if next_v < now_v else c["warn"]
+            p.arc(*box, ang(lo / top), -SWEEP * (hi - lo) / top, blend(surf, col, 0.22 + 0.22 * pulse), wd,
+                  cap="butt")
+        # the filled arc, in short steps of its colour ramp
+        if frac > 0.002:
+            n = max(2, int(frac * 54))
+            step = frac / n
+            for k in range(n):
+                f0 = k * step
+                col = self._ramp(c, (f0 + step / 2) * top / heavy)
+                p.arc(*box, ang(f0) + (0.6 if k else 0), -(SWEEP * step + (0.6 if k else 0)), col, wd,
+                      cap="round" if k == 0 else "butt")
+            if anim and frac > 0.05:                       # the shine travelling along it
+                pos = (t % 2.6) / 2.6 * (frac + 0.12) - 0.06
+                for k in range(8):
+                    f = pos + (k - 4) * 0.012
+                    if 0 <= f <= frac - 0.006:
+                        glow = 1 - abs(k - 3.5) / 4.0
+                        base = self._ramp(c, f * top / heavy)
+                        p.arc(*box, ang(f), -SWEEP * 0.0125, blend(base, "#ffffff", 0.5 * glow), wd * 0.62,
+                              cap="butt")
+            # the knob at the end, with a soft glow round it
+            end = self._ramp(c, frac * top / heavy)
+            a = math.radians(ang(frac))
+            kx, ky = gx + R * math.cos(a), gy - R * math.sin(a)
+            breathe = 0.5 + 0.5 * math.sin(t * 2.4)
+            for f, al in ((2.3, 0.10), (1.6, 0.18)):
+                g = wd * 0.5 * f * (1 + 0.12 * breathe)
+                p.oval(kx - g, ky - g, kx + g, ky + g, fill=end, alpha=al)
+            kr = wd * 0.62
+            p.oval(kx - kr, ky - kr, kx + kr, ky + kr, fill="#ffffff", outline=end, width=max(1.0, px(2)))
+        num = f"{v:.1f}" if unit == "s" else f"{max(0, int(round(v)))}"
+        self.create_text(gx, gy - px(5), text=num, font=self.f_num, fill=c["text"])
+        self.create_text(gx, gy + px(17), text="SECONDS" if unit == "s" else "APPS", font=(FONT, 7, "bold"),
                          fill=c["muted"])
-        self.create_text(gx - R * 0.72, gy + R * 0.95, text="0", font=(FONT, 8), fill=c["muted"])
-        self.create_text(gx + R * 0.72, gy + R * 0.95, text=f"{top:.0f}", font=(FONT, 8), fill=c["muted"])
-        # the verdict and the figures
-        tx = gx + R + wd + px(30)
-        tw = W - tx - px(24)
-        y = px(26)
+        # the verdict, one line under it, and what Apply would change
+        lvl = self.level(now_v, unit)
         head = "Your sign-in load is "
+        y = H / 2 - px(20)
         self.create_text(tx, y, text=head, anchor="w", font=self.f_head, fill=c["text"])
-        self.create_text(tx + self.f_head.measure(head), y, text=self.level(now_v, unit), anchor="w",
-                         font=self.f_head, fill=cols[self.level(now_v, unit)])
-        starters = tab.starters(False)
-        n = len(starters)
+        self.create_text(tx + self.f_head.measure(head), y, text=lvl, anchor="w", font=self.f_head,
+                         fill={"light": c["good"], "medium": c["warn"], "heavy": c["bad"]}[lvl])
+        n = len(tab.starters(False))
+        line = f"{n} app{'s' if n != 1 else ''} start when you sign in"
         if measured:
-            busiest = max((e for e in starters if e.get("impact")), key=lambda e: e["impact"]["cpu"], default=None)
-            text = (f"{n} app{'s' if n != 1 else ''} start the moment you sign in and use {now_v:.1f} s of "
-                    f"processor time." + (f" {busiest['name']} is the busiest at {busiest['impact']['cpu']:.1f} s."
-                                          if busiest else ""))
-        else:
-            text = (f"{n} app{'s' if n != 1 else ''} start the moment you sign in. "
-                    + ("Run PRO Driver Updater as administrator to measure how long each one takes."
-                       if tab.impact_info == "admin" else
-                       "Windows measures how long each one takes after the next restart."))
-        t = self.create_text(tx, y + px(18), text=text, anchor="nw", font=self.f_txt, fill=c["muted"], width=tw)
-        bb = self.bbox(t)
-        y = (bb[3] if bb else y + px(40)) + px(12)
-        ents = tab.entries.values()
-        stats = [(f"{n} at sign-in", c["accent"]),
-                 (f"{sum(1 for e in ents if e['enabled'] and e.get('delay'))} delayed", "#c084fc"),
-                 (f"{sum(1 for e in ents if not e['enabled'])} off", c["muted"])]
-        risk = sum(1 for e in ents if e["verify_kind"] == "bad")
-        if risk:
-            stats.append((f"{risk} need{'s' if risk == 1 else ''} a look", c["bad"]))
-        x, ph = tx, px(24)
-        for label, col in stats:
-            w = self.f_pill.measure(label) + px(30)
-            if x + w > W - px(16):
-                break
-            round_rect(self, x, y, x + w, y + ph, ph / 2, fill=blend(surf, c["muted"], 0.12), outline="")
-            self.create_oval(x + px(10), y + ph / 2 - px(3.5), x + px(17), y + ph / 2 + px(3.5), fill=col, outline="")
-            self.create_text(x + px(22), y + ph / 2, text=label, anchor="w", font=self.f_pill, fill=c["text"])
-            x += w + px(6)
-        y += ph + px(12)
+            line += f" · {now_v:.1f} s of processor time"
+        elif tab.impact_info == "admin":
+            line += " · run as administrator to measure their time"
+        y += px(26)
+        self.create_text(tx, y, text=UninstallList._fit(self, line, tw, self.f_txt), anchor="w", font=self.f_txt,
+                         fill=c["muted"])
         if abs(next_v - now_v) > 0.01:
             d = next_v - now_v
             amount = f"{abs(d):.1f} s" if unit == "s" else f"{int(abs(d))} app{'s' if abs(d) != 1 else ''}"
-            now_s = (f"{next_v:.1f} s" if unit == "s" else
-                     f"{int(next_v)} app{'s' if int(next_v) != 1 else ''}")
-            self.create_text(tx, y, anchor="w", font=(FONT, 10, "bold"), fill=c["good"] if d < 0 else c["warn"],
-                             text=f"→  After Apply: {now_s} ({'−' if d < 0 else '+'}{amount})")
-        elif measured:
-            self.create_text(tx, y, anchor="w", font=(FONT, 9), fill=c["muted"], text=tab._impact_note().capitalize())
+            after = f"{next_v:.1f} s" if unit == "s" else f"{int(next_v)} app{'s' if int(next_v) != 1 else ''}"
+            self.create_text(tx, y + px(24), anchor="w", font=(FONT, 10, "bold"),
+                             fill=c["good"] if d < 0 else c["warn"],
+                             text=f"After Apply: {after}  ({'−' if d < 0 else '+'}{amount})")
 
 
 class StartupFilters(tk.Canvas):
@@ -9047,8 +9085,11 @@ class StartupFilters(tk.Canvas):
         H = self.winfo_height()
         x, h, self._hits = px(1), px(28), []
         y0 = (H - h) / 2
+        measured = any(e.get("impact") for e in tab.entries.values())
         for k, label in STARTUP_FILTERS:
             n = tab.filter_count(k)
+            if k != tab.filter and ((k in ("late", "risk") and not n) or (k == "high" and not measured)):
+                continue                                 # nothing to show: no pill
             count = str(n) if tab.scanned else ""
             w = self.font.measure(label) + (self.font.measure(count) + px(6) if count else 0) + px(24)
             on = tab.filter == k
@@ -9082,6 +9123,7 @@ class StartupList(DragScrollbar, tk.Canvas):
         self.rows, self.boxes, self.total_h, self._hits = [], {}, 0, []
         self._aa_p = None
         self._imgs = {}
+        self._sw, self._sw_job, self._sw_last = {}, None, 0.0     # app id -> Spring of its switch
         self.f_name = tkfont.Font(root=self, family=FONT, size=10, weight="bold")
         self.f_sub = tkfont.Font(root=self, family=FONT, size=9)
         self.f_chip = tkfont.Font(root=self, family=FONT, size=8, weight="bold")
@@ -9115,6 +9157,36 @@ class StartupList(DragScrollbar, tk.Canvas):
         self.total_h = y + px(64)                     # room for the pending-changes bar
         self.offset = max(0, min(self.offset, self.total_h - self.winfo_height()))
         self.redraw()
+
+    def _switch_pos(self, iid, on):
+        """Where this app's switch knob is (0 off .. 1 on): it slides to a new state."""
+        sp = self._sw.get(iid)
+        target = 1.0 if on else 0.0
+        if sp is None:
+            sp = self._sw[iid] = Spring(x=target, k=380, z=0.68)
+        elif sp.target != target:
+            sp.target = target
+            if windows_animations_on():
+                self._sw_kick()
+            else:
+                sp.snap(target)
+        return sp.x
+
+    def _sw_kick(self):
+        if self._sw_job is None:
+            self._sw_last = time.perf_counter()
+            self._sw_job = self.after(16, self._sw_tick)
+
+    def _sw_tick(self):
+        self._sw_job = None
+        now = time.perf_counter()
+        dt, self._sw_last = min(0.05, now - self._sw_last), now
+        moving = False
+        for sp in self._sw.values():
+            moving = sp.step(dt) or moving
+        self.redraw()
+        if moving:
+            self._sw_job = self.after(16, self._sw_tick)
 
     def _content_h(self):
         return self.total_h
@@ -9218,7 +9290,8 @@ class StartupList(DragScrollbar, tk.Canvas):
         narrow = W < px(700)
         sw_w, sw_h = px(38), px(21)
         acts_w = px(112)
-        imp_w = px(54) + (0 if narrow else px(72)) + px(44)
+        any_impact = any(e.get("impact") for e in tab.entries.values())
+        imp_w = (px(54) + (0 if narrow else px(72)) + px(44)) if any_impact else 0
         prev = None
         for i, r in enumerate(self.rows):
             y0 = r["y"] - off
@@ -9234,7 +9307,7 @@ class StartupList(DragScrollbar, tk.Canvas):
                 cw = self.f_chip.measure(str(r["count"])) + px(12)
                 round_rect(self, x, cy - px(8), x + cw, cy + px(8), px(8), fill=blend(bg, c["muted"], 0.16), outline="")
                 self.create_text(x + cw / 2, cy, text=str(r["count"]), font=self.f_chip, fill=c["text"])
-                if not narrow:
+                if r["key"] == "risk" and not narrow:     # only the group that needs explaining
                     self.create_text(x + cw + px(10), cy, text=r["hint"], anchor="w", font=(FONT, 9), fill=c["muted"])
                 prev = r
                 continue
@@ -9260,7 +9333,8 @@ class StartupList(DragScrollbar, tk.Canvas):
             self._icon(e, ix, cy, px(28), row_bg)
             # right side, from the edge in: switch, actions (on hover), impact
             sx0 = bx1 - px(16) - sw_w
-            draw_switch(self, sx0, cy, sw_w, sw_h, wanted, c, row_bg, late=bool(wanted and e.get("delay")),
+            draw_switch(self, sx0, cy, sw_w, sw_h, self._switch_pos(e["id"], wanted), c, row_bg,
+                        late=bool(wanted and e.get("delay")),
                         dim=not tab.enabled)
             self._hits.append(("switch", i, sx0 - px(6), y0, sx0 + sw_w + px(6), y0 + r["h"]))
             ax1 = sx0 - px(12)
@@ -9293,9 +9367,9 @@ class StartupList(DragScrollbar, tk.Canvas):
                     fw = max(px(5), bw * min(1.0, m["cpu"] / 2.0))
                     round_rect(self, bx, cy - px(2.5), bx + fw, cy + px(2.5), px(2.5), fill=col, outline="")
                 self.create_text(imx1, cy, text=f"{m['cpu']:.1f} s", anchor="e", font=(FONT, 9), fill=c["muted"])
-            else:
+            elif any_impact:
                 self.create_text(imx1, cy, text="–", anchor="e", font=(FONT, 9), fill=blend(row_bg, c["muted"], 0.7))
-            # name, chips, publisher and source
+            # name, chips (only what's out of the ordinary), publisher and source
             tx = ix + px(40)
             room = imx0 - px(14) - tx
             name_col = c["text"] if wanted else blend(row_bg, c["text"], 0.55)
@@ -9304,9 +9378,9 @@ class StartupList(DragScrollbar, tk.Canvas):
             bb = self.bbox(t)
             x = (bb[2] if bb else tx + px(100)) + px(8)
             kind = e["verify_kind"]
-            chips = [("Verified", c["good"], blend(row_bg, c["good"], 0.14)) if kind == "good" else
-                     (e["verified"], c["bad"], blend(row_bg, c["bad"], 0.14)) if kind == "bad" else
-                     (e["verified"], c["muted"], blend(row_bg, c["muted"], 0.14))]
+            chips = ([] if kind == "good" else                     # signed: the usual case, no chip
+                     [(e["verified"], c["bad"], blend(row_bg, c["bad"], 0.14))] if kind == "bad" else
+                     [(e["verified"], c["muted"], blend(row_bg, c["muted"], 0.14))])
             if wanted and e.get("delay"):
                 chips.append((f"+{fmt_delay(e['delay'])}", c["accent"], blend(row_bg, c["accent"], 0.15)))
             if changed:
@@ -9678,14 +9752,15 @@ class StartupTab(ttk.Frame):
         self.summary.pack(fill="x", pady=(0, px(14)))
         bar = ttk.Frame(self, style="App.TFrame")
         bar.pack(fill="x", pady=(0, px(10)))
-        self.btn_scan = GradientButton(bar, text="Scan startup apps", style="Accent.TButton",
-                                       command=self.start_scan)
+        self.btn_scan = GradientButton(bar, text="Scan again", command=self.start_scan)
         self.btn_scan.pack(side="right")
         self.search = tk.StringVar()
         self.search.trace_add("write", lambda *_a: self._render())
-        self.entry = ttk.Entry(bar, textvariable=self.search, width=18)
-        self.entry.pack(side="right", padx=(px(10), px(12)))
-        ttk.Label(bar, text="Search").pack(side="right")
+        self.entry = ttk.Entry(bar, textvariable=self.search, width=20)
+        self.entry.pack(side="right", padx=(px(10), px(10)))
+        self.hint = tk.Label(self.entry, text="Search apps", bd=0, padx=0, pady=0, cursor="xterm", font=(FONT, 10))
+        self.hint.bind("<Button-1>", lambda _e: self.entry.focus_set())
+        self.search.trace_add("write", lambda *_a: self._update_hint())
         self.filters = StartupFilters(bar, self)
         self.filters.pack(side="left", fill="x", expand=True)
         self.menu = tk.Menu(self, tearoff=0)
@@ -9706,8 +9781,20 @@ class StartupTab(ttk.Frame):
         self.orb.kick()
 
     # ---- theming / state --------------------------------------------------
+    def _update_hint(self):
+        if self.search.get():
+            self.hint.place_forget()
+        else:
+            self.hint.place(x=self.app.px(8), rely=0.5, anchor="w")
+
     def configure_tags(self, c):
         self.area.configure(bg=c["bg"])
+        try:
+            self.hint.configure(bg=self.app.style.lookup("TEntry", "fieldbackground") or c["surface2"],
+                                fg=c["muted"])
+        except tk.TclError:
+            self.hint.configure(bg=c["surface2"], fg=c["muted"])
+        self._update_hint()
         self.list._imgs.clear()                      # icons are blended onto the old colours
         self._render()
         self.orb._draw()
