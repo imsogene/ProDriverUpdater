@@ -1,0 +1,582 @@
+<title>Startup Apps Redesign</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: the app's own window (purple sidebar + page) holding the redesigned Startup Apps page:
+   a sign-in load gauge on top, filter pills, then app cards grouped by state, a pending-changes
+   bar that slides up, a details drawer and a finish toast. Colours are the app's PALETTES. */
+:root {
+  --page: #e9e7f2;
+  --bg: #f4f3f9; --surface: #ffffff; --surface2: #efedf6; --border: #e4e1ef;
+  --text: #1c1530; --muted: #6d6888; --accent: #6d28d9; --accent-soft: #ede7fe;
+  --good: #13885a; --warn: #b7791f; --bad: #d92d20;
+  --good-soft: #e3f5ec; --warn-soft: #fbf0dc; --bad-soft: #fde6e4;
+  --side: #6a2ee0; --side-fg: #e4dbff; --side-hi: rgba(255,255,255,.16);
+  --go1: #ff6f5e; --go2: #ffa45f;
+  --shadow: 0 1px 2px rgba(40,20,90,.06), 0 8px 24px rgba(40,20,90,.06);
+  --f-head: "Poppins", "Segoe UI", system-ui, sans-serif;
+  --f-body: "Manrope", "Segoe UI", system-ui, sans-serif;
+  --r: 14px;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --page: #0d0b13;
+  --bg: #14121c; --surface: #1d1a29; --surface2: #282438; --border: #332e47;
+  --text: #ecebf4; --muted: #9e99b5; --accent: #a78bfa; --accent-soft: #2d2552;
+  --good: #34d399; --warn: #f5b942; --bad: #fb7185;
+  --good-soft: rgba(52,211,153,.13); --warn-soft: rgba(245,185,66,.13); --bad-soft: rgba(251,113,133,.14);
+  --side: #5423c4; --side-fg: #d6ccff; --side-hi: rgba(255,255,255,.13);
+  --shadow: 0 1px 2px rgba(0,0,0,.3), 0 10px 30px rgba(0,0,0,.25);
+  color-scheme: dark;
+} }
+:root[data-theme="dark"] {
+  --page: #0d0b13;
+  --bg: #14121c; --surface: #1d1a29; --surface2: #282438; --border: #332e47;
+  --text: #ecebf4; --muted: #9e99b5; --accent: #a78bfa; --accent-soft: #2d2552;
+  --good: #34d399; --warn: #f5b942; --bad: #fb7185;
+  --good-soft: rgba(52,211,153,.13); --warn-soft: rgba(245,185,66,.13); --bad-soft: rgba(251,113,133,.14);
+  --side: #5423c4; --side-fg: #d6ccff; --side-hi: rgba(255,255,255,.13);
+  --shadow: 0 1px 2px rgba(0,0,0,.3), 0 10px 30px rgba(0,0,0,.25);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body { background: var(--page); color: var(--text); font-family: var(--f-body); font-size: 14px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 20px 28px; }
+button { font: inherit; color: inherit; }
+button:focus-visible, input:focus-visible, .app:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.note { max-width: 1180px; margin: 0 auto 14px; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline;
+  color: var(--muted); font-size: 13px; }
+.note b { font-family: var(--f-head); font-weight: 600; color: var(--text); font-size: 14px; }
+.note .tag { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; padding: 2px 8px; border-radius: 99px;
+  background: var(--accent-soft); color: var(--accent); font-weight: 700; }
+
+/* the app window */
+.win { max-width: 1180px; margin: 0 auto; display: grid; grid-template-columns: 210px minmax(0, 1fr);
+  background: var(--bg); border-radius: 18px; border: 1px solid var(--border); overflow: hidden;
+  box-shadow: var(--shadow); min-height: 760px; }
+.side { background: var(--side); color: var(--side-fg); margin: 10px; border-radius: 16px; padding: 18px 10px;
+  display: flex; flex-direction: column; gap: 2px; }
+.brand { display: flex; gap: 10px; align-items: center; padding: 0 8px 18px; }
+.brand .logo { width: 38px; height: 38px; border-radius: 10px; background: #160f33; display: grid; place-items: center; }
+.brand small { display: block; font: 700 10px/1 var(--f-head); letter-spacing: .2em; color: #8fb8ff; }
+.brand strong { font: 600 15px/1.2 var(--f-head); color: #fff; }
+.side h6 { margin: 14px 10px 4px; font: 700 10px/1 var(--f-body); letter-spacing: .1em; text-transform: uppercase; opacity: .7; }
+.nav { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px; font-size: 13.5px; }
+.nav svg { width: 16px; height: 16px; flex: none; }
+.nav.on { background: var(--side-hi); color: #fff; font-weight: 700; }
+
+.main { min-width: 0; padding: 26px 28px 0; display: flex; flex-direction: column; gap: 18px; position: relative; }
+.head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.head .pw { width: 42px; height: 42px; color: var(--accent); flex: none; }
+.head h1 { margin: 0; font: 600 26px/1.1 var(--f-head); }
+.head p { margin: 3px 0 0; color: var(--muted); }
+.head .grow { flex: 1; min-width: 200px; }
+.ghost { border: 1.5px solid var(--border); background: var(--surface); border-radius: 99px; padding: 8px 16px;
+  font-weight: 700; cursor: pointer; display: inline-flex; gap: 8px; align-items: center; }
+.ghost:hover { border-color: var(--accent); color: var(--accent); }
+.ghost small { font-weight: 500; color: var(--muted); }
+
+/* summary: the sign-in load gauge */
+.hero { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 26px; align-items: center;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 18px 24px; }
+.gauge { position: relative; width: 190px; height: 168px; }
+.gauge svg { width: 100%; height: 100%; overflow: visible; }
+.gauge .read { position: absolute; inset: 52px 0 auto; text-align: center; }
+.gauge .num { font: 700 38px/1 var(--f-head); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.gauge .num small { font-size: 17px; font-weight: 600; margin-left: 2px; }
+.gauge .lbl { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 700; margin-top: 4px; }
+.gauge .ticks { position: absolute; inset: auto 0 6px; display: flex; justify-content: space-between; padding: 0 18px;
+  font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.verdict { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.verdict h2 { margin: 0; font: 600 21px/1.25 var(--f-head); text-wrap: balance; }
+.verdict h2 em { font-style: normal; }
+.verdict p { margin: 0; color: var(--muted); max-width: 60ch; line-height: 1.5; }
+.stats { display: flex; flex-wrap: wrap; gap: 8px; }
+.stat { display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 99px; background: var(--surface2);
+  font-weight: 700; font-size: 13px; font-variant-numeric: tabular-nums; }
+.stat i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.after { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; color: var(--good); font-variant-numeric: tabular-nums; }
+.after[hidden] { display: none !important; }
+.after.worse { color: var(--warn); }
+.measured { font-size: 12px; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
+
+/* toolbar */
+.tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.pills { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; min-width: 0; }
+.pill { border: 1.5px solid var(--border); background: var(--surface); border-radius: 99px; padding: 6px 12px;
+  font-weight: 700; font-size: 13px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+.pill span { color: var(--muted); font-weight: 600; font-variant-numeric: tabular-nums; }
+.pill:hover { border-color: var(--accent); }
+.pill[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.pill[aria-pressed="true"] span { color: rgba(255,255,255,.8); }
+.pill.alert:not([aria-pressed="true"]) { color: var(--bad); }
+.search { position: relative; width: 230px; max-width: 100%; }
+.search input { width: 100%; border: 1.5px solid var(--border); background: var(--surface); color: var(--text);
+  border-radius: 99px; padding: 8px 14px 8px 34px; font: inherit; }
+.search svg { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); width: 15px; color: var(--muted); }
+
+/* the list */
+.list { display: flex; flex-direction: column; gap: 20px; padding-bottom: 110px; }
+.group h3 { margin: 0 0 8px; display: flex; align-items: center; gap: 8px; font: 700 12px/1 var(--f-body);
+  letter-spacing: .09em; text-transform: uppercase; color: var(--muted); }
+.group h3 .count { background: var(--surface2); border-radius: 99px; padding: 3px 8px; letter-spacing: 0; }
+.group h3 .hint { text-transform: none; letter-spacing: 0; font-weight: 500; }
+/* one panel per group; rows split by a line that fades out at both ends */
+.cards { display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; padding: 4px; }
+.app { display: grid; grid-template-columns: 30px minmax(0, 1.6fr) minmax(140px, 1fr) auto 44px; gap: 10px; align-items: center;
+  background: transparent; border-radius: 9px; padding: 6px 12px;
+  cursor: pointer; position: relative; transition: background .15s; }
+.app + .app::before { content: ""; position: absolute; top: 0; left: 8%; right: 8%; height: 1px;
+  background: linear-gradient(90deg, transparent, var(--border) 20%, var(--border) 80%, transparent); }
+.app:hover { background: var(--surface2); }
+.app:hover::before, .app:hover + .app::before { opacity: 0; }
+.app.off .ico, .app.off .name { opacity: .55; }
+.app.risk { background: linear-gradient(90deg, var(--bad-soft), transparent 60%); }
+.group.risk-group .cards { border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); }
+/* a changed row: an accent stripe on its left edge, and the word under its name (see card()) */
+.app.changed::after { content: ""; position: absolute; left: 2px; top: 22%; bottom: 22%; width: 3px;
+  border-radius: 99px; background: var(--accent); }
+.chip.chg { background: var(--accent); color: #fff; }
+.ico { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; color: #fff;
+  font: 700 13px/1 var(--f-head); transition: opacity .2s; }
+.meta { min-width: 0; }
+.name { font-weight: 700; font-size: 13px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; transition: opacity .2s; }
+.sub { color: var(--muted); font-size: 11.5px; margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip { display: inline-flex; align-items: center; gap: 3px; font-size: 10px; font-weight: 800; border-radius: 99px; padding: 1px 7px; }
+.chip svg { width: 11px; height: 11px; }
+.chip.ok { background: var(--good-soft); color: var(--good); }
+.chip.no { background: var(--surface2); color: var(--muted); }
+.chip.bad { background: var(--bad-soft); color: var(--bad); }
+.chip.delay { background: var(--accent-soft); color: var(--accent); }
+.impact { display: grid; grid-template-columns: 56px minmax(40px, 1fr) 38px; gap: 8px; align-items: center; }
+.lvl { font-size: 10.5px; font-weight: 800; border-radius: 99px; padding: 2px 0; text-align: center; }
+.lvl.High { background: var(--bad-soft); color: var(--bad); }
+.lvl.Medium { background: var(--warn-soft); color: var(--warn); }
+.lvl.Low { background: var(--good-soft); color: var(--good); }
+.bar { height: 5px; border-radius: 99px; background: var(--surface2); overflow: hidden; }
+.bar i { display: block; height: 100%; border-radius: 99px; }
+.secs { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+.acts { display: flex; gap: 4px; opacity: 0; transition: opacity .15s; }
+.app:hover .acts, .app:focus-within .acts { opacity: 1; }
+.icon-btn { border: 0; background: var(--surface2); border-radius: 8px; height: 26px; padding: 0 8px; cursor: pointer;
+  display: inline-flex; gap: 5px; align-items: center; font-size: 11.5px; font-weight: 700; color: var(--muted); }
+.icon-btn:hover { color: var(--accent); background: var(--accent-soft); }
+.icon-btn svg { width: 13px; height: 13px; }
+
+/* the switch */
+.switch { width: 40px; height: 22px; border-radius: 99px; border: 0; padding: 0; cursor: pointer; position: relative;
+  background: var(--surface2); box-shadow: inset 0 0 0 1.5px var(--border); transition: background .2s; }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .28s cubic-bezier(.3,1.5,.5,1); }
+.switch[aria-checked="true"] { background: var(--accent); box-shadow: none; }
+.switch[aria-checked="true"]::after { transform: translateX(18px); }
+.switch.late[aria-checked="true"] { background: linear-gradient(90deg, var(--accent), #c084fc); }
+
+/* delay menu */
+.menu { position: absolute; z-index: 30; background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: var(--shadow); padding: 6px; min-width: 200px; }
+.menu button { display: flex; width: 100%; justify-content: space-between; border: 0; background: none; padding: 8px 10px;
+  border-radius: 8px; cursor: pointer; text-align: left; }
+.menu button:hover { background: var(--accent-soft); color: var(--accent); }
+.menu button small { color: var(--muted); }
+
+/* pending bar */
+.pending { position: sticky; bottom: 16px; margin-top: -96px; align-self: center; z-index: 20;
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: center;
+  background: var(--text); color: var(--bg); border-radius: 99px; padding: 8px 8px 8px 22px;
+  box-shadow: 0 12px 30px rgba(20,10,50,.35); transform: translateY(140%); opacity: 0;
+  transition: transform .35s cubic-bezier(.2,1.3,.4,1), opacity .2s; pointer-events: none; max-width: 100%; }
+.pending.show { transform: none; opacity: 1; pointer-events: auto; }
+.pending .txt { font-weight: 700; }
+.pending .txt span { opacity: .7; font-weight: 600; }
+.pending .undo { border: 0; background: none; color: inherit; opacity: .75; font-weight: 700; cursor: pointer; padding: 8px 6px; }
+.pending .undo:hover { opacity: 1; }
+.go { border: 0; border-radius: 99px; padding: 10px 20px; font-weight: 800; cursor: pointer; color: #fff;
+  background: linear-gradient(90deg, var(--go1), var(--go2)); }
+.go:hover { filter: brightness(1.06); }
+
+/* drawer */
+.scrim { position: absolute; inset: 0; background: rgba(10,6,25,.35); opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 40; }
+.scrim.show { opacity: 1; pointer-events: auto; }
+.drawer { position: absolute; top: 0; right: 0; bottom: 0; width: min(380px, 100%); background: var(--surface);
+  border-left: 1px solid var(--border); z-index: 41; transform: translateX(105%); transition: transform .3s cubic-bezier(.2,.9,.3,1);
+  padding: 24px; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+.drawer.show { transform: none; }
+.drawer .top { display: flex; gap: 14px; align-items: center; }
+.drawer .top .ico { width: 54px; height: 54px; font-size: 22px; }
+.drawer h4 { margin: 0; font: 600 19px/1.2 var(--f-head); }
+.drawer dl { margin: 0; display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 10px 12px; font-size: 13px; }
+.drawer dt { color: var(--muted); }
+.drawer dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.drawer .why { background: var(--surface2); border-radius: 12px; padding: 12px 14px; color: var(--muted); line-height: 1.5; font-size: 13px; }
+.drawer .why.risk { background: var(--bad-soft); color: var(--text); }
+.drawer .row { display: flex; gap: 8px; flex-wrap: wrap; }
+.close { margin-left: auto; border: 0; background: var(--surface2); width: 32px; height: 32px; border-radius: 50%; cursor: pointer; }
+
+/* finish toast */
+.toast { position: absolute; left: 50%; top: 24px; z-index: 50; transform: translate(-50%, -30px); opacity: 0;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow);
+  padding: 14px 20px 14px 14px; display: flex; gap: 14px; align-items: center; transition: all .35s cubic-bezier(.2,1.3,.4,1);
+  pointer-events: none; width: max-content; max-width: calc(100% - 32px); }
+.toast.show { transform: translate(-50%, 0); opacity: 1; }
+.toast .rk { width: 46px; height: 46px; border-radius: 12px; background: linear-gradient(160deg, #3d3680, #15122c);
+  display: grid; place-items: center; overflow: hidden; flex: none; }
+.toast.show .rk svg { animation: lift 1.4s cubic-bezier(.5,0,.3,1) .2s both; }
+@keyframes lift { 0% { transform: translateY(0); } 25% { transform: translateY(2px) rotate(-3deg); } 100% { transform: translateY(-70px); } }
+.toast b { display: block; font-family: var(--f-head); font-weight: 600; }
+.toast span { color: var(--muted); font-size: 13px; }
+
+.empty { text-align: center; color: var(--muted); padding: 30px; border: 1.5px dashed var(--border); border-radius: var(--r); }
+
+@media (max-width: 980px) {
+  .app { grid-template-columns: 30px minmax(0, 1fr) 44px; }
+  .impact { grid-column: 2 / 4; }
+  .acts { grid-column: 2 / 4; opacity: 1; }
+}
+@media (max-width: 820px) {
+  .win { grid-template-columns: minmax(0, 1fr); }
+  .side { display: none; }
+  .main { padding: 20px 16px 0; }
+  .hero { grid-template-columns: minmax(0, 1fr); justify-items: center; text-align: center; }
+  .verdict { align-items: center; }
+  .stats { justify-content: center; }
+  .search { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+</style>
+
+<div class="note">
+  <b>Startup Apps redesign</b><span class="tag">Phase 1 + 2 mockup</span>
+  <span>Sample apps and impact times. Flip switches, try the filters, open a card, set a delay, then Apply.</span>
+</div>
+
+<div class="win" id="win">
+  <nav class="side" aria-label="App pages">
+    <div class="brand">
+      <div class="logo"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#7dd3fc" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg></div>
+      <div><small>PRO</small><strong>Driver Updater</strong></div>
+    </div>
+    <div class="nav"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l1.8 5.2L19 9l-5.2 1.8L12 16l-1.8-5.2L5 9l5.2-1.8z"/></svg>Welcome</div>
+    <div class="nav"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="8" height="10" rx="2"/><rect x="13" y="3" width="8" height="6" rx="2"/><rect x="13" y="11" width="8" height="10" rx="2"/><rect x="3" y="15" width="8" height="6" rx="2"/></svg>Dashboard</div>
+    <h6>Software</h6>
+    <div class="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>Drivers</div>
+    <div class="nav"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg>Programs</div>
+    <div class="nav"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="11" height="11" rx="3"/><rect x="10" y="10" width="11" height="11" rx="3" opacity=".7"/></svg>Python</div>
+    <h6>Tools</h6>
+    <div class="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 20l9-9M14 4l6 6-4 4-6-6z"/></svg>Cleanup</div>
+    <div class="nav"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 4h8l1 2h4v2H3V6h4zM5 10h14l-1.2 10H6.2z"/></svg>Uninstaller</div>
+    <div class="nav on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg>Startup Apps</div>
+    <div class="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M6 12l3-3 3 3 4-4" stroke-linecap="round"/></svg>Monitor</div>
+  </nav>
+
+  <main class="main" id="main">
+    <div class="head">
+      <svg class="pw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg>
+      <div class="grow"><h1>Startup Apps</h1><p>Choose what starts when you sign in to Windows. Nothing is deleted.</p></div>
+      <button class="ghost" id="rescan" type="button">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg>
+        Scan again <small>2 min ago</small></button>
+    </div>
+
+    <section class="hero" aria-label="Sign-in load">
+      <div class="gauge">
+        <svg viewBox="0 0 190 168" id="gauge" aria-hidden="true"></svg>
+        <div class="read"><div class="num" id="num">0.0<small>s</small></div><div class="lbl">added at sign-in</div></div>
+        <div class="ticks"><span>0 s</span><span>8 s</span></div>
+      </div>
+      <div class="verdict">
+        <h2 id="verdict">Your sign-in load is</h2>
+        <p id="explain"></p>
+        <div class="stats" id="stats"></div>
+        <div class="after" id="after" hidden></div>
+        <div class="measured"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2" stroke-linecap="round"/></svg>Measured by Windows at your last sign-in</div>
+      </div>
+    </section>
+
+    <div class="tools">
+      <div class="pills" id="pills" role="group" aria-label="Show"></div>
+      <label class="search" for="q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+        <input id="q" type="search" placeholder="Search apps" autocomplete="off"></label>
+    </div>
+
+    <div class="list" id="list"></div>
+
+    <div class="pending" id="pending" role="status">
+      <div class="txt" id="ptxt"></div>
+      <button class="undo" id="undo" type="button">Undo</button>
+      <button class="go" id="apply" type="button">Apply changes</button>
+    </div>
+
+    <div class="scrim" id="scrim"></div>
+    <aside class="drawer" id="drawer" aria-label="App details"></aside>
+    <div class="toast" id="toast" role="status"></div>
+  </main>
+</div>
+
+<script>
+(() => {
+  // Sample startup entries: impact in seconds as Windows measures it at sign-in.
+  const APPS = [
+    { id: "acro", name: "Acrobat Assistant 8.0", pub: "Adobe Inc.", where: "Registry · Run", sig: "bad", secs: 0.9, on: true, delay: 0,
+      path: "C:\\Program Files (x86)\\Adobe\\Acrobat 8.0\\Acrobat\\Acrotray.exe", hue: "#d92d20" },
+    { id: "teams", name: "Microsoft Teams", pub: "Microsoft Corporation", where: "Registry · Run", sig: "ok", secs: 1.8, on: true, delay: 0,
+      path: "C:\\Users\\you\\AppData\\Local\\Microsoft\\Teams\\Update.exe", hue: "#5b5fc7" },
+    { id: "icue", name: "Corsair iCUE5 Software", pub: "Corsair Memory, Inc.", where: "Registry · Run", sig: "ok", secs: 1.4, on: true, delay: 0,
+      path: "C:\\Program Files\\Corsair\\Corsair iCUE5 Software\\iCUE.exe", hue: "#e4b400" },
+    { id: "discord", name: "Discord", pub: "Discord Inc.", where: "Registry · Run", sig: "ok", secs: 0.7, on: true, delay: 0,
+      path: "C:\\Users\\you\\AppData\\Local\\Discord\\Update.exe", hue: "#5865f2" },
+    { id: "onedrive", name: "OneDrive", pub: "Microsoft Corporation", where: "Registry · Run", sig: "ok", secs: 0.3, on: true, delay: 0,
+      path: "C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe", hue: "#0f6cbd" },
+    { id: "claude", name: "Claude", pub: "Anthropic, PBC", where: "Registry · Run", sig: "ok", secs: 0.4, on: true, delay: 120,
+      path: "C:\\Users\\you\\AppData\\Local\\AnthropicClaude\\claude.exe", hue: "#c96442" },
+    { id: "spotify", name: "Spotify", pub: "Spotify AB", where: "Registry · Run", sig: "ok", secs: 0.6, on: false, delay: 0,
+      path: "C:\\Users\\you\\AppData\\Roaming\\Spotify\\Spotify.exe", hue: "#1db954" },
+    { id: "steam", name: "Steam", pub: "Valve Corp.", where: "Registry · Run", sig: "ok", secs: 1.1, on: false, delay: 0,
+      path: "C:\\Program Files (x86)\\Steam\\steam.exe", hue: "#1b2838" },
+    { id: "epic", name: "EpicGamesLauncher", pub: "Epic Games Inc.", where: "Registry · Run", sig: "ok", secs: 1.3, on: false, delay: 0,
+      path: "C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe", hue: "#313131" },
+    { id: "ccx", name: "Adobe CCXProcess", pub: "Adobe Inc.", where: "Registry · Run", sig: "ok", secs: 0.5, on: false, delay: 0,
+      path: "C:\\Program Files (x86)\\Adobe\\Adobe Creative Cloud Experience\\CCXProcess.exe", hue: "#eb1000" },
+    { id: "avid", name: "Avid Link", pub: "Avid Technology, Inc", where: "Startup folder (all users)", sig: "ok", secs: 0.8, on: false, delay: 0,
+      path: "C:\\Program Files\\Avid\\Avid Link\\AvidLink.exe", hue: "#7c3aed" },
+    { id: "slate", name: "com.slatedigital.analytics", pub: "Unknown publisher", where: "Registry · Run", sig: "none", secs: 0.2, on: false, delay: 0,
+      path: "C:\\Program Files\\Slate Digital\\Slate Digital Connect\\analytics.exe", hue: "#64748b" },
+    { id: "digi", name: "DigidesignMMERefresh", pub: "Avid Technology, Inc.", where: "Registry · Run", sig: "none", secs: 0.1, on: false, delay: 0,
+      path: "C:\\Windows\\SysWOW64\\DigidesignMMERefresh.exe", hue: "#475569" },
+    { id: "logi", name: "Logi Options+", pub: "Logitech Inc", where: "Registry · Run", sig: "ok", secs: 0.6, on: false, delay: 0,
+      path: "C:\\Program Files\\LogiOptionsPlus\\logioptionsplus_agent.exe", hue: "#00b8fc" },
+  ];
+  const MAX = 8;                                  // the gauge's full scale, seconds
+  const level = s => s >= 1.0 ? "High" : s >= 0.45 ? "Medium" : "Low";
+  const lvlColor = { High: "var(--bad)", Medium: "var(--warn)", Low: "var(--good)" };
+  const DELAYS = [[0, "When I sign in"], [60, "1 minute later"], [120, "2 minutes later"], [300, "5 minutes later"]];
+  const delayText = d => d >= 60 ? `+${d / 60} min` : "";
+
+  // committed (what Windows does now) and draft (what Apply would set)
+  const done = Object.fromEntries(APPS.map(a => [a.id, { on: a.on, delay: a.delay }]));
+  const draft = structuredClone(done);
+  let filter = "all", query = "";
+
+  const $ = id => document.getElementById(id);
+  const load = st => APPS.reduce((t, a) => t + (st[a.id].on && !st[a.id].delay ? a.secs : 0), 0);
+  const changed = id => done[id].on !== draft[id].on || done[id].delay !== draft[id].delay;
+  const changes = () => APPS.filter(a => changed(a.id));
+  const groupOf = a => a.sig === "bad" ? "risk" : !done[a.id].on ? "off" : done[a.id].delay ? "late" : "on";
+
+  // ---- the gauge ----------------------------------------------------------------------------
+  const G = { cx: 95, cy: 92, r: 72, a0: 135, sweep: 270 };
+  const pt = deg => { const t = deg * Math.PI / 180; return [G.cx + G.r * Math.cos(t), G.cy + G.r * Math.sin(t)]; };
+  const arc = (v0, v1) => {
+    const d0 = G.a0 + G.sweep * Math.min(1, v0 / MAX), d1 = G.a0 + G.sweep * Math.min(1, v1 / MAX);
+    if (d1 - d0 < 0.5) return "";
+    const [x0, y0] = pt(d0), [x1, y1] = pt(d1);
+    return `M${x0.toFixed(2)} ${y0.toFixed(2)} A${G.r} ${G.r} 0 ${d1 - d0 > 180 ? 1 : 0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+  };
+  const loadLevel = s => s >= 4 ? ["Heavy", "var(--bad)"] : s >= 2 ? ["Medium", "var(--warn)"] : ["Light", "var(--good)"];
+  let shown = 0, anim = null;
+  function drawGauge(value, target, was) {     // value: the animated reading; target: after Apply
+    const svg = $("gauge");
+    const [, col] = loadLevel(target);
+    const lo = Math.min(target, was), hi = Math.max(target, was);
+    const ticks = Array.from({ length: 9 }, (_, k) => {
+      const t = (G.a0 + G.sweep * k / 8) * Math.PI / 180;
+      const r0 = G.r + 13, r1 = G.r + (k % 4 === 0 ? 19 : 16);
+      return `<line x1="${G.cx + r0 * Math.cos(t)}" y1="${G.cy + r0 * Math.sin(t)}" x2="${G.cx + r1 * Math.cos(t)}" y2="${G.cy + r1 * Math.sin(t)}" stroke="var(--border)" stroke-width="2" stroke-linecap="round"/>`;
+    }).join("");
+    svg.innerHTML = `${ticks}
+      <path d="${arc(0, MAX)}" fill="none" stroke="var(--surface2)" stroke-width="14" stroke-linecap="round"/>
+      ${hi - lo > 0.05 ? `<path d="${arc(lo, hi)}" fill="none" stroke="${target < was ? "var(--good)" : "var(--warn)"}" stroke-opacity=".35" stroke-width="14" stroke-dasharray="3 4"/>` : ""}
+      <path d="${arc(0, value)}" fill="none" stroke="${col}" stroke-width="14" stroke-linecap="round"/>`;
+  }
+  function animateGauge(to, was) {
+    cancelAnimationFrame(anim);
+    const from = shown, t0 = performance.now();
+    const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const step = now => {
+      const k = reduce ? 1 : Math.min(1, (now - t0) / 650);
+      const e = 1 - Math.pow(1 - k, 3);
+      shown = from + (to - from) * e;
+      drawGauge(shown, to, was);
+      $("num").innerHTML = `${shown.toFixed(1)}<small>s</small>`;
+      if (k < 1) anim = requestAnimationFrame(step);
+    };
+    anim = requestAnimationFrame(step);
+  }
+
+  // ---- summary ------------------------------------------------------------------------------
+  function summary() {
+    const now = load(done), next = load(draft);
+    const [name, col] = loadLevel(now);
+    $("verdict").innerHTML = `Your sign-in load is <em style="color:${col}">${name.toLowerCase()}</em>`;
+    const on = APPS.filter(a => done[a.id].on && !done[a.id].delay);
+    const top = [...on].sort((a, b) => b.secs - a.secs)[0];
+    $("explain").textContent = `${on.length} apps start the moment you sign in and add ${now.toFixed(1)} s before Windows is ready.` +
+      (top ? ` ${top.name} is the slowest at ${top.secs.toFixed(1)} s.` : "");
+    const n = k => APPS.filter(a => groupOf(a) === k).length;
+    $("stats").innerHTML = [
+      ["Start at sign-in", on.length, "var(--accent)"],
+      ["Delayed", APPS.filter(a => done[a.id].on && done[a.id].delay).length, "#c084fc"],
+      ["Off", APPS.filter(a => !done[a.id].on).length, "var(--muted)"], ["Needs a look", n("risk"), "var(--bad)"],
+    ].map(([l, v, c]) => `<span class="stat"><i style="background:${c}"></i>${v} ${l}</span>`).join("");
+    const after = $("after");
+    if (Math.abs(next - now) > 0.05) {
+      const d = next - now;
+      after.hidden = false;
+      after.classList.toggle("worse", d > 0);
+      after.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>After Apply: ${next.toFixed(1)} s (${d < 0 ? "−" : "+"}${Math.abs(d).toFixed(1)} s)`;
+    } else after.hidden = true;
+    animateGauge(next, now);
+  }
+
+  // ---- filters ------------------------------------------------------------------------------
+  const FILTERS = [
+    ["all", "All", () => true], ["on", "On", a => draft[a.id].on], ["off", "Off", a => !draft[a.id].on],
+    ["late", "Delayed", a => draft[a.id].on && draft[a.id].delay], ["risk", "Needs a look", a => a.sig === "bad"],
+    ["high", "High impact", a => level(a.secs) === "High"],
+  ];
+  function pills() {
+    $("pills").innerHTML = FILTERS.map(([k, l, f]) =>
+      `<button type="button" class="pill${k === "risk" ? " alert" : ""}" data-f="${k}" aria-pressed="${filter === k}">${l} <span>${APPS.filter(f).length}</span></button>`).join("");
+  }
+  $("pills").addEventListener("click", e => {
+    const b = e.target.closest(".pill"); if (!b) return;
+    filter = b.dataset.f; pills(); list();
+  });
+  $("q").addEventListener("input", e => { query = e.target.value.trim().toLowerCase(); list(); });
+
+  // ---- the cards ----------------------------------------------------------------------------
+  const SIG = {
+    ok: `<span class="chip ok"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l8 3v6c0 5-3.5 9-8 11-4.5-2-8-6-8-11V5z"/></svg>Verified</span>`,
+    none: `<span class="chip no">Not signed</span>`,
+    bad: `<span class="chip bad"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L1 21h22zM11 9h2v6h-2zm0 8h2v2h-2z"/></svg>Bad signature</span>`,
+  };
+  const GROUPS = [
+    ["risk", "Needs a look", "The file's signature doesn't match its publisher. Keep it off unless you trust it."],
+    ["on", "Starts at sign-in", "These slow down the moment you sign in."],
+    ["late", "Delayed", "These start a little after you sign in, so they don't slow it down."],
+    ["off", "Off", "These don't start with Windows."],
+  ];
+  function card(a) {
+    const st = draft[a.id], lv = level(a.secs), pct = Math.min(100, a.secs / 2 * 100);
+    return `<div class="app${st.on ? "" : " off"}${a.sig === "bad" ? " risk" : ""}${changed(a.id) ? " changed" : ""}" data-id="${a.id}" tabindex="0">
+      <div class="ico" style="background:${a.hue}">${a.name[0].toUpperCase()}</div>
+      <div class="meta"><div class="name">${a.name} ${SIG[a.sig]}${st.on && st.delay ? `<span class="chip delay">${delayText(st.delay)}</span>` : ""}${changed(a.id) ? `<span class="chip chg">Changed</span>` : ""}</div>
+        <div class="sub">${a.pub} · ${a.where}</div></div>
+      <div class="impact"><span class="lvl ${lv}">${lv}</span><span class="bar"><i style="width:${pct}%;background:${lvlColor[lv]}"></i></span><span class="secs">${a.secs.toFixed(1)} s</span></div>
+      <div class="acts">
+        <button type="button" class="icon-btn" data-act="delay"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2" stroke-linecap="round"/></svg>Delay</button>
+        <button type="button" class="icon-btn" data-act="open" title="Open file location"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M3 6h7l2 2h9v11H3z"/></svg></button>
+      </div>
+      <button type="button" class="switch${st.delay ? " late" : ""}" role="switch" aria-checked="${st.on}" aria-label="Start ${a.name} with Windows"></button>
+    </div>`;
+  }
+  function list() {
+    const f = FILTERS.find(x => x[0] === filter)[2];
+    const vis = APPS.filter(a => f(a) && (!query || (a.name + " " + a.pub).toLowerCase().includes(query)));
+    const html = GROUPS.map(([k, title, hint]) => {
+      const items = vis.filter(a => groupOf(a) === k).sort((a, b) => b.secs - a.secs);
+      if (!items.length) return "";
+      return `<section class="group${k === "risk" ? " risk-group" : ""}"><h3>${title} <span class="count">${items.length}</span> <span class="hint">${hint}</span></h3>
+        <div class="cards">${items.map(card).join("")}</div></section>`;
+    }).join("");
+    $("list").innerHTML = html || `<div class="empty">No apps match. Clear the search or pick another filter.</div>`;
+  }
+
+  // ---- interaction --------------------------------------------------------------------------
+  function refresh() {
+    list(); pills(); summary();
+    const ch = changes();
+    const saved = load(done) - load(draft);
+    $("ptxt").innerHTML = ch.length ? `${ch.length} change${ch.length > 1 ? "s" : ""} <span>· ${saved >= 0 ? "sign-in " + saved.toFixed(1) + " s faster" : "sign-in " + (-saved).toFixed(1) + " s slower"}</span>` : "";
+    $("pending").classList.toggle("show", ch.length > 0);
+    if ($("drawer").classList.contains("show")) drawer($("drawer").dataset.id);
+  }
+  let menu = null;
+  function closeMenu() { if (menu) { menu.remove(); menu = null; } }
+  function delayMenu(btn, id) {
+    closeMenu();
+    const r = btn.getBoundingClientRect(), m = $("main").getBoundingClientRect();
+    menu = document.createElement("div");
+    menu.className = "menu";
+    menu.innerHTML = DELAYS.map(([s, l]) => `<button type="button" data-s="${s}">${l}${draft[id].delay === s && draft[id].on ? "<small>current</small>" : ""}</button>`).join("");
+    menu.style.top = (r.bottom - m.top + 6) + "px";
+    menu.style.left = Math.max(8, Math.min(r.left - m.left, m.width - 216)) + "px";
+    menu.addEventListener("click", e => {
+      const b = e.target.closest("button"); if (!b) return;
+      draft[id] = { on: true, delay: +b.dataset.s }; closeMenu(); refresh();
+    });
+    $("main").appendChild(menu);
+  }
+  $("list").addEventListener("click", e => {
+    const el = e.target.closest(".app"); if (!el) return;
+    const id = el.dataset.id;
+    if (e.target.closest(".switch")) { draft[id].on = !draft[id].on; if (!draft[id].on) draft[id].delay = 0; refresh(); return; }
+    const act = e.target.closest("[data-act]");
+    if (act?.dataset.act === "delay") { e.stopPropagation(); delayMenu(act, id); return; }
+    if (act?.dataset.act === "open") { toast("Opened the file's folder", APPS.find(a => a.id === id).path.replace(/\\[^\\]+$/, ""), false); return; }
+    drawer(id);
+  });
+  $("list").addEventListener("keydown", e => {
+    const el = e.target.classList?.contains("app") ? e.target : null;
+    if (el && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); drawer(el.dataset.id); }
+  });
+  document.addEventListener("click", e => { if (menu && !e.target.closest(".menu")) closeMenu(); });
+
+  function drawer(id) {
+    const a = APPS.find(x => x.id === id), st = draft[id], d = $("drawer");
+    d.dataset.id = id;
+    const why = a.sig === "bad"
+      ? `<div class="why risk"><b>Needs a look.</b> This file says it's from ${a.pub}, but its digital signature doesn't match. It may be damaged or replaced. Keep it off unless you know what it is.</div>`
+      : `<div class="why">${a.name} adds about <b>${a.secs.toFixed(1)} s</b> when it starts at sign-in. ${level(a.secs) === "Low" ? "That's light, so it's fine to keep on." : "If you don't need it right away, delay it: it starts later and your sign-in stays quick."}</div>`;
+    d.innerHTML = `<div class="top"><div class="ico" style="background:${a.hue}">${a.name[0]}</div>
+        <div style="min-width:0"><h4>${a.name}</h4><div class="sub">${a.pub}</div></div>
+        <button type="button" class="close" id="dclose" aria-label="Close">✕</button></div>
+      ${why}
+      <dl><dt>Starts</dt><dd>${!st.on ? "Off" : st.delay ? `${st.delay / 60} min after sign-in` : "When you sign in"}</dd>
+        <dt>Impact</dt><dd>${level(a.secs)} · ${a.secs.toFixed(1)} s measured</dd>
+        <dt>Signature</dt><dd>${a.sig === "ok" ? "Verified" : a.sig === "bad" ? "Doesn't match" : "Not signed"}</dd>
+        <dt>Started from</dt><dd>${a.where}</dd><dt>File</dt><dd>${a.path}</dd></dl>
+      <div class="row">
+        <button type="button" class="go" id="dtoggle">${st.on ? "Turn off" : "Turn on"}</button>
+        ${st.on && !st.delay ? `<button type="button" class="ghost" id="ddelay">Delay 2 min</button>` : ""}
+        <button type="button" class="ghost" id="dopen">Open location</button></div>`;
+    $("scrim").classList.add("show"); d.classList.add("show");
+    $("dclose").onclick = closeDrawer;
+    $("dtoggle").onclick = () => { draft[id].on = !draft[id].on; if (!draft[id].on) draft[id].delay = 0; refresh(); };
+    if ($("ddelay")) $("ddelay").onclick = () => { draft[id].delay = 120; refresh(); };
+    $("dopen").onclick = () => toast("Opened the file's folder", a.path.replace(/\\[^\\]+$/, ""), false);
+  }
+  function closeDrawer() { $("drawer").classList.remove("show"); $("scrim").classList.remove("show"); }
+  $("scrim").onclick = closeDrawer;
+  document.addEventListener("keydown", e => { if (e.key === "Escape") { closeDrawer(); closeMenu(); } });
+
+  let tt = null;
+  function toast(title, text, rocket = true) {
+    const t = $("toast");
+    t.innerHTML = `${rocket ? `<div class="rk"><svg width="26" height="34" viewBox="0 0 26 34"><path d="M13 1c5 4 7 10 6 18H7C6 11 8 5 13 1z" fill="#f5f3ff"/><circle cx="13" cy="12" r="3" fill="#60a5fa"/><path d="M7 15l-5 7 5-1zM19 15l5 7-5-1z" fill="#f43f5e"/><path d="M9 21h8l-4 11z" fill="#fb923c"/><path d="M11 21h4l-2 7z" fill="#fde68a"/></svg></div>` : ""}
+      <div><b>${title}</b><span>${text}</span></div>`;
+    t.classList.remove("show"); void t.offsetWidth; t.classList.add("show");
+    clearTimeout(tt); tt = setTimeout(() => t.classList.remove("show"), 3600);
+  }
+  $("undo").onclick = () => { for (const a of APPS) draft[a.id] = { ...done[a.id] }; refresh(); };
+  $("apply").onclick = () => {
+    const before = load(done), ch = changes();
+    const off = ch.filter(a => done[a.id].on && (!draft[a.id].on || draft[a.id].delay)).length;
+    for (const a of APPS) done[a.id] = { ...draft[a.id] };
+    refresh();
+    const after = load(done);
+    toast(off ? `${off} app${off > 1 ? "s" : ""} won't slow your sign-in any more` : "Changes applied",
+      `Sign-in load ${after.toFixed(1)} s, was ${before.toFixed(1)} s`);
+  };
+  $("rescan").onclick = () => toast("Scanned again", `${APPS.length} startup apps found`, false);
+
+  pills(); list(); summary();
+})();
+</script>

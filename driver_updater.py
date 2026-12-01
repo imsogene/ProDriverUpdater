@@ -3769,7 +3769,7 @@ class AAPainter:
         _argb), so nothing gets swapped on the way."""
         if key in cls._sprites:
             return cls._sprites[key]
-        hit = None
+        hit: "list | None" = None
         try:
             dec = png_rgba_decode(base64.b64decode(sprite_png(key)))
             if dec:
@@ -8827,123 +8827,1001 @@ class ProgramsTab(ttk.Frame):
         self.start_check()
 
 
-class StartupTab(ttk.Frame):
-    """Startup apps: verify each one (file present, publisher, signature) and
-    choose which ones run when you sign in. Changes are staged, then applied."""
+STARTUP_GROUPS = (
+    ("risk", "Needs a look", "Its file or signature couldn't be confirmed. Keep it off unless you recognise it."),
+    ("on", "Starts at sign-in", "These run the moment you sign in."),
+    ("late", "Delayed", "These start a little after you sign in, so they don't slow it down."),
+    ("off", "Off", "These don't start with Windows."),
+)
+STARTUP_FILTERS = (("all", "All"), ("on", "On"), ("off", "Off"), ("late", "Delayed"),
+                   ("risk", "Needs a look"), ("high", "High impact"))
+STARTUP_GO = ("#ff6f5e", "#ffa45f")                    # the orange of the app's main buttons
 
-    COLS = [("sel", "On", 40, "center"), ("name", "Name", 200, "w"), ("publisher", "Publisher", 160, "w"),
-            ("state", "Status", 100, "w"), ("impact", "Impact", 90, "w"), ("verified", "Verified", 120, "w"),
-            ("source", "Starts from", 150, "w")]
+
+def fade_line(cv, x0, x1, y, col, bg, n=14, edge=0.22):
+    """A 1 px line that fades in from bg at its left end and out again at its right end."""
+    for k in range(n):
+        t0, t1 = k / n, (k + 1) / n
+        mid = (t0 + t1) / 2
+        a = max(0.0, min(1.0, mid / edge, (1 - mid) / edge))
+        cv.create_line(x0 + (x1 - x0) * t0, y, x0 + (x1 - x0) * t1, y, fill=blend(bg, col, a), width=1)
+
+
+def draw_switch(cv, x0, cy, w, h, on, c, bg, late=False, dim=False):
+    """An on/off switch (pill and knob) whose left edge is at x0."""
+    r = h / 2
+    if on:
+        fill = blend(c["accent"], "#c084fc", 0.45) if late else c["accent"]
+        round_rect(cv, x0, cy - r, x0 + w, cy + r, r, fill=blend(bg, fill, 0.45 if dim else 1.0), outline="")
+    else:
+        round_rect(cv, x0, cy - r, x0 + w, cy + r, r, fill=blend(bg, c["muted"], 0.18),
+                   outline=blend(bg, c["muted"], 0.45), width=1)
+    k = r - max(2.0, h * 0.14)
+    kx = x0 + w - r if on else x0 + r
+    cv.create_oval(kx - k, cy - k, kx + k, cy + k, fill="#ffffff" if not dim else blend(bg, "#ffffff", 0.7), outline="")
+
+
+class StartupSummary(tk.Canvas):
+    """Top of the Startup Apps page: a gauge of how much starts at sign-in (measured seconds
+    of processor time when Windows has measured it, else the number of apps), a verdict, the
+    counts, and what Apply would change. The gauge's needle glides between values."""
+
+    def __init__(self, parent, tab):
+        super().__init__(parent, highlightthickness=0, bd=0, height=tab.app.px(150))
+        self.tab, self.px = tab, tab.app.px
+        self._aa_p = None
+        self.shown, self._job = 0.0, None
+        self.f_head = tkfont.Font(root=self, family=HEAD, size=15, weight="bold")
+        self.f_num = tkfont.Font(root=self, family=HEAD, size=24, weight="bold")
+        self.f_txt = tkfont.Font(root=self, family=FONT, size=10)
+        self.f_pill = tkfont.Font(root=self, family=FONT, size=9, weight="bold")
+        self.bind("<Configure>", lambda _e: self.redraw())
+
+    def update_values(self):
+        """New figures: glide the gauge there (or jump, with animations off)."""
+        target = self.tab.sign_in_load(True)[0]
+        if not windows_animations_on():
+            self.shown = target
+            self.redraw()
+            return
+        if self._job is None:
+            self._t_last = time.perf_counter()
+            self._job = self.after(1, self._glide)
+
+    def _glide(self):
+        self._job = None
+        target = self.tab.sign_in_load(True)[0]
+        now = time.perf_counter()
+        dt, self._t_last = min(0.05, now - self._t_last), now
+        self.shown += (target - self.shown) * min(1.0, dt * 9)
+        if abs(target - self.shown) < 0.01:
+            self.shown = target
+        self.redraw()
+        if self.shown != target:
+            self._job = self.after(16, self._glide)
+
+    @staticmethod
+    def level(value, unit):
+        lo, hi = (2.0, 4.0) if unit == "s" else (5, 9)
+        return "heavy" if value >= hi else "medium" if value >= lo else "light"
+
+    @aa_drawn
+    def redraw(self):
+        c = getattr(self.tab.app, "c", None)
+        p = self._aa_p
+        if not c or p is None:
+            return
+        px, tab = self.px, self.tab
+        self.delete("all")
+        bg, surf = c["bg"], c["surface"]
+        self.configure(bg=bg)
+        W, H = self.winfo_width(), self.winfo_height()
+        if W < 100:
+            return
+        round_rect(self, px(1), px(1), W - px(2), H - px(2), px(18), fill=surf, outline=c["border"])
+        cols = {"light": c["good"], "medium": c["warn"], "heavy": c["bad"]}
+        # the gauge: 270 degrees, open at the bottom
+        R, wd = px(48), px(11)
+        gx, gy = px(24) + R + wd, H / 2 + px(4)
+        box = (gx - R, gy - R, gx + R, gy + R)
+        if not tab.scanned:
+            p.arc(*box, 225, -270, blend(surf, c["muted"], 0.16), wd)
+            self.create_text(gx, gy - px(4), text="–", font=self.f_num, fill=c["muted"])
+            tx = gx + R + wd + px(30)
+            self.create_text(tx, H / 2 - px(16), text="Not scanned yet", anchor="w", font=self.f_head, fill=c["text"])
+            self.create_text(tx, H / 2 + px(14), anchor="w", font=self.f_txt, fill=c["muted"], width=W - tx - px(24),
+                             text="Scan to see which apps start when you sign in to Windows, and how much they slow it down.")
+            return
+        now_v, unit, measured = tab.sign_in_load(False)
+        next_v = tab.sign_in_load(True)[0]
+        top = float(max(8 if unit == "s" else 12, math.ceil(max(now_v, next_v))))
+        lvl = self.level(next_v, unit)
+        for k in range(9):                                       # ticks round the outside
+            a = math.radians(225 - 270 * k / 8)
+            r0, r1 = R + wd / 2 + px(5), R + wd / 2 + px(9 if k % 4 == 0 else 7)
+            self.create_line(gx + r0 * math.cos(a), gy - r0 * math.sin(a), gx + r1 * math.cos(a), gy - r1 * math.sin(a),
+                             fill=blend(surf, c["muted"], 0.45), width=max(1, px(1.5)))
+        p.arc(*box, 225, -270, blend(surf, c["muted"], 0.14), wd)
+        lo, hi = sorted((now_v, next_v))
+        if hi - lo > 0.01:                                       # what Apply takes off (or adds)
+            p.arc(*box, 225 - 270 * lo / top, -270 * (hi - lo) / top,
+                  blend(surf, c["good"] if next_v < now_v else c["warn"], 0.35), wd, cap="butt")
+        if self.shown > 0.005:
+            p.arc(*box, 225, -270 * min(1.0, self.shown / top), cols[lvl], wd)
+        num = f"{self.shown:.1f}" if unit == "s" else f"{int(round(self.shown))}"
+        self.create_text(gx, gy - px(8), text=num, font=self.f_num, fill=c["text"])
+        self.create_text(gx, gy + px(18), text="SECONDS" if unit == "s" else "APPS", font=(FONT, 8, "bold"),
+                         fill=c["muted"])
+        self.create_text(gx - R * 0.72, gy + R * 0.95, text="0", font=(FONT, 8), fill=c["muted"])
+        self.create_text(gx + R * 0.72, gy + R * 0.95, text=f"{top:.0f}", font=(FONT, 8), fill=c["muted"])
+        # the verdict and the figures
+        tx = gx + R + wd + px(30)
+        tw = W - tx - px(24)
+        y = px(26)
+        head = "Your sign-in load is "
+        self.create_text(tx, y, text=head, anchor="w", font=self.f_head, fill=c["text"])
+        self.create_text(tx + self.f_head.measure(head), y, text=self.level(now_v, unit), anchor="w",
+                         font=self.f_head, fill=cols[self.level(now_v, unit)])
+        starters = tab.starters(False)
+        n = len(starters)
+        if measured:
+            busiest = max((e for e in starters if e.get("impact")), key=lambda e: e["impact"]["cpu"], default=None)
+            text = (f"{n} app{'s' if n != 1 else ''} start the moment you sign in and use {now_v:.1f} s of "
+                    f"processor time." + (f" {busiest['name']} is the busiest at {busiest['impact']['cpu']:.1f} s."
+                                          if busiest else ""))
+        else:
+            text = (f"{n} app{'s' if n != 1 else ''} start the moment you sign in. "
+                    + ("Run PRO Driver Updater as administrator to measure how long each one takes."
+                       if tab.impact_info == "admin" else
+                       "Windows measures how long each one takes after the next restart."))
+        t = self.create_text(tx, y + px(18), text=text, anchor="nw", font=self.f_txt, fill=c["muted"], width=tw)
+        bb = self.bbox(t)
+        y = (bb[3] if bb else y + px(40)) + px(12)
+        ents = tab.entries.values()
+        stats = [(f"{n} at sign-in", c["accent"]),
+                 (f"{sum(1 for e in ents if e['enabled'] and e.get('delay'))} delayed", "#c084fc"),
+                 (f"{sum(1 for e in ents if not e['enabled'])} off", c["muted"])]
+        risk = sum(1 for e in ents if e["verify_kind"] == "bad")
+        if risk:
+            stats.append((f"{risk} need{'s' if risk == 1 else ''} a look", c["bad"]))
+        x, ph = tx, px(24)
+        for label, col in stats:
+            w = self.f_pill.measure(label) + px(30)
+            if x + w > W - px(16):
+                break
+            round_rect(self, x, y, x + w, y + ph, ph / 2, fill=blend(surf, c["muted"], 0.12), outline="")
+            self.create_oval(x + px(10), y + ph / 2 - px(3.5), x + px(17), y + ph / 2 + px(3.5), fill=col, outline="")
+            self.create_text(x + px(22), y + ph / 2, text=label, anchor="w", font=self.f_pill, fill=c["text"])
+            x += w + px(6)
+        y += ph + px(12)
+        if abs(next_v - now_v) > 0.01:
+            d = next_v - now_v
+            amount = f"{abs(d):.1f} s" if unit == "s" else f"{int(abs(d))} app{'s' if abs(d) != 1 else ''}"
+            now_s = (f"{next_v:.1f} s" if unit == "s" else
+                     f"{int(next_v)} app{'s' if int(next_v) != 1 else ''}")
+            self.create_text(tx, y, anchor="w", font=(FONT, 10, "bold"), fill=c["good"] if d < 0 else c["warn"],
+                             text=f"→  After Apply: {now_s} ({'−' if d < 0 else '+'}{amount})")
+        elif measured:
+            self.create_text(tx, y, anchor="w", font=(FONT, 9), fill=c["muted"], text=tab._impact_note().capitalize())
+
+
+class StartupFilters(tk.Canvas):
+    """The filter pills above the list: All, On, Off, Delayed, Needs a look, High impact."""
+
+    def __init__(self, parent, tab):
+        super().__init__(parent, highlightthickness=0, bd=0, height=tab.app.px(34))
+        self.tab, self.px = tab, tab.app.px
+        self.hover, self._hits = None, []
+        self.font = tkfont.Font(root=self, family=FONT, size=9, weight="bold")
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+
+    def _at(self, x):
+        return next((k for k, x0, x1 in self._hits if x0 <= x <= x1), None)
+
+    def _set_hover(self, k):
+        if k != self.hover:
+            self.hover = k
+            self.configure(cursor="hand2" if k else "")
+            self.redraw()
+
+    def _motion(self, e):
+        self._set_hover(self._at(e.x))
+
+    def _click(self, e):
+        k = self._at(e.x)
+        if k and self.tab.enabled:
+            self.tab.set_filter(k)
+
+    @aa_drawn
+    def redraw(self):
+        c = getattr(self.tab.app, "c", None)
+        if not c:
+            return
+        px, tab = self.px, self.tab
+        self.delete("all")
+        bg = c["bg"]
+        self.configure(bg=bg)
+        H = self.winfo_height()
+        x, h, self._hits = px(1), px(28), []
+        y0 = (H - h) / 2
+        for k, label in STARTUP_FILTERS:
+            n = tab.filter_count(k)
+            count = str(n) if tab.scanned else ""
+            w = self.font.measure(label) + (self.font.measure(count) + px(6) if count else 0) + px(24)
+            on = tab.filter == k
+            alert = k == "risk" and n > 0
+            if on:
+                round_rect(self, x, y0, x + w, y0 + h, h / 2, fill=c["accent"], outline="")
+            else:
+                round_rect(self, x, y0, x + w, y0 + h, h / 2, fill=c["surface"],
+                           outline=c["accent"] if self.hover == k else c["border"], width=max(1, px(1.3)))
+            fg = "#ffffff" if on else (c["bad"] if alert else c["text"])
+            self.create_text(x + px(12), y0 + h / 2, text=label, anchor="w", font=self.font, fill=fg)
+            if count:
+                self.create_text(x + w - px(12), y0 + h / 2, text=count, anchor="e", font=self.font,
+                                 fill=blend(c["accent"], "#ffffff", 0.75) if on else c["muted"])
+            self._hits.append((k, x, x + w))
+            x += w + px(6)
+
+
+class StartupList(DragScrollbar, tk.Canvas):
+    """The startup apps, in one panel per group (needs a look, at sign-in, delayed, off), with
+    rows split by lines that fade out at both ends. Each row: the app's icon, name, signature
+    and delay chips, publisher and where it starts from, its measured impact, and a switch.
+    Pointing at a row shows Delay and Open location; clicking it opens its details."""
+
+    ROW, HEAD = "app", "head"
+
+    def __init__(self, parent, tab):
+        super().__init__(parent, highlightthickness=0, bd=0)
+        self.tab, self.px = tab, tab.app.px
+        self.offset, self.hover = 0, None
+        self.rows, self.boxes, self.total_h, self._hits = [], {}, 0, []
+        self._aa_p = None
+        self._imgs = {}
+        self.f_name = tkfont.Font(root=self, family=FONT, size=10, weight="bold")
+        self.f_sub = tkfont.Font(root=self, family=FONT, size=9)
+        self.f_chip = tkfont.Font(root=self, family=FONT, size=8, weight="bold")
+        self._sb_init()
+        self.bind("<Configure>", lambda _e: self.rebuild())
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+
+    # ---- model -> rows ---------------------------------------------------------------
+    def rebuild(self):
+        px, tab = self.px, self.tab
+        vis = tab.visible()
+        rows, boxes, y = [], {}, px(4)
+        for key, title, hint in STARTUP_GROUPS:
+            items = sorted((e for e in vis if tab.group_of(e) == key),
+                           key=lambda e: (-tab._impact_score(e), e["name"].lower()))
+            if not items:
+                continue
+            rows.append({"t": self.HEAD, "key": key, "title": title, "hint": hint, "count": len(items),
+                         "y": y, "h": px(26)})
+            y += px(30)
+            start = y
+            for e in items:
+                rows.append({"t": self.ROW, "e": e, "y": y + px(3), "h": px(46), "box": key})
+                y += px(46)
+            boxes[key] = (start, y + px(6))
+            y += px(6) + px(18)
+        self.rows, self.boxes = rows, boxes
+        self.total_h = y + px(64)                     # room for the pending-changes bar
+        self.offset = max(0, min(self.offset, self.total_h - self.winfo_height()))
+        self.redraw()
+
+    def _content_h(self):
+        return self.total_h
+
+    # ---- input ---------------------------------------------------------------------------
+    def _wheel(self, e):
+        H = self.winfo_height()
+        self.offset = max(0, min(max(0, self.total_h - H), self.offset - (e.delta / 120) * self.px(46) * 2))
+        self._motion(e)
+        self.redraw()
+
+    def _row_at(self, y):
+        y += self.offset
+        for i, r in enumerate(self.rows):
+            if r["t"] == self.ROW and r["y"] <= y < r["y"] + r["h"]:
+                return i
+        return None
+
+    def _hit(self, x, y):
+        return next((k for k, i, x0, y0, x1, y1 in self._hits if x0 <= x <= x1 and y0 <= y <= y1), None)
+
+    def _set_hover(self, i):
+        if i != self.hover:
+            self.hover = i
+            self.configure(cursor="hand2" if i is not None else "")
+            self.redraw()
+
+    def _motion(self, e):
+        if self._sb_drag is not None:
+            return
+        self._set_hover(None if self._sb_set_hover(e.x) else self._row_at(e.y))
+
+    def _click(self, e):
+        if self._sb_press(e):
+            return
+        i = self._row_at(e.y)
+        if i is None or not self.tab.enabled:
+            return
+        ent = self.rows[i]["e"]
+        what = self._hit(e.x, e.y)
+        if what == "switch":
+            self.tab.toggle(ent["id"])
+        elif what == "delay":
+            self.tab.delay_menu(ent, e.x_root, e.y_root)
+        elif what == "open":
+            self.tab.open_location(ent)
+        else:
+            self.tab.show_details(ent)
+
+    # ---- drawing -------------------------------------------------------------------------
+    def _icon(self, e, x, cy, s, bg):
+        rgba = self.tab.icons.get(e["id"])
+        if rgba:
+            key = (e["id"], bg)
+            img = self._imgs.get(key)
+            if img is None:
+                img = self._imgs[key] = rgba_to_photo(self, rgba, self.tab.icon_px, bg)
+            self.create_image(x, cy, image=img, anchor="w")
+            return
+        col = _TILE_COLOURS[sum(map(ord, e["name"])) % len(_TILE_COLOURS)]
+        round_rect(self, x, cy - s / 2, x + s, cy + s / 2, s * 0.26, fill=col, outline="")
+        first = next((ch for ch in e["name"] if ch.isalnum()), "?")
+        self.create_text(x + s / 2, cy, text=first.upper(), fill="#ffffff", font=(HEAD, 10, "bold"))
+
+    def _chip(self, x, cy, text, fg, fill):
+        w = self.f_chip.measure(text) + self.px(12)
+        h = self.px(16)
+        round_rect(self, x, cy - h / 2, x + w, cy + h / 2, h / 2, fill=fill, outline="")
+        self.create_text(x + w / 2, cy, text=text, font=self.f_chip, fill=fg)
+        return x + w + self.px(5)
+
+    @aa_drawn
+    def redraw(self):
+        c = getattr(self.tab.app, "c", None)
+        if not c:
+            return
+        px, tab = self.px, self.tab
+        self.delete("all")
+        bg, surf = c["bg"], c["surface"]
+        self.configure(bg=bg)
+        W, H = self.winfo_width(), self.winfo_height()
+        self._hits = []
+        if W < 120:
+            return
+        if not self.rows:
+            msg = ("Reading startup apps and checking their signatures…" if tab.scanning else
+                   "No startup apps match. Clear the search or pick another filter." if tab.entries else
+                   "No startup apps found." if tab.scanned else
+                   "Press Scan startup apps to see what runs when you sign in.")
+            self.create_text(W / 2, px(70), text=msg, fill=c["muted"], font=(FONT, 10), width=W - px(60),
+                             justify="center")
+            return
+        off = self.offset
+        bx0, bx1 = px(2), W - px(14)
+        line = c["border"]
+        for key, (y0, y1) in self.boxes.items():
+            if y1 - off < 0 or y0 - off > H:
+                continue
+            edge = blend(c["border"], c["bad"], 0.5) if key == "risk" else c["border"]
+            round_rect(self, bx0, y0 - off, bx1, y1 - off, px(14), fill=surf, outline=edge)
+        narrow = W < px(700)
+        sw_w, sw_h = px(38), px(21)
+        acts_w = px(112)
+        imp_w = px(54) + (0 if narrow else px(72)) + px(44)
+        prev = None
+        for i, r in enumerate(self.rows):
+            y0 = r["y"] - off
+            if y0 > H or y0 + r["h"] < 0:
+                prev = r
+                continue
+            cy = y0 + r["h"] / 2
+            if r["t"] == self.HEAD:
+                t = self.create_text(bx0 + px(4), cy, text=r["title"].upper(), anchor="w", font=(FONT, 8, "bold"),
+                                     fill=c["bad"] if r["key"] == "risk" else c["muted"])
+                bb = self.bbox(t)
+                x = (bb[2] if bb else bx0 + px(80)) + px(8)
+                cw = self.f_chip.measure(str(r["count"])) + px(12)
+                round_rect(self, x, cy - px(8), x + cw, cy + px(8), px(8), fill=blend(bg, c["muted"], 0.16), outline="")
+                self.create_text(x + cw / 2, cy, text=str(r["count"]), font=self.f_chip, fill=c["text"])
+                if not narrow:
+                    self.create_text(x + cw + px(10), cy, text=r["hint"], anchor="w", font=(FONT, 9), fill=c["muted"])
+                prev = r
+                continue
+            e = r["e"]
+            hov = i == self.hover
+            wanted = tab._wanted(e)
+            changed = e["id"] in tab.pending
+            risk = e["verify_kind"] == "bad"
+            row_bg = surf
+            if hov:
+                row_bg = blend(surf, c["text"], 0.05)
+            elif risk:
+                row_bg = blend(surf, c["bad"], 0.07)
+            if row_bg != surf:
+                round_rect(self, bx0 + px(4), y0 + px(1), bx1 - px(4), y0 + r["h"] - px(1), px(10), fill=row_bg, outline="")
+            if prev is not None and prev.get("box") == r["box"] and not hov and self.hover != i - 1:
+                span = bx1 - bx0
+                fade_line(self, bx0 + span * 0.06, bx1 - span * 0.06, y0, line, surf)
+            prev = r
+            if changed:
+                round_rect(self, bx0 + px(6), cy - px(11), bx0 + px(9), cy + px(11), px(1.5), fill=c["accent"], outline="")
+            ix = bx0 + px(16)
+            self._icon(e, ix, cy, px(28), row_bg)
+            # right side, from the edge in: switch, actions (on hover), impact
+            sx0 = bx1 - px(16) - sw_w
+            draw_switch(self, sx0, cy, sw_w, sw_h, wanted, c, row_bg, late=bool(wanted and e.get("delay")),
+                        dim=not tab.enabled)
+            self._hits.append(("switch", i, sx0 - px(6), y0, sx0 + sw_w + px(6), y0 + r["h"]))
+            ax1 = sx0 - px(12)
+            if hov and tab.enabled:
+                bh = px(26)
+                fx0 = ax1 - px(30)
+                round_rect(self, fx0, cy - bh / 2, ax1, cy + bh / 2, px(8), fill=blend(row_bg, c["muted"], 0.16), outline="")
+                draw_item_icon(self, "folder", (fx0 + ax1) / 2, cy, px(15), px)
+                self._hits.append(("open", i, fx0, cy - bh / 2, ax1, cy + bh / 2))
+                label = "Delay…"
+                dw = self.f_chip.measure(label) + px(20)
+                dx1 = fx0 - px(5)
+                dx0 = dx1 - dw
+                round_rect(self, dx0, cy - bh / 2, dx1, cy + bh / 2, px(8), fill=blend(row_bg, c["accent"], 0.16), outline="")
+                self.create_text((dx0 + dx1) / 2, cy, text=label, font=self.f_chip, fill=c["accent"])
+                self._hits.append(("delay", i, dx0, cy - bh / 2, dx1, cy + bh / 2))
+            imx1 = ax1 - acts_w + px(4)
+            imx0 = imx1 - imp_w
+            m = e.get("impact")
+            if m:
+                lvl = impact_level(m)
+                col = {"High": c["bad"], "Medium": c["warn"], "Low": c["good"]}[lvl]
+                pw = px(54)
+                round_rect(self, imx0, cy - px(9), imx0 + pw, cy + px(9), px(9), fill=blend(row_bg, col, 0.16), outline="")
+                self.create_text(imx0 + pw / 2, cy, text=lvl, font=self.f_chip, fill=col)
+                if not narrow:
+                    bx = imx0 + pw + px(8)
+                    bw = px(60)
+                    round_rect(self, bx, cy - px(2.5), bx + bw, cy + px(2.5), px(2.5), fill=blend(row_bg, c["muted"], 0.18), outline="")
+                    fw = max(px(5), bw * min(1.0, m["cpu"] / 2.0))
+                    round_rect(self, bx, cy - px(2.5), bx + fw, cy + px(2.5), px(2.5), fill=col, outline="")
+                self.create_text(imx1, cy, text=f"{m['cpu']:.1f} s", anchor="e", font=(FONT, 9), fill=c["muted"])
+            else:
+                self.create_text(imx1, cy, text="–", anchor="e", font=(FONT, 9), fill=blend(row_bg, c["muted"], 0.7))
+            # name, chips, publisher and source
+            tx = ix + px(40)
+            room = imx0 - px(14) - tx
+            name_col = c["text"] if wanted else blend(row_bg, c["text"], 0.55)
+            name = UninstallList._fit(self, e["name"], max(px(60), room * 0.62), self.f_name)
+            t = self.create_text(tx, cy - px(8), text=name, anchor="w", font=self.f_name, fill=name_col)
+            bb = self.bbox(t)
+            x = (bb[2] if bb else tx + px(100)) + px(8)
+            kind = e["verify_kind"]
+            chips = [("Verified", c["good"], blend(row_bg, c["good"], 0.14)) if kind == "good" else
+                     (e["verified"], c["bad"], blend(row_bg, c["bad"], 0.14)) if kind == "bad" else
+                     (e["verified"], c["muted"], blend(row_bg, c["muted"], 0.14))]
+            if wanted and e.get("delay"):
+                chips.append((f"+{fmt_delay(e['delay'])}", c["accent"], blend(row_bg, c["accent"], 0.15)))
+            if changed:
+                chips.append(("Will start" if tab.pending[e["id"]] else "Will be off", "#ffffff", c["accent"]))
+            for text, fg, fill in chips:
+                if x + self.f_chip.measure(text) + px(12) > tx + room:
+                    break
+                x = self._chip(x, cy - px(8), text, fg, fill)
+            sub = " · ".join(s for s in (e["publisher"] or "Unknown publisher", e["source"]) if s)
+            self.create_text(tx, cy + px(10), text=UninstallList._fit(self, sub, room, self.f_sub), anchor="w",
+                             font=self.f_sub, fill=c["muted"])
+        self._sb_draw(c, W, H)
+
+
+class StartupPendingBar(tk.Canvas):
+    """The bar that rises at the bottom of the list while changes wait to be applied:
+    how many, what they do to the sign-in load, Undo and Apply."""
+
+    def __init__(self, parent, tab):
+        super().__init__(parent, highlightthickness=0, bd=0, height=tab.app.px(52))
+        self.tab, self.px = tab, tab.app.px
+        self._hits, self.hover, self.shown = [], None, False
+        self.f_b = tkfont.Font(root=self, family=FONT, size=10, weight="bold")
+        self.f_go = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+
+    def _at(self, x, y):
+        return next((k for k, x0, y0, x1, y1 in self._hits if x0 <= x <= x1 and y0 <= y <= y1), None)
+
+    def _set_hover(self, k):
+        if k != self.hover:
+            self.hover = k
+            self.configure(cursor="hand2" if k else "")
+            self.redraw()
+
+    def _motion(self, e):
+        self._set_hover(self._at(e.x, e.y))
+
+    def _click(self, e):
+        k = self._at(e.x, e.y)
+        if k == "apply":
+            self.tab.start_apply()
+        elif k == "undo":
+            self.tab.undo_changes()
+
+    def text(self):
+        tab = self.tab
+        n = len(tab.pending)
+        now_v, unit, _m = tab.sign_in_load(False)
+        d = now_v - tab.sign_in_load(True)[0]
+        what = f"{n} change{'s' if n != 1 else ''}"
+        if abs(d) < 0.01 or tab.details.shown:         # (beside the details panel: short)
+            return what, ""
+        if unit == "s":
+            return what, f"sign-in {abs(d):.1f} s {'faster' if d > 0 else 'slower'}"
+        k = int(abs(d))
+        return what, f"{k} app{'s' if k != 1 else ''} {'fewer' if d > 0 else 'more'} at sign-in"
+
+    def sync(self):
+        """Show or hide it (it rises and drops) and redraw it."""
+        want = bool(self.tab.pending) and self.tab.scanned
+        if want:
+            what, gain = self.text()
+            w = (self.f_b.measure(what) + (self.f_b.measure("  ·  " + gain) if gain else 0)
+                 + self.f_b.measure("Undo") + self.f_go.measure("Apply changes") + self.px(122))
+            self.configure(width=w)
+            beside = self.tab.details.winfo_reqwidth() / 2 if self.tab.details.shown else 0
+            self.place(relx=0.5, rely=1.0, anchor="s", x=-beside, y=-self.px(14))
+            if not self.shown:
+                self.shown = True
+                tk.Misc.tkraise(self)          # (a canvas's own lift() raises items)
+        elif self.shown:
+            self.shown = False
+            self.place_forget()
+        self.redraw()
+
+    @aa_drawn
+    def redraw(self):
+        c = getattr(self.tab.app, "c", None)
+        if not c or not self.shown:
+            return
+        px = self.px
+        self.delete("all")
+        bg = c["bg"]
+        self.configure(bg=bg)
+        W, H = self.winfo_width(), self.winfo_height()
+        if W < 50:
+            return
+        dark = c["text"]                                   # the bar is the theme's ink colour
+        round_rect(self, px(1), px(4), W - px(1), H - px(2), (H - px(6)) / 2, fill=dark, outline="")
+        what, gain = self.text()
+        x = px(22)
+        t = self.create_text(x, H / 2 + px(1), text=what, anchor="w", font=self.f_b, fill=bg)
+        bb = self.bbox(t)
+        x = bb[2] if bb else x + px(80)
+        if gain:
+            t = self.create_text(x, H / 2 + px(1), text="  ·  " + gain, anchor="w", font=self.f_b,
+                                 fill=blend(dark, bg, 0.7))
+            bb = self.bbox(t)
+            x = bb[2] if bb else x + px(120)
+        gw = self.f_go.measure("Apply changes") + px(36)
+        gx1, gy0, gy1 = W - px(7), px(10), H - px(8)
+        gx0 = gx1 - gw
+        go = blend(STARTUP_GO[0], STARTUP_GO[1], 0.5)
+        round_rect(self, gx0, gy0, gx1, gy1, (gy1 - gy0) / 2,
+                   fill=blend(go, "#ffffff", 0.12) if self.hover == "apply" else go, outline="")
+        self.create_text((gx0 + gx1) / 2, (gy0 + gy1) / 2, text="Apply changes", font=self.f_go, fill="#ffffff")
+        ux1 = gx0 - px(10)
+        ux0 = ux1 - self.f_b.measure("Undo") - px(16)
+        self.create_text((ux0 + ux1) / 2, H / 2 + px(1), text="Undo", font=self.f_b,
+                         fill=bg if self.hover == "undo" else blend(dark, bg, 0.75))
+        self._hits = [("apply", gx0, gy0, gx1, gy1), ("undo", ux0, gy0, ux1, gy1)]
+
+
+class StartupDetails(tk.Canvas):
+    """The panel that slides in over the list's right side for one app: what it costs at
+    sign-in, how it is signed, where it starts from, and buttons to switch, delay or find it."""
+
+    def __init__(self, parent, tab):
+        super().__init__(parent, highlightthickness=0, bd=0, width=tab.app.px(340))
+        self.tab, self.px = tab, tab.app.px
+        self.e, self.shown, self._hits, self.hover = None, False, [], None
+        self._img = None
+        self.f_title = tkfont.Font(root=self, family=HEAD, size=13, weight="bold")
+        self.f_b = tkfont.Font(root=self, family=FONT, size=9, weight="bold")
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+
+    def _at(self, x, y):
+        return next((k for k, x0, y0, x1, y1 in self._hits if x0 <= x <= x1 and y0 <= y <= y1), None)
+
+    def _set_hover(self, k):
+        if k != self.hover:
+            self.hover = k
+            self.configure(cursor="hand2" if k else "")
+            self.redraw()
+
+    def _motion(self, e):
+        self._set_hover(self._at(e.x, e.y))
+
+    def _click(self, e):
+        k, ent = self._at(e.x, e.y), self.e
+        if k == "close" or ent is None:
+            self.hide()
+        elif not self.tab.enabled:
+            return
+        elif k == "toggle":
+            self.tab.toggle(ent["id"])
+        elif k == "delay":
+            self.tab.delay_menu(ent, e.x_root, e.y_root)
+        elif k == "open":
+            self.tab.open_location(ent)
+
+    def show(self, e):
+        self.e = e
+        if not self.shown:
+            self.shown = True
+            self.place(relx=1.0, rely=0.0, relheight=1.0, anchor="ne")
+            tk.Misc.tkraise(self)          # (a canvas's own lift() raises items)
+            self.tab.pending_bar.sync()       # it moves over to make room
+        self.redraw()
+
+    def hide(self):
+        if self.shown:
+            self.shown, self.e = False, None
+            self.place_forget()
+            self.tab.pending_bar.sync()
+
+    def refresh(self):
+        """The app shown may have changed (a rescan): show its new state, or close."""
+        if self.shown and self.e is not None:
+            e = self.tab.entries.get(self.e["id"])
+            if e is None:
+                self.hide()
+            else:
+                self.e = e
+                self.redraw()
+
+    @aa_drawn
+    def redraw(self):
+        c = getattr(self.tab.app, "c", None)
+        e = self.e
+        if not c or not self.shown or e is None:
+            return
+        px, tab = self.px, self.tab
+        self.delete("all")
+        bg, surf = c["bg"], c["surface"]
+        self.configure(bg=bg)
+        W, H = self.winfo_width(), self.winfo_height()
+        if W < 100:
+            return
+        round_rect(self, px(8), px(2), W - px(2), H - px(2), px(16), fill=surf, outline=c["border"])
+        x0, x1 = px(28), W - px(22)
+        self._hits = []
+        # head: icon, name, publisher, close
+        rgba = tab.icons.get(e["id"])
+        if rgba:
+            self._img = rgba_to_photo(self, rgba, tab.icon_px, surf)
+            self.create_image(x0, px(44), image=self._img, anchor="w")
+        else:
+            col = _TILE_COLOURS[sum(map(ord, e["name"])) % len(_TILE_COLOURS)]
+            round_rect(self, x0, px(30), x0 + px(28), px(58), px(7), fill=col, outline="")
+            self.create_text(x0 + px(14), px(44), text=e["name"][:1].upper(), fill="#ffffff", font=(HEAD, 10, "bold"))
+        tx = x0 + px(40)
+        self.create_text(tx, px(36), text=UninstallList._fit(self, e["name"], x1 - tx - px(36), self.f_title),
+                         anchor="w", font=self.f_title, fill=c["text"])
+        self.create_text(tx, px(57), text=e["publisher"] or "Unknown publisher", anchor="w", font=(FONT, 9),
+                         fill=c["muted"])
+        cr = px(14)
+        ccx, ccy = x1 - cr, px(34)
+        self.create_oval(ccx - cr, ccy - cr, ccx + cr, ccy + cr, outline="",
+                         fill=blend(surf, c["muted"], 0.25 if self.hover == "close" else 0.13))
+        k = px(4.5)
+        for s in (1, -1):
+            self.create_line(ccx - k, ccy - k * s, ccx + k, ccy + k * s, fill=c["text"], width=max(1, px(1.6)),
+                             capstyle="round")
+        self._hits.append(("close", ccx - cr, ccy - cr, ccx + cr, ccy + cr))
+        # why it matters
+        m = e.get("impact")
+        if e["verify_kind"] == "bad":
+            why = ("The program this entry points to no longer exists. It's safe to turn it off."
+                   if e["verified"] == "File missing" else
+                   f"{e['verified']}: this file's digital signature couldn't be confirmed. "
+                   "Keep it off unless you recognise it.")
+            wfill, wcol = blend(surf, c["bad"], 0.12), c["text"]
+        elif m:
+            why = (f"At the last sign-in it used {m['cpu']:.1f} s of processor time and {fmt_bytes(m['disk'])} "
+                   f"of disk. " + ("That's light, so it's fine to keep on." if impact_level(m) == "Low" else
+                                   "If you don't need it straight away, delay it: it starts a little later "
+                                   "and your sign-in stays quick."))
+            wfill, wcol = blend(surf, c["muted"], 0.10), c["muted"]
+        else:
+            why = ("Windows hasn't measured this app's startup impact. Run PRO Driver Updater as "
+                   "administrator to see it." if tab.impact_info == "admin" else
+                   "Windows hasn't measured this app's startup impact yet. It does after a restart.")
+            wfill, wcol = blend(surf, c["muted"], 0.10), c["muted"]
+        y = px(84)
+        t = self.create_text(x0 + px(12), y + px(10), text=why, anchor="nw", font=(FONT, 9), fill=wcol,
+                             width=x1 - x0 - px(24))
+        bb = self.bbox(t)
+        yb = (bb[3] if bb else y + px(50)) + px(10)
+        round_rect(self, x0, y, x1, yb, px(10), fill=wfill, outline="")     # (shapes go under the text)
+        y = yb + px(14)
+        # buttons first, so they are in view however short the window
+        wanted = tab._wanted(e)
+        bh, x = px(32), x0
+        buttons = [("toggle", "Turn off" if wanted else "Turn on", True)]
+        if wanted:
+            buttons.append(("delay", "Delay…", False))
+        buttons.append(("open", "Open location", False))
+        for key, label, main in buttons:
+            w = self.f_b.measure(label) + px(28)
+            if x + w > x1:
+                x, y = x0, y + bh + px(8)
+            hot = self.hover == key
+            if main:
+                go = blend(STARTUP_GO[0], STARTUP_GO[1], 0.5)
+                round_rect(self, x, y, x + w, y + bh, bh / 2, fill=blend(go, "#ffffff", 0.12) if hot else go, outline="")
+                self.create_text(x + w / 2, y + bh / 2, text=label, font=self.f_b, fill="#ffffff")
+            else:
+                round_rect(self, x, y, x + w, y + bh, bh / 2, fill=surf,
+                           outline=c["accent"] if hot else c["border"], width=max(1, px(1.4)))
+                self.create_text(x + w / 2, y + bh / 2, text=label, font=self.f_b,
+                                 fill=c["accent"] if hot else c["text"])
+            self._hits.append((key, x, y, x + w, y + bh))
+            x += w + px(8)
+        y += bh + px(20)
+        # facts
+        if e["id"] in tab.pending:
+            starts = "Will start when you sign in (after Apply)" if wanted else "Will be off (after Apply)"
+        else:
+            starts = (f"{fmt_delay(e['delay'])} after sign-in" if e["enabled"] and e.get("delay")
+                      else "When you sign in" if e["enabled"] else "Off")
+        facts = [("Starts", starts),
+                 ("Impact", f"{impact_level(m)} · {m['cpu']:.1f} s" if m else "Not measured"),
+                 ("Signature", e["verified"]), ("Started from", e["source"] or "–"),
+                 ("Command", e["command"] or e.get("target") or "–")]
+        kx = x0 + px(100)
+        for label, value in facts:
+            if y > H - px(20):
+                break
+            self.create_text(x0, y, text=label, anchor="nw", font=(FONT, 9), fill=c["muted"])
+            t = self.create_text(kx, y, text=value, anchor="nw", font=self.f_b, fill=c["text"], width=x1 - kx)
+            bb = self.bbox(t)
+            y = (bb[3] if bb else y + px(16)) + px(9)
+
+
+class StartupToast(tk.Canvas):
+    """A short note at the top of the list after Apply, with a rocket that lifts off."""
+
+    def __init__(self, parent, tab):
+        super().__init__(parent, highlightthickness=0, bd=0, height=tab.app.px(66))
+        self.tab, self.px = tab, tab.app.px
+        self.title = self.sub = ""
+        self.t0, self._job, self._hide = 0.0, None, None
+        self.f_t = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
+
+    def show(self, title, sub):
+        self.title, self.sub = title, sub
+        w = max(self.f_t.measure(title), tkfont.Font(family=FONT, size=9).measure(sub)) + self.px(100)
+        self.configure(width=w)
+        self.place(relx=0.5, y=self.px(6), anchor="n")
+        tk.Misc.tkraise(self)
+        self.t0 = time.perf_counter()
+        if self._hide:
+            self.after_cancel(self._hide)
+        self._hide = self.after(4200, self.place_forget)
+        self._tick()
+
+    def _tick(self):
+        self._job = None
+        self.redraw()
+        if windows_animations_on() and time.perf_counter() - self.t0 < 4.0:
+            self._job = self.after(16, self._tick)
+
+    @aa_drawn
+    def redraw(self):
+        c = getattr(self.tab.app, "c", None)
+        if not c:
+            return
+        px = self.px
+        self.delete("all")
+        bg, surf = c["bg"], c["surface"]
+        self.configure(bg=bg)
+        W, H = self.winfo_width(), self.winfo_height()
+        round_rect(self, px(1), px(1), W - px(2), H - px(2), px(16), fill=surf, outline=c["border"])
+        # the rocket in its window: it lifts a little and its flame flickers
+        s = px(44)
+        bx, by = px(12), (H - s) / 2
+        round_rect(self, bx, by, bx + s, by + s, px(11), fill="#2a2560", outline="")
+        t = time.perf_counter() - self.t0 if windows_animations_on() else 0.0
+        lift = px(5) * min(1.0, t / 0.6) ** 2 + px(1.2) * math.sin(t * 9) * min(1.0, t)
+        flick = 1 + 0.35 * math.sin(t * 31) * min(1.0, t * 2)
+        cx, cy = bx + s / 2, by + s / 2 - px(1) - lift
+        self.create_polygon(cx - px(4), cy + px(7), cx + px(4), cy + px(7), cx, cy + px(7) + px(7) * flick,
+                            fill="#fb923c", outline="")
+        for d in (-1, 1):
+            self.create_polygon(cx + d * px(6), cy + px(1), cx + d * px(11), cy + px(9), cx + d * px(6), cy + px(7),
+                                fill="#f43f5e", outline="")
+        self.create_polygon(cx, cy - px(15), cx + px(6), cy - px(4), cx + px(6), cy + px(7), cx - px(6), cy + px(7),
+                            cx - px(6), cy - px(4), fill="#f5f3ff", outline="", smooth=True)
+        self.create_oval(cx - px(2.5), cy - px(5), cx + px(2.5), cy, fill="#60a5fa", outline="")
+        self.create_text(bx + s + px(14), H / 2 - px(9), text=self.title, anchor="w", font=self.f_t, fill=c["text"])
+        self.create_text(bx + s + px(14), H / 2 + px(12), text=self.sub, anchor="w", font=(FONT, 9), fill=c["muted"])
+
+
+class StartupTab(ttk.Frame):
+    """Startup apps: verify each one (file present, publisher, signature) and choose which
+    ones run when you sign in. Changes are staged (the pending bar), then applied.
+    Layout: the sign-in load summary, filter pills and search, then the apps grouped by
+    state in one panel per group, with a details panel and the pending-changes bar on top."""
 
     def __init__(self, app, parent):
         px = app.px
         super().__init__(parent, style="App.TFrame", padding=(0, px(14), 0, 0))
-        self.app, self.enabled, self.scanned = app, True, False
+        self.app, self.enabled, self.scanned, self.scanning = app, True, False, False
         self.entries, self.pending = {}, {}          # pending: id -> wanted on/off
-        self.sort_key, self.sort_rev = "impact", False   # biggest impact on sign-in first
         self.impact_info = None                      # file time of the measurement, or why there is none
+        self.filter = "all"
+        self.icons, self.icon_px, self._icon_job = {}, px(28), None
+        self._before = None                          # sign-in load before Apply, for the toast
 
-        intro = ttk.Label(self, text="Tick the apps that should start with Windows and untick the rest, "
-                                     "then press Apply. Each app's file and digital signature are checked. "
-                                     "Nothing is deleted - it is the same switch Task Manager uses. Apps you "
-                                     "need but not at once can start a little later instead: Delay start.",
-                          style="Muted.TLabel", wraplength=px(1000), justify="left")
-        intro.pack(fill="x", pady=(0, px(10)))
+        self.summary = StartupSummary(self, self)
+        self.summary.pack(fill="x", pady=(0, px(14)))
         bar = ttk.Frame(self, style="App.TFrame")
         bar.pack(fill="x", pady=(0, px(10)))
         self.btn_scan = GradientButton(bar, text="Scan startup apps", style="Accent.TButton",
-                                   command=self.start_scan)
-        self.btn_scan.pack(side="left")
-        self.btn_undo = GradientButton(bar, text="Undo changes", command=self.undo_changes)
-        self.btn_undo.pack(side="left", padx=(px(8), 0))
-        self.btn_open = GradientButton(bar, text="Open location", command=self.open_location)
-        self.btn_open.pack(side="left", padx=(px(8), 0))
-        self.btn_delay = GradientButton(bar, text="Delay start…", command=self._delay_menu)
-        self.btn_delay.pack(side="left", padx=(px(8), 0))
-        self.menu = tk.Menu(self, tearoff=0)
+                                       command=self.start_scan)
+        self.btn_scan.pack(side="right")
         self.search = tk.StringVar()
         self.search.trace_add("write", lambda *_a: self._render())
-        ttk.Label(bar, text="Search").pack(side="left", padx=(px(18), px(6)))
-        self.entry = ttk.Entry(bar, textvariable=self.search, width=16)
-        self.entry.pack(side="left")
-        self.btn_go = GradientButton(bar, text="Apply (0)", style="Accent.TButton",
-                                 command=self.start_apply, state="disabled")
-        self.btn_go.pack(side="right", before=self.btn_scan)    # packed first: never squeezed out
+        self.entry = ttk.Entry(bar, textvariable=self.search, width=18)
+        self.entry.pack(side="right", padx=(px(10), px(12)))
+        ttk.Label(bar, text="Search").pack(side="right")
+        self.filters = StartupFilters(bar, self)
+        self.filters.pack(side="left", fill="x", expand=True)
+        self.menu = tk.Menu(self, tearoff=0)
 
-        card = tk.Frame(self, highlightthickness=1, bd=0)
-        card.pack(fill="both", expand=True)
-        app._cards.append(card)
-        self.tree = ttk.Treeview(card, columns=[c[0] for c in self.COLS], show="headings",
-                                 selectmode="browse", height=7)
-        for c, text, w, anchor in self.COLS:
-            self.tree.heading(c, text=text, anchor="w" if anchor in ("w", "e") else anchor,
-                              command=(lambda cc=c: self._sort(cc)) if c != "sel" else "")
-            self.tree.column(c, width=px(w), anchor=anchor, minwidth=px(40), stretch=(c == "name"))
-        sb = ttk.Scrollbar(card, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.tree.pack(side="left", fill="both", expand=True)
-        self.tree.bind("<Button-1>", self._on_click)
-        self.tree.bind("<space>", self._on_space)
-        self.tree.bind("<<TreeviewSelect>>", self._on_select)
-        self.empty = ttk.Label(card, text="Press 'Scan startup apps' to see what runs when you sign in.",
-                               style="Empty.TLabel", justify="center")
-        self.empty.place(relx=0.5, rely=0.45, anchor="center")
-        self.detail = tk.StringVar(value="")
-        detail = ttk.Label(self, textvariable=self.detail, style="Muted.TLabel", wraplength=px(1000),
-                           justify="left")
-        detail.pack(fill="x", pady=(px(8), 0))
-        for lbl in (intro, detail):          # wrap to the real width instead of running off the edge
-            lbl.bind("<Configure>", lambda e, w=lbl: w.configure(wraplength=max(px(200), e.width - px(4))))
+        area = tk.Frame(self, bd=0, highlightthickness=0)
+        area.pack(fill="both", expand=True)
+        self.area = area
+        self.list = StartupList(area, self)
+        self.list.pack(fill="both", expand=True)
+        self.details = StartupDetails(area, self)
+        self.pending_bar = StartupPendingBar(area, self)
+        self.toast = StartupToast(area, self)
+        self.bind_all("<Escape>", lambda _e: self.details.hide(), add="+")
 
     # ---- theming / state --------------------------------------------------
     def configure_tags(self, c):
-        self.tree.tag_configure("checked", background=c["checked"])
-        self.tree.tag_configure("even", background=c["surface"])
-        self.tree.tag_configure("odd", background=c["stripe"])
-        self.tree.tag_configure("bad", foreground=c["bad"])
-        self.tree.tag_configure("off", foreground=c["muted"])
+        self.area.configure(bg=c["bg"])
+        self.list._imgs.clear()                      # icons are blended onto the old colours
+        self._render()
 
     def set_enabled(self, enabled):
         self.enabled = enabled
         st = "normal" if enabled else "disabled"
-        for w in (self.btn_scan, self.btn_undo, self.btn_open, self.btn_delay, self.entry):
+        for w in (self.btn_scan, self.entry):
             w.configure(state=st)
-        self._refresh_btn()
+        self._render()
 
     def _refresh_btn(self):
-        n = len(self.pending)
-        self.btn_go.configure(text=f"Apply ({n})",
-                              state="normal" if (n and self.enabled) else "disabled")
+        self.pending_bar.sync()
 
-    def _show_empty(self, text):
-        if text:
-            self.empty.configure(text=text)
-            self.empty.place(relx=0.5, rely=0.45, anchor="center")
-            self.empty.lift()
-        else:
-            self.empty.place_forget()
+    def _render(self):
+        self.filters.redraw()
+        self.list.rebuild()
+        self.summary.redraw()
+        self.summary.update_values()
+        self.pending_bar.sync()
+        self.details.refresh()
 
-    # ---- table -------------------------------------------------------------
+    # ---- model -------------------------------------------------------------
     def _wanted(self, e):
         return self.pending.get(e["id"], e["enabled"])
 
-    def _state_text(self, e):
-        if e["id"] in self.pending:
-            return "Will enable" if self.pending[e["id"]] else "Will disable"
-        if e.get("delay"):
-            return f"Delayed {fmt_delay(e['delay'])}"
-        return "Enabled" if e["enabled"] else "Disabled"
+    @staticmethod
+    def group_of(e):
+        if e["verify_kind"] == "bad":
+            return "risk"
+        if not e["enabled"]:
+            return "off"
+        return "late" if e.get("delay") else "on"
+
+    def starters(self, wanted):
+        """Apps that start the moment you sign in: as they are now, or after Apply (wanted)."""
+        return [e for e in self.entries.values()
+                if (self._wanted(e) if wanted else e["enabled"]) and not e.get("delay")]
+
+    def sign_in_load(self, wanted):
+        """(value, unit, measured): seconds of processor time Windows measured at sign-in
+        for the apps that start then, or (not measured) how many apps start then."""
+        st = self.starters(wanted)
+        measured = isinstance(self.impact_info, float) and any(e.get("impact") for e in self.entries.values())
+        if measured:
+            return sum(e["impact"]["cpu"] for e in st if e.get("impact")), "s", True
+        return float(len(st)), "apps", False
+
+    def _matches(self, e, k):
+        if k == "on":
+            return self._wanted(e)
+        if k == "off":
+            return not self._wanted(e)
+        if k == "late":
+            return self._wanted(e) and bool(e.get("delay"))
+        if k == "risk":
+            return e["verify_kind"] == "bad"
+        if k == "high":
+            return impact_level(e.get("impact")) == "High"
+        return True
+
+    def filter_count(self, k):
+        return sum(1 for e in self.entries.values() if self._matches(e, k))
+
+    def set_filter(self, k):
+        self.filter = k
+        self._render()
+
+    def visible(self):
+        q = self.search.get().strip().lower()
+        return [e for e in self.entries.values() if self._matches(e, self.filter)
+                and (not q or q in e["name"].lower() or q in e["publisher"].lower() or q in e["command"].lower())]
+
+    @staticmethod
+    def _impact_score(e):
+        m = e.get("impact")
+        return -1.0 if not m else m["cpu"] + m["disk"] / (3 << 20)
+
+    def _impact_note(self):
+        info = self.impact_info
+        if isinstance(info, float):
+            when = datetime.datetime.fromtimestamp(info).strftime("%d %b %H:%M")
+            return f"impact as measured by Windows at the sign-in of {when}"
+        if info == "admin":
+            return "run the app as administrator to see each app's measured startup impact"
+        return "Windows hasn't measured startup impact yet (it does after a restart)"
+
+    # ---- actions -----------------------------------------------------------
+    def toggle(self, iid):
+        e = self.entries.get(iid)
+        if not self.enabled or not e:
+            return
+        want = not self._wanted(e)
+        if want == e["enabled"]:
+            self.pending.pop(iid, None)              # back to how it is now: no change
+        else:
+            self.pending[iid] = want
+        self._render()
+
+    def show_details(self, e):
+        self.details.show(e)
+
+    def undo_changes(self):
+        self.pending.clear()
+        self._render()
+
+    def open_location(self, e=None):
+        e = e or self.details.e
+        if not e:
+            return
+        path = e["target"] if os.path.exists(e["target"]) else e.get("file", "")
+        if not path or not os.path.exists(path):
+            messagebox.showinfo("Open file location", "That app's file could not be found.", parent=self.app)
+            return
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
 
     # ---- delayed start ------------------------------------------------------
     DELAYS = ((60, "1 minute"), (120, "2 minutes"), (300, "5 minutes"))
 
-    def _delay_menu(self):
-        sel = self.tree.selection()
-        e = self.entries.get(sel[0]) if sel else None
-        if not e:
-            messagebox.showinfo("Delay start", "Click an app in the list first.", parent=self.app)
-            return
+    def delay_menu(self, e, x, y):
         c, m = self.app.c, self.menu
         m.delete(0, "end")
         m.configure(bg=c["surface2"], fg=c["text"], activebackground=c["accent"],
@@ -8954,8 +9832,7 @@ class StartupTab(ttk.Frame):
         if e.get("delay"):
             m.add_separator()
             m.add_command(label="     Start straight away (remove the delay)", command=lambda: self._delay(e, 0))
-        b = self.btn_delay
-        m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+        m.tk_popup(x, y)
 
     def _delay(self, e, secs):
         app = self.app
@@ -8994,131 +9871,13 @@ class StartupTab(ttk.Frame):
         self.app._set_busy(False, msg, ok=ok)
         self.start_scan()
 
-    def _tags(self, e, n):
-        tags = (["checked"] if e["id"] in self.pending else []) + ["odd" if n % 2 else "even"]
-        if e["verify_kind"] == "bad":
-            tags.append("bad")
-        elif not self._wanted(e):
-            tags.append("off")
-        return tuple(tags)
-
-    def _visible(self):
-        q = self.search.get().strip().lower()
-        rows = [e for e in self.entries.values()
-                if not q or q in e["name"].lower() or q in e["publisher"].lower()
-                or q in e["command"].lower()]
-        keyf = {"name": lambda e: e["name"].lower(), "publisher": lambda e: e["publisher"].lower(),
-                "state": lambda e: (not self._wanted(e), e["name"].lower()),
-                "impact": lambda e: (-self._impact_score(e), e["name"].lower()),
-                "verified": lambda e: (e["verified"], e["name"].lower()),
-                "source": lambda e: (e["source"], e["name"].lower())}[self.sort_key]
-        return sorted(rows, key=keyf, reverse=self.sort_rev)
-
-    def _render(self):
-        sel_iid = self.tree.selection()
-        self.tree.delete(*self.tree.get_children())
-        rows = self._visible()
-        for n, e in enumerate(rows):
-            self.tree.insert("", "end", iid=e["id"], tags=self._tags(e, n), values=(
-                CHECKED if self._wanted(e) else UNCHECKED, e["name"], e["publisher"] or "-",
-                self._state_text(e), impact_level(e.get("impact")) or "-", e["verified"], e["source"]))
-        if sel_iid and self.tree.exists(sel_iid[0]):
-            self.tree.selection_set(sel_iid[0])
-        if self.scanned:
-            self._show_empty("" if rows else ("No startup apps match your search." if self.entries
-                                              else "No startup apps found."))
-            on = sum(1 for e in self.entries.values() if e["enabled"])
-            bad = sum(1 for e in self.entries.values() if e["verify_kind"] == "bad")
-            self.detail.set(f"{len(rows)} of {len(self.entries)} startup apps shown - {on} enabled"
-                            + (f" - {bad} need a look (shown in red)" if bad else "") + " - " + self._impact_note())
-
-    @staticmethod
-    def _impact_score(e):
-        m = e.get("impact")
-        return -1.0 if not m else m["cpu"] + m["disk"] / (3 << 20)
-
-    def _impact_note(self):
-        info = self.impact_info
-        if isinstance(info, float):
-            when = datetime.datetime.fromtimestamp(info).strftime("%d %b %H:%M")
-            return f"impact as measured by Windows at the sign-in of {when}"
-        if info == "admin":
-            return "run the app as administrator to see each app's measured startup impact"
-        return "Windows hasn't measured startup impact yet (it does after a restart)"
-
-    def _sort(self, col):
-        self.sort_rev = (not self.sort_rev) if self.sort_key == col else False
-        self.sort_key = col
-        self._render()
-
-    def _toggle(self, iid):
-        e = self.entries.get(iid)
-        if not self.enabled or not e or not self.tree.exists(iid):     # hidden by the search filter
-            return
-        want = not self._wanted(e)
-        if want == e["enabled"]:
-            self.pending.pop(iid, None)              # back to how it is now: no change
-        else:
-            self.pending[iid] = want
-        self.tree.set(iid, "sel", CHECKED if want else UNCHECKED)
-        self.tree.set(iid, "state", self._state_text(e))
-        self.tree.item(iid, tags=self._tags(e, self.tree.index(iid)))
-        self._refresh_btn()
-
-    def _on_click(self, event):
-        if self.tree.identify_region(event.x, event.y) != "cell":
-            return
-        iid = self.tree.identify_row(event.y)
-        if iid and self.tree.identify_column(event.x) == "#1":   # only the On column toggles
-            self._toggle(iid)
-
-    def _on_space(self, _event):
-        for iid in self.tree.selection():
-            self._toggle(iid)
-        return "break"
-
-    def _on_select(self, _event):
-        sel = self.tree.selection()
-        e = self.entries.get(sel[0]) if sel else None
-        if not e:
-            return
-        notes = {"File missing": "The program this entry points to no longer exists - it is safe to disable.",
-                 "Not signed": "Not digitally signed. Common for small or older apps, but check you recognise it."}
-        bits = [e["name"], e["command"]]
-        m = e.get("impact")
-        if m:
-            bits.append(f"{impact_level(m)} impact: {m['cpu']:.1f} s of processor time and "
-                        f"{fmt_bytes(m['disk'])} of disk at the last sign-in")
-        note = notes.get(e["verified"]) or ("The digital signature could not be confirmed - check you "
-                                            "recognise this app." if e["verify_kind"] == "bad" else "")
-        if note:
-            bits.append(note)
-        self.detail.set("  |  ".join(bits))
-
-    def undo_changes(self):
-        self.pending.clear()
-        self._render()
-        self._refresh_btn()
-
-    def open_location(self):
-        sel = self.tree.selection()
-        e = self.entries.get(sel[0]) if sel else None
-        if not e:
-            messagebox.showinfo("Open file location", "Click an app in the list first.", parent=self.app)
-            return
-        path = e["target"] if os.path.exists(e["target"]) else e.get("file", "")
-        if not path or not os.path.exists(path):
-            messagebox.showinfo("Open file location", "That app's file could not be found.", parent=self.app)
-            return
-        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
-
     # ---- scan ----------------------------------------------------------------
     def start_scan(self):
         if self.app.busy:
             return
         self.app.set_nav_badge(self, "…", "muted")
-        self._show_empty("Reading startup apps and checking their signatures...")
-        self.app._set_busy(True, "Scanning startup apps...")
+        self.scanning = True
+        self.app._set_busy(True, "Scanning startup apps...")      # (redraws the page, greyed)
         self.app.run_task(self._scan_worker)
 
     def _scan_worker(self):
@@ -9146,12 +9905,14 @@ class StartupTab(ttk.Frame):
         self.app.ui(lambda: self._scan_done(entries, err))
 
     def _scan_done(self, entries, err):
-        self.scanned = True
+        self.scanned, self.scanning = True, False
         self.entries = {e["id"]: e for e in entries}
         self.pending = {k: v for k, v in self.pending.items()
                         if k in self.entries and self.entries[k]["enabled"] != v}
         self._render()
-        self._refresh_btn()
+        todo = [(e["id"], e.get("target", "")) for e in entries if e["id"] not in self.icons and e.get("target")]
+        if todo:
+            threading.Thread(target=self._icon_worker, args=(todo,), daemon=True).start()
         on = sum(1 for e in entries if e["enabled"])
         bad = any(e["verify_kind"] == "bad" for e in entries)
         self.app.dash_record("startup", apps=len(entries), enabled=on, err=bool(err),
@@ -9159,7 +9920,6 @@ class StartupTab(ttk.Frame):
         self.app.set_nav_badge(self, "!" if err else (str(on) if entries else None),
                                "bad" if err else ("warn" if bad else "muted"))
         if err:
-            self._show_empty("Couldn't read startup apps:\n" + err[:300])
             msg = "Startup scan failed - see log."
         else:
             msg = f"Found {len(entries)} startup apps, {on} enabled."
@@ -9168,6 +9928,27 @@ class StartupTab(ttk.Frame):
                 if e["verify_kind"] == "bad":
                     self.app.log(f"Check: {e['name']} - {e['verified']} ({e['target']})")
         self.app._set_busy(False, msg, ok=not err)
+
+    def _icon_worker(self, todo):
+        """The programs' own icons, read in the background; the list fills them in as they arrive."""
+        for iid, path in todo:
+            try:
+                path = os.path.expandvars(path)
+                rgba = extract_icon_rgba(path, 0, self.icon_px) if os.path.isfile(path) else None
+            except Exception:
+                rgba = None
+            if rgba:
+                self.app.ui(lambda iid=iid, rgba=rgba: self._got_icon(iid, rgba))
+
+    def _got_icon(self, iid, rgba):
+        self.icons[iid] = rgba
+        if self._icon_job is None:                       # repaint at most ~6 times a second
+            self._icon_job = self.after(160, self._icons_paint)
+
+    def _icons_paint(self):
+        self._icon_job = None
+        self.list.redraw()
+        self.details.redraw()
 
     # ---- apply -----------------------------------------------------------------
     def start_apply(self):
@@ -9189,6 +9970,9 @@ class StartupTab(ttk.Frame):
                 "keep running. You can switch them back here or in Task Manager.",
                 icon="question", default="yes", parent=app):
             return
+        before, unit, _m = self.sign_in_load(False)
+        off = sum(1 for e, want in changes if not want and not e.get("delay"))
+        self._before = (before, self.sign_in_load(True)[0], unit, off)     # for the toast when it's done
         app._set_busy(True, "Applying startup changes...")
         app.run_task(self._apply_worker, (changes,), critical=True)
 
@@ -9217,6 +10001,13 @@ class StartupTab(ttk.Frame):
             messagebox.showwarning("Startup changes",
                                    f"{ok} applied, {failed} failed - see the log for details.",
                                    parent=self.app)
+        elif self._before:
+            before, after, unit, off = self._before
+            fmt = (lambda v: f"{v:.1f} s") if unit == "s" else (lambda v: f"{int(v)} app{'s' if int(v) != 1 else ''}")
+            self.toast.show(f"{off} app{'s' if off != 1 else ''} won't slow your sign-in any more" if off
+                            else "Startup changes applied",
+                            f"Sign-in load {fmt(after)}, was {fmt(before)}. It takes effect the next time you sign in.")
+        self._before = None
         self.pending.clear()
         self.start_scan()
 
