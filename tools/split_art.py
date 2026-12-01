@@ -2,6 +2,7 @@
 
     py -3.14 tools/split_art.py welcome      (the Welcome cards' icons)
     py -3.14 tools/split_art.py uninstall    (the Uninstaller's picture)
+    py -3.14 tools/split_art.py cleanup      (the Cleanup page's category icons)
 
 Reads art/<set>/*.png (1:1 RGBA images made with KIE's gpt-image-2-6/economy-text-to-image,
 transparent background), and for each:
@@ -311,12 +312,36 @@ def updaters():
     return art
 
 
+def cleanup():
+    """The Cleanup page's category icons. sheet.png is a 3x2 sheet (one image, so the six
+    match); each cell is cut out to its own file, then trimmed and scaled like the others.
+    (The model paints coloured glows round them, but only in fully see-through pixels.)
+    Kept at 160 px: they are shown at about 40-60 px, and full-colour art is heavy."""
+    global SIZE
+    SIZE = 160
+    w, h, px = load("sheet")
+    cw, ch = w // 3, h // 2
+    names = (("temp", "reports", "dumps"), ("recycle", "cookie", "web"))
+    art = {}
+    for row in range(2):
+        for col in range(3):
+            q = bytearray(cw * ch * 4)
+            for y in range(ch):
+                src = ((row * ch + y) * w + col * cw) * 4
+                q[y * cw * 4:(y + 1) * cw * 4] = px[src:src + cw * 4]
+            name = names[row][col]
+            with open(os.path.join(ART, f"_{name}.png"), "wb") as f:
+                f.write(du.png_rgba_encode(cw, ch, q))
+            art[name] = split("_" + name, lambda b, w, h: "icon", {})
+    return art
+
+
 def main():
     global ART, OUT
     which = sys.argv[1] if len(sys.argv) > 1 else "welcome"
     ART = os.path.join(ROOT, "art", which)
     OUT = os.path.join(ART, "parts")
-    art = {"welcome": welcome, "uninstall": uninstall, "updaters": updaters}[which]()
+    art = {"welcome": welcome, "uninstall": uninstall, "updaters": updaters, "cleanup": cleanup}[which]()
     table = which.upper() + "_ART"
     lines = [f"# Made by tools/split_art.py from art/{which}/*.png (KIE, gpt-image-2-6 economy).",
              table + " = {"]
