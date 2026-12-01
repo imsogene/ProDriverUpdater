@@ -12973,7 +12973,7 @@ SCAN_INFO = {
     "drivers": ("Keep your hardware running its best", (
         ("bolt", "Fix glitches and crashes", "Newer drivers cure flicker, dropouts and devices that misbehave."),
         ("tick", "You choose what installs", "Tick the drivers you want. Nothing is installed without you."),
-        ("shield", "Easy to undo", "Windows makes a restore point first, so you can go back."))),
+        ("shield", "Easy to undo", "A restore point and a copy of each old driver come first, so you can go back."))),
     "programs": ("Keep your apps up to date", (
         ("shield", "Security fixes first", "Updates close the holes that older versions leave open."),
         ("bolt", "All in one go", "Update every program you tick with a single click."),
@@ -13679,7 +13679,12 @@ class ScanOrb(tk.Canvas):
     def _layout(self, w, h):
         px = self.px
         n = max(1, len(self.steps()))
-        cols = min(n, 4) if w > px(700) else min(n, 2)
+        if w <= px(700):
+            cols = min(n, 2)
+        elif n == 5:                                      # one row when wide, else 3 + 2 (never 4 + 1)
+            cols = 5 if w > px(1000) else 3
+        else:
+            cols = min(n, 4)
         rows = math.ceil(n / cols)
         chip_h, gap = px(42), px(10)
         chips_h = rows * chip_h + (rows - 1) * gap
@@ -13893,8 +13898,10 @@ class ScanOrb(tk.Canvas):
         cw = min(px(250), (w - px(60) - (cols - 1) * gap) / cols)
         x0 = (w - (cols * cw + (cols - 1) * gap)) / 2
         rev = self._revealed()
+        last_row, n = (len(steps) - 1) // cols, len(steps)
         for k, (key, text) in enumerate(steps):
-            x = x0 + (k % cols) * (cw + gap)
+            short = cols - (n - last_row * cols) if k // cols == last_row else 0   # a short last row sits centred
+            x = x0 + short * (cw + gap) / 2 + (k % cols) * (cw + gap)
             y = y0 + (k // cols) * (chip_h + gap)
             cy = y + chip_h / 2
             round_rect(self, x, y, x + cw, y + chip_h, px(10), fill=blend(bg, c["text"], 0.05), outline="")
@@ -16147,8 +16154,166 @@ def read_sensors():
     return out
 
 
+class TrayIcon:
+    """The app's icon in the notification area (next to the clock). Click it to open the app;
+    right-click for a menu. Its notifications are the app's own (its icon, and clicking one
+    opens the app). A hidden window with its own message loop runs on a thread; every action
+    reaches Tk through app.ui."""
+
+    WM_TRAY = 0x8001                       # WM_APP + 1: the icon's mouse messages
+    MENU = ((1, "Open PRO Driver Updater"), (2, "Check everything now"), (0, ""), (3, "Quit"))
+
+    def __init__(self, app, on_open, on_menu):
+        from ctypes import wintypes as w
+        self.app, self.on_open, self.on_menu = app, on_open, on_menu
+        self.hwnd, self.shown, self._icon = None, False, None
+        self._u32, self._sh = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("shell32")
+
+        class NID(ctypes.Structure):
+            _fields_ = [("cbSize", w.DWORD), ("hWnd", w.HWND), ("uID", w.UINT), ("uFlags", w.UINT),
+                        ("uCallbackMessage", w.UINT), ("hIcon", w.HICON), ("szTip", w.WCHAR * 128),
+                        ("dwState", w.DWORD), ("dwStateMask", w.DWORD), ("szInfo", w.WCHAR * 256),
+                        ("uVersion", w.UINT), ("szInfoTitle", w.WCHAR * 64), ("dwInfoFlags", w.DWORD),
+                        ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", w.HICON)]
+        self.NID = NID
+        LRESULT = ctypes.c_ssize_t
+        self.WNDPROC = ctypes.WINFUNCTYPE(LRESULT, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+        u = self._u32
+        u.DefWindowProcW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+        u.DefWindowProcW.restype = LRESULT
+        u.CreateWindowExW.argtypes = [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID]
+        u.CreateWindowExW.restype = w.HWND
+        u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+        u.TrackPopupMenu.argtypes = [w.HMENU, w.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.HWND, w.LPVOID]
+        u.AppendMenuW.argtypes = [w.HMENU, w.UINT, ctypes.c_size_t, w.LPCWSTR]
+        u.CreatePopupMenu.restype = w.HMENU
+        u.DestroyMenu.argtypes = [w.HMENU]
+        u.SetForegroundWindow.argtypes = [w.HWND]
+        u.CreateIconFromResourceEx.argtypes = [ctypes.c_char_p, w.DWORD, w.BOOL, w.DWORD, ctypes.c_int,
+                                               ctypes.c_int, w.UINT]
+        u.CreateIconFromResourceEx.restype = w.HICON
+        u.DestroyIcon.argtypes = [w.HICON]
+        self._sh.Shell_NotifyIconW.argtypes = [w.DWORD, ctypes.POINTER(NID)]
+        self._ready = threading.Event()
+        threading.Thread(target=self._run, daemon=True, name="tray").start()
+        self._ready.wait(3)
+
+    # ---- the tray thread ---------------------------------------------------
+    def _run(self):
+        from ctypes import wintypes as w
+        u = self._u32
+        self._taskbar_created = u.RegisterWindowMessageW("TaskbarCreated")
+
+        def proc(hwnd, msg, wp, lp):
+            try:
+                if msg == self.WM_TRAY:
+                    ev = lp & 0xFFFF
+                    if ev in (0x0202, 0x0405):               # left click, or a click on its notification
+                        self.app.ui(self.on_open)
+                    elif ev == 0x0205:                       # right click: the menu
+                        self._menu(hwnd)
+                    return 0
+                if msg == self._taskbar_created and self.shown:      # Explorer restarted: add it again
+                    self._notify(0)
+                    return 0
+                if msg == 0x0010:                            # WM_CLOSE
+                    if self.shown:
+                        self._notify(2)
+                    u.DestroyWindow(hwnd)
+                    return 0
+                if msg == 0x0002:                            # WM_DESTROY
+                    u.PostQuitMessage(0)
+                    return 0
+            except Exception:
+                pass
+            return u.DefWindowProcW(hwnd, msg, wp, lp)
+        self._proc = self.WNDPROC(proc)                      # kept: Windows calls it for the window's life
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", w.UINT), ("lpfnWndProc", self.WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", w.HINSTANCE), ("hIcon", w.HICON),
+                        ("hCursor", w.HANDLE), ("hbrBackground", w.HBRUSH), ("lpszMenuName", w.LPCWSTR),
+                        ("lpszClassName", w.LPCWSTR)]
+        wc = WNDCLASSW(lpfnWndProc=self._proc, lpszClassName="ProDriverUpdaterTray")
+        u.RegisterClassW(ctypes.byref(wc))
+        self.hwnd = u.CreateWindowExW(0, "ProDriverUpdaterTray", "PRO Driver Updater tray", 0, 0, 0, 0, 0,
+                                      None, None, None, None)
+        size = u.GetSystemMetrics(49) or 16                  # SM_CXSMICON: the tray's icon size
+        best = min(APP_ICON_PNG, key=lambda s: (s < size, abs(s - size)))
+        png = base64.b64decode(APP_ICON_PNG[best])
+        self._icon = u.CreateIconFromResourceEx(png, len(png), True, 0x00030000, size, size, 0)
+        self._ready.set()
+        msg = w.MSG()
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u.TranslateMessage(ctypes.byref(msg))
+            u.DispatchMessageW(ctypes.byref(msg))
+        if self._icon:
+            u.DestroyIcon(self._icon)
+
+    def _menu(self, hwnd):
+        u = self._u32
+        m = u.CreatePopupMenu()
+        for cmd, text in self.MENU:
+            u.AppendMenuW(m, 0x800 if not cmd else 0, cmd, text or None)       # MF_SEPARATOR / MF_STRING
+        from ctypes import wintypes as w
+        pt = w.POINT()
+        u.GetCursorPos(ctypes.byref(pt))
+        u.SetForegroundWindow(hwnd)                          # so the menu closes when clicking elsewhere
+        cmd = u.TrackPopupMenu(m, 0x0100 | 0x0002, pt.x, pt.y, 0, hwnd, None)   # RETURNCMD | RIGHTBUTTON
+        u.PostMessageW(hwnd, 0, 0, 0)
+        u.DestroyMenu(m)
+        if cmd:
+            self.app.ui(lambda: self.on_menu(cmd))
+
+    def _notify(self, op, title="", text="", level="Info"):
+        nid = self.NID()
+        nid.cbSize = ctypes.sizeof(self.NID)
+        nid.hWnd, nid.uID = self.hwnd, 1
+        nid.uFlags = 0x01 | 0x02 | 0x04                      # MESSAGE | ICON | TIP
+        nid.uCallbackMessage, nid.hIcon, nid.szTip = self.WM_TRAY, self._icon, "PRO Driver Updater"
+        if title or text:
+            nid.uFlags |= 0x10                               # NIF_INFO: a Windows notification
+            nid.szInfoTitle, nid.szInfo = title[:63], text[:255]
+            nid.dwInfoFlags = {"Warning": 0x02, "Error": 0x03}.get(level, 0x04)   # WARNING / ERROR / USER (app icon)
+            nid.hBalloonIcon = self._icon
+        return bool(self._sh.Shell_NotifyIconW(op, ctypes.byref(nid)))
+
+    # ---- from the app ------------------------------------------------------
+    def show(self):
+        if self.hwnd and not self.shown:
+            self.shown = self._notify(0)                     # NIM_ADD
+
+    def hide(self):
+        if self.hwnd and self.shown:
+            self._notify(2)                                  # NIM_DELETE
+            self.shown = False
+
+    def notify(self, title, text, level="Info"):
+        """Show a Windows notification from the tray icon (adds the icon if it isn't there)."""
+        if not self.hwnd:
+            return False
+        self.show()
+        return self.shown and self._notify(1, title, text, level)       # NIM_MODIFY
+
+    def stop(self):
+        if self.hwnd:
+            self._u32.PostMessageW(self.hwnd, 0x0010, 0, 0)
+            self.hwnd = None
+
+
+_TRAY: "TrayIcon | None" = None        # the running app's tray icon, for windows_popup
+
+
 def windows_popup(title, text, level="Warning"):
-    """A notification-area balloon (becomes a Windows notification on 10/11). Fire and forget."""
+    """A Windows notification: from the app's tray icon when it has one (its icon; a click
+    opens the app), else a notification-area balloon of its own. Fire and forget."""
+    if _TRAY is not None and _TRAY.shown:
+        try:
+            if _TRAY.notify(title, text, level):
+                return
+        except Exception:
+            pass
     script = ("Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;"
               "$n = New-Object System.Windows.Forms.NotifyIcon;"
               f"$n.Icon = [System.Drawing.SystemIcons]::{'Warning' if level == 'Warning' else 'Information'};"
@@ -16163,7 +16328,7 @@ def windows_popup(title, text, level="Warning"):
         pass
 
 
-ALERT_DEFAULTS = {"on": True, "popup": True, "cpu": 90, "mem": 90, "cpu_temp": 90, "gpu_temp": 87}
+ALERT_DEFAULTS = {"on": True, "popup": True, "tray": False, "cpu": 90, "mem": 90, "cpu_temp": 90, "gpu_temp": 87}
 
 
 class AlertWatcher:
@@ -16722,7 +16887,8 @@ class SettingsTab(ttk.Frame):
         al.columnconfigure(0, weight=1)
         self.alert_btns = {}
         for row, (key, title) in enumerate((("on", "PC alerts"),
-                                            ("popup", "Windows notifications for alerts (at most hourly each)"))):
+                                            ("popup", "Windows notifications for alerts (at most hourly each)"),
+                                            ("tray", "Minimise to the notification area, next to the clock"))):
             ttk.Label(al, text=title, style="CardText.TLabel").grid(row=row * 3, column=0, sticky="w",
                                                                    pady=(px(14) if row else 0, 0))
             b = ttk.Frame(al, style="Card.TFrame")
@@ -16814,6 +16980,8 @@ class SettingsTab(ttk.Frame):
         self.app.settings.setdefault("alerts", {})[key] = value
         save_settings(self.app.settings)
         self.refresh()
+        if key == "tray":
+            self.app.sync_tray()
         w = getattr(self.app, "alerts", None)
         if w is not None:
             w.check(time.time())                         # clears the bell at once when turned off
@@ -19967,8 +20135,11 @@ class DashboardTab(ttk.Frame):
             text += f"PC health {score}/100 ({health_word(score)})."
         windows_popup("PRO Driver Updater: check finished", text, "Warning" if n else "Info")
         app.log("Automatic check finished: " + text)
-        if app.state() == "iconic":
-            app.after(3000, app.close_app)
+        if app.state() in ("iconic", "withdrawn"):
+            # nothing to see: close soon. Something found: wait in the tray a while, so clicking
+            # the notification or the icon opens it
+            app.after(600000 if n else 15000,
+                      lambda: app.close_app() if app.state() in ("iconic", "withdrawn") else None)
 
     # ---- actions -------------------------------------------------------------------
     def review(self):
@@ -21163,6 +21334,9 @@ class App(tk.Tk):
         self.report_callback_exception = lambda t, v, tb: self.report_error("a click or timer", t, v, tb)
         self.protocol("WM_DELETE_WINDOW", self.close_app)
         self.scheduled_run = False   # started by the automatic-check task (see main)
+        self.tray = None             # notification-area icon (see ensure_tray)
+        self.bind("<Unmap>", self._on_unmap, add="+")
+        self.after(1200, self.sync_tray)
         self.busy = False
         self.updates = {}       # iid -> update dict
         self.selected = set()   # iids that are ticked
@@ -22028,12 +22202,63 @@ class App(tk.Tk):
         elif kind == "plan":
             self.dashboard._read_plan()
 
+    # ---- the notification-area (tray) icon -------------------------------------
+    def tray_wanted(self):
+        return bool(dict(ALERT_DEFAULTS, **self.settings.get("alerts", {}))["tray"])
+
+    def ensure_tray(self):
+        """The tray icon, shown (created the first time)."""
+        global _TRAY
+        if getattr(self, "tray", None) is None:
+            try:
+                self.tray = _TRAY = TrayIcon(self, self.open_from_tray, self._tray_menu)
+            except Exception as e:
+                self.log(f"The notification-area icon couldn't be added: {e}")
+                return None
+        self.tray.show()
+        return self.tray
+
+    def sync_tray(self):
+        """Show or remove the tray icon to match the setting."""
+        if self.tray_wanted() or self.scheduled_run:
+            self.ensure_tray()
+        elif getattr(self, "tray", None) is not None:
+            self.tray.hide()
+
+    def open_from_tray(self):
+        self.deiconify()
+        if self.state() == "iconic":
+            self.state("normal")
+        self.lift()
+        self.focus_force()
+        if not self.tray_wanted() and getattr(self, "tray", None) is not None:
+            self.tray.hide()
+
+    def _tray_menu(self, cmd):
+        if cmd == 1:
+            self.open_from_tray()
+        elif cmd == 2:
+            self.open_from_tray()
+            self.show_page(self.dashboard)
+            self.dashboard.check_all()
+        elif cmd == 3:
+            self.close_app()
+
+    def _on_unmap(self, e):
+        """Minimised with the tray setting on: leave the taskbar, wait in the tray."""
+        if e.widget is self and self.tray_wanted() and self.state() == "iconic":
+            self.after(0, lambda: self.ensure_tray() and self.state() == "iconic" and self.withdraw())
+
     def close_app(self):
         if self.busy and self._task_critical and not messagebox.askyesno(
                 "Still working",
                 "Something is still being installed, updated, cleaned or removed. Closing now can "
                 "leave it half finished.\n\nClose anyway?", icon="warning", default="no", parent=self):
             return
+        global _TRAY
+        if getattr(self, "tray", None) is not None:
+            self.tray.stop()
+            self.tray = _TRAY = None
         self.destroy()
 
     # ---- collapsible sidebar ------------------------------------------------
@@ -46784,7 +47009,8 @@ def main():
         app = App()
         if scheduled:                            # quietly, in the taskbar; says what it found when done
             app.scheduled_run = True
-            app.iconify()
+            app.ensure_tray()
+            app.withdraw()
             app.after(4000, app.dashboard.check_all)
         app.mainloop()
     except Exception:
