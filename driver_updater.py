@@ -15477,19 +15477,23 @@ class IntelCompare(tk.Canvas):
 
 class NotificationPanel(tk.Canvas):
     """Drop-down under the bell: one row per thing that needs attention (status, details,
-    when it was checked); clicking a row opens its page. Closes on a second bell click, a
-    click anywhere else, Esc, or when the window moves."""
+    when it was checked); clicking a row opens its page. A row's x (shown while pointed at)
+    clears it, "Clear all" clears every one: they slide out and fade while the panel shrinks,
+    and on_clear(titles) remembers them. Closes on a second bell click, a click anywhere else,
+    Esc, or when the window moves."""
 
     _icon = SideNav._icon
     KEY = "#ff00fe"                                      # see-through colour for the round corners
 
-    def __init__(self, app, bell, items, last_text, on_check, check_enabled, on_close):
+    def __init__(self, app, bell, items, last_text, on_check, check_enabled, on_close, on_clear=None):
         self.app, self.px, self.bell = app, app.px, bell
-        self.items, self.last_text = items, last_text
+        self.items, self.last_text = list(items), last_text
         self.on_check, self.check_enabled, self.on_close = on_check, check_enabled, on_close
+        self.on_clear = on_clear
         self.f_small = (FONT, 8, "bold")
-        self.hover = None
-        self._hits = []                                  # (y0, y1, action) per clickable row
+        self.hover = None                                # key of the hit under the pointer
+        self._hits = []                                  # (x0, y0, x1, y1, key, action), first match wins
+        self._leaving = {}                               # row index -> 0..1 while it slides out
         self.closed = False
         self.win = tk.Toplevel(app)
         self.win.withdraw()
@@ -15508,7 +15512,8 @@ class NotificationPanel(tk.Canvas):
         x = max(app.winfo_rootx() + app.px(8), x)
         y = bell.winfo_rooty() + bell.winfo_height() + app.px(4)
         room = app.winfo_rooty() + app.winfo_height() - app.px(12) - y      # stay inside the window
-        h = min(self._draw(measure=True), max(app.px(220), room))
+        self._max_h = max(app.px(220), room)
+        h = min(self._draw(measure=True), self._max_h)
         self.configure(height=h)
         self._draw()
         # Open animation: fade in while gliding down into place, fast then settling.
@@ -15557,7 +15562,7 @@ class NotificationPanel(tk.Canvas):
         except tk.TclError:
             return
         inside = 0 <= x < self.winfo_width() and 0 <= y < self.winfo_height()
-        self._set_hover(self._row_at(y) if inside else None)
+        self._set_hover(self._hit_at(x, y) if inside else None)
 
     def close(self):
         """Close at once for the app (the bell can open a new panel straight away), while this
@@ -15611,29 +15616,105 @@ class NotificationPanel(tk.Canvas):
         step()
 
     # ---- mouse ---------------------------------------------------------------------
-    def _row_at(self, y):
-        for i, (a, b, _act) in enumerate(self._hits):
-            if a <= y < b:
+    def _hit_at(self, x, y):
+        """Index into _hits of what is under (x, y), or None."""
+        for i, (x0, y0, x1, y1, _key, _act) in enumerate(self._hits):
+            if x0 <= x < x1 and y0 <= y < y1:
                 return i
         return None
 
     def _set_hover(self, i):
-        if i != self.hover and not self.closed:
-            self.hover = i
-            self.configure(cursor="hand2" if i is not None else "")
+        key = self._hits[i][4] if i is not None and i < len(self._hits) else None
+        if key != self.hover and not self.closed:
+            self.hover = key
+            self.configure(cursor="hand2" if i is not None and key is not None and self._hits[i][5] else "")
             self._draw()
 
     def _motion(self, e):
-        self._set_hover(self._row_at(e.y))
+        self._set_hover(self._hit_at(e.x, e.y))
 
     def _click(self, e):
-        i = self._row_at(e.y) if not self.closed else None   # fading out: no more clicks
+        i = self._hit_at(e.x, e.y) if not self.closed else None   # fading out: no more clicks
         if i is None:
             return
-        action = self._hits[i][2]
+        _x0, _y0, _x1, _y1, key, action = self._hits[i]
+        if key[0] in ("x", "clear"):                     # clearing keeps the panel open
+            if action:
+                action()
+            return
         self.close()
         if action:
             action()
+
+    # ---- clearing ------------------------------------------------------------------
+    LEAVE_MS, STAGGER_MS, RESIZE_MS = 260, 45, 200
+
+    def clear_all(self):
+        self.dismiss(range(len(self.items)), collapse=False)   # all leave in place, then the panel shrinks
+
+    def dismiss(self, idx, collapse=True):
+        """Clear these rows: remembered at once (so the bell's count drops with them), then
+        each slides right and fades while its space closes up, one after another."""
+        idx = [i for i in sorted(set(idx)) if 0 <= i < len(self.items) and i not in self._leaving]
+        if not idx or self.closed:
+            return
+        if self.on_clear:
+            self.on_clear([self.items[i]["title"] for i in idx])
+        self.hover = None
+        self._collapse = collapse
+        if not windows_animations_on():
+            self._remove(idx)
+            return
+        for i in idx:
+            self._leaving[i] = 0.0
+        t0 = time.perf_counter()
+
+        def step():
+            if self.closed:
+                return
+            t = (time.perf_counter() - t0) * 1000
+            done = True
+            for j, i in enumerate(idx):
+                k = min(1.0, max(0.0, (t - j * self.STAGGER_MS) / self.LEAVE_MS))
+                self._leaving[i] = 1 - (1 - k) ** 3
+                done = done and k >= 1.0
+            try:
+                self._fit()
+                if done:
+                    self._remove(idx)
+                else:
+                    self.after(frame_delay(t0, self.FRAME_MS), step)
+            except tk.TclError:                          # the window went meanwhile
+                pass
+        step()
+
+    def _fit(self):
+        """Size the panel to what it shows now (each frame while rows leave)."""
+        h = min(self._draw(measure=True), self._max_h)
+        if h != int(self.cget("height")):
+            self.configure(height=h)
+            self.win.geometry(f"{self.W}x{h}+{self._x}+{self._y}")
+        self._draw()
+
+    def _remove(self, idx):
+        """The cleared rows are gone: the panel eases to its new height (the "all caught up"
+        note shows when nothing is left)."""
+        gone = set(idx)
+        self.items = [it for i, it in enumerate(self.items) if i not in gone]
+        self._leaving = {}
+        self.scroll = 0
+        h0 = int(self.cget("height"))
+        h1 = min(self._draw(measure=True), self._max_h)
+        if not windows_animations_on() or h0 == h1:
+            self._fit()
+            return
+
+        def frame(e):
+            h = int(round(h0 + (h1 - h0) * e))
+            self.configure(height=h)
+            self.win.geometry(f"{self.W}x{h}+{self._x}+{self._y}")
+            self._draw()
+        self._tween(self.RESIZE_MS, frame, ease=lambda k: 1 - (1 - k) ** 3)
 
     # ---- drawing -------------------------------------------------------------------
     def _lh(self, font):
@@ -15656,6 +15737,7 @@ class NotificationPanel(tk.Canvas):
         view_top, view_bot = head_h, H - foot_h
         self._hits = []
         panel_bg = self.create_rectangle(0, 0, W, H, fill=c["surface"], outline="")
+        surf = c["surface"]
 
         # ---- rows (drawn first; the header and footer are painted over anything scrolled) ----
         y = head_h + px(4) - self.scroll
@@ -15664,7 +15746,7 @@ class NotificationPanel(tk.Canvas):
             cy = y + px(36)
             col = c["good"]
             self.create_oval(W / 2 - px(20), cy - px(20), W / 2 + px(20), cy + px(20),
-                             fill=blend(c["surface"], col, 0.16), outline="")
+                             fill=blend(surf, col, 0.16), outline="")
             self.create_line(W / 2 - px(8), cy, W / 2 - px(2), cy + px(6), W / 2 + px(9), cy - px(6),
                              fill=col, width=max(2, px(3)), capstyle="round", joinstyle="round")
             y = cy + px(30)
@@ -15677,47 +15759,82 @@ class NotificationPanel(tk.Canvas):
         tile = px(40)
         tx = pad - px(4)
         lx = tx + tile + px(14)
-        text_w = W - lx - px(40)
+        text_w = W - lx - px(46)
         for i, it in enumerate(self.items):
+            lv = self._leaving.get(i, 0.0)                # 0 in place .. 1 gone (slid right, faded)
+
+            def fade(col, lv=lv):
+                return blend(col, surf, lv) if lv else col
+            dx = px(70) * lv
             y0 = y
             col = c.get(it["kind"], c["muted"])
             ty = y0 + px(10)
-            last = self.create_text(lx, ty, text=it["title"], anchor="nw", fill=c["text"], font=(HEAD, 10, "bold"))
+            last = self.create_text(lx + dx, ty, text=it["title"], anchor="nw", fill=fade(c["text"]),
+                                    font=(HEAD, 10, "bold"))
             for text, fg, font in ((it["sub"], col, (FONT, 9, "bold")), (it.get("detail"), c["muted"], f_sub)):
                 if text:
-                    last = self.create_text(lx, self.bbox(last)[3], text=text, anchor="nw", fill=fg,
+                    last = self.create_text(lx + dx, self.bbox(last)[3], text=text, anchor="nw", fill=fade(fg),
                                             font=font, width=text_w)
-            y1 = max(self.bbox(last)[3] + px(10), y0 + tile + px(14))
-            cy = (y0 + y1) / 2
-            if i == self.hover:
+            full_y1 = max(self.bbox(last)[3] + px(10), y0 + tile + px(14))
+            shut = min(1.0, max(0.0, (lv - 0.5) / 0.5)) if getattr(self, "_collapse", True) else 0.0
+            # (one row: its space closes once it has mostly faded; Clear all: rows leave in place)
+            y1 = y0 + (full_y1 - y0) * (1 - shut * shut * (3 - 2 * shut))
+            cy = (y0 + full_y1) / 2
+            hov = not lv and self.hover in (("row", i), ("x", i))
+            if hov:
                 # Row under the pointer: accent tint plus a bar on the left, behind the row's text.
                 hl = round_rect(self, px(8), y0 + px(3), W - px(14), y1 - px(3), px(12),
-                                fill=blend(c["surface"], c["accent"], 0.12), outline="")
+                                fill=blend(surf, c["accent"], 0.12), outline="")
                 bar = round_rect(self, px(8), y0 + px(12), px(12), y1 - px(12), px(2),
                                  fill=c["accent"], outline="")
                 for item in (bar, hl):
                     self.tag_raise(item, panel_bg)              # just above the panel background
-            tint = blend(c["surface"], col, 0.16)
-            round_rect(self, tx, cy - tile / 2, tx + tile, cy + tile / 2, px(10), fill=tint, outline="")
-            self._icon(it["icon"], tx + tile / 2, cy, col, tint)
-            cx = W - px(26)
-            self.create_line(cx - px(4), cy - px(6), cx + px(2), cy, cx - px(4), cy + px(6),
-                             fill=c["muted"], width=max(2, px(2)), capstyle="round", joinstyle="round")
+            tint = fade(blend(surf, col, 0.16))
+            round_rect(self, tx + dx, cy - tile / 2, tx + dx + tile, cy + tile / 2, px(10), fill=tint, outline="")
+            self._icon(it["icon"], tx + dx + tile / 2, cy, fade(col), tint)
+            cx = W - px(28)
+            if hov:                                          # the row's clear button
+                on_x = self.hover == ("x", i)
+                xr = px(13)
+                if on_x:
+                    self.create_oval(cx - xr, cy - xr, cx + xr, cy + xr, outline="",
+                                     fill=blend(blend(surf, c["accent"], 0.12), c["bad"], 0.22))
+                xc, xs = (c["bad"] if on_x else c["muted"]), px(4.5)
+                for a1, b1 in ((-1, -1), (-1, 1)):
+                    self.create_line(cx + a1 * xs, cy + b1 * xs, cx - a1 * xs, cy - b1 * xs, fill=xc,
+                                     width=max(2, px(2)), capstyle="round")
+            else:
+                self.create_line(cx + dx - px(4), cy - px(6), cx + dx + px(2), cy, cx + dx - px(4), cy + px(6),
+                                 fill=fade(c["muted"]), width=max(2, px(2)), capstyle="round", joinstyle="round")
             vis0, vis1 = max(y0, view_top), min(y1, view_bot)
-            if vis1 > vis0:                                  # only the visible part is clickable
-                self._hits.append((vis0, vis1, it["open"]))
-            if i < n - 1:
-                self.create_line(lx, y1, W - pad, y1, fill=blend(c["surface"], c["border"], 0.6))
+            if vis1 > vis0 and not lv:                       # only the visible part is clickable
+                self._hits.append((cx - px(18), max(cy - px(18), vis0), cx + px(18), min(cy + px(18), vis1),
+                                   ("x", i), lambda i=i: self.dismiss([i])))
+                self._hits.append((0, vis0, W, vis1, ("row", i), it["open"]))
+            if i < n - 1 and lv < 1:
+                self.create_line(lx, y1, W - pad, y1, fill=fade(blend(surf, c["border"], 0.6)))
             y = y1
         content_h = y + self.scroll - head_h + px(4)
         self.max_scroll = max(0, content_h - (view_bot - view_top))
+        if self.max_scroll < 2:                          # (rounding, not real overflow)
+            self.max_scroll = 0
 
         # ---- header (covers rows scrolled up under it) ----
         self.create_rectangle(0, 0, W, head_h, fill=c["surface"], outline="")
         y = px(16)
         t = self.create_text(pad, y + self._lh(f_title) / 2, text="Notifications", anchor="w",
                              fill=c["text"], font=f_title)
-        if n:
+        n = len(self.items) - len(self._leaving)
+        if n > 0 and self.on_clear:
+            ca = self.create_text(W - pad, y + self._lh(f_title) / 2, text="Clear all", anchor="e",
+                                  fill=c["accent"], font=(HEAD, 9, "bold"))
+            cb = self.bbox(ca)
+            box = (cb[0] - px(10), cb[1] - px(5), cb[2] + px(10), cb[3] + px(5))
+            if self.hover == ("clear",):
+                bg = round_rect(self, *box, px(9), fill=blend(c["surface"], c["accent"], 0.14), outline="")
+                self.tag_lower(bg, ca)
+            self._hits.append((*box, ("clear",), self.clear_all))
+        if n > 0:
             b = self.bbox(t)
             pill = self.create_text(b[2] + px(18), y + self._lh(f_title) / 2, text=str(n), fill="#ffffff",
                                     font=(HEAD, 9, "bold"))
@@ -15734,12 +15851,12 @@ class NotificationPanel(tk.Canvas):
         self.create_line(px(1), view_bot, W - px(1), view_bot, fill=c["border"])
         fy0 = view_bot + px(10)
         fy1 = fy0 + foot_btn
-        if len(self._hits) == self.hover and self.check_enabled:
+        if self.hover == ("check",) and self.check_enabled:
             round_rect(self, pad, fy0, W - pad, fy1, px(10), fill=blend(c["surface"], c["accent"], 0.12), outline="")
         self.create_text(W / 2, (fy0 + fy1) / 2,
                          text="Check everything" if self.check_enabled else "Checking…",
                          fill=c["accent"] if self.check_enabled else c["muted"], font=(HEAD, 10, "bold"))
-        self._hits.append((fy0, fy1, self.on_check if self.check_enabled else None))
+        self._hits.append((pad, fy0, W - pad, fy1, ("check",), self.on_check if self.check_enabled else None))
 
         # ---- rounded corners (see-through outside them) and the border, on top of everything ----
         r, x1, y1 = px(16), W - 1, H - 1
@@ -15756,7 +15873,7 @@ class NotificationPanel(tk.Canvas):
             t0 = view_top + px(6) + (track - thumb) * self.scroll / self.max_scroll
             self.create_line(W - px(7), t0, W - px(7), t0 + thumb, fill=blend(c["surface"], c["muted"], 0.5),
                              width=max(3, px(4)), capstyle="round")
-        return int(head_h + content_h + foot_h)
+        return int(math.ceil(head_h + content_h + foot_h))
 
     def _wheel(self, e):
         if self.max_scroll <= 0 or self.closed:
@@ -15855,44 +15972,105 @@ class HealthRing(tk.Canvas):
 
 
 class BellButton(tk.Canvas):
-    """Round bell with a red count badge (things that need attention)."""
+    """Round bell with a red count badge (things that need attention). Everything that moves
+    (the ring, the hover glow, the badge popping in, pulsing and shrinking away) runs on one
+    clock-timed frame loop, so a slow frame skips ahead rather than stuttering."""
+
+    RING_MS, HOVER_MS, BADGE_MS = 950, 170, 340
 
     def __init__(self, parent, app, command):
         self.app, self.px = app, app.px
         size = app.px(44)
         super().__init__(parent, width=size + app.px(8), height=size + app.px(4), highlightthickness=0, bd=0, cursor="hand2")
         self.count = 0
+        self.shown = 0                                   # the number in the badge (the old one while it shrinks away)
+        self.badge = 0.0                                 # badge scale: 0 hidden, 1 normal (overshoots when popping)
         self.angle = self.clapper = 0.0                  # swing in degrees while ringing
-        self._ring_job = None
+        self.hov = 0.0                                   # hover glow 0..1
+        self._primed = False                             # the first count (at start-up) just shows
+        self._anims = {}                                 # name -> (start, ms, fn(progress))
+        self._job = None
         self.bind("<Button-1>", lambda _e: command())
+        self.bind("<Enter>", lambda _e: self._hover(1.0))
+        self.bind("<Leave>", lambda _e: self._hover(0.0))
         self.bind("<Configure>", lambda _e: self.redraw())
 
-    def set_count(self, n):
-        self.count = n
-        self.redraw()
+    # ---- the frame loop ----------------------------------------------------------------
+    def _animate(self, name, ms, fn):
+        if not windows_animations_on():
+            fn(1.0)
+            self.redraw()
+            return
+        self._anims[name] = (time.perf_counter(), ms, fn)
+        if self._job is None:
+            self._tick()
 
-    RING_MS = 650
+    def _tick(self):
+        self._job = None
+        now = time.perf_counter()
+        t_first = min((t0 for t0, _ms, _fn in self._anims.values()), default=now)
+        for name, (t0, ms, fn) in list(self._anims.items()):
+            k = min(1.0, (now - t0) * 1000 / ms)
+            fn(k)
+            if k >= 1.0:
+                del self._anims[name]
+        try:
+            self.redraw()
+            if self._anims:
+                self._job = self.after(frame_delay(t_first, NotificationPanel.FRAME_MS), self._tick)
+        except tk.TclError:                              # gone with the window
+            self._anims.clear()
+
+    # ---- what moves --------------------------------------------------------------------
+    def _hover(self, to):
+        start = self.hov
+
+        def fn(k):
+            self.hov = start + (to - start) * (1 - (1 - k) ** 3)
+        self._animate("hover", self.HOVER_MS, fn)
 
     def ring(self):
-        """Swing the bell from its top like it is ringing: a damped back-and-forth, with the
+        """Swing the bell from its top like it is ringing: a spring that settles, with the
         clapper trailing a little behind."""
-        if self._ring_job is not None:
-            self.after_cancel(self._ring_job)
-        t0 = time.perf_counter()
-
-        def step():
-            self._ring_job = None
-            t = (time.perf_counter() - t0) * 1000 / self.RING_MS
-            if t >= 1.0:
+        def fn(k):
+            if k >= 1.0:
                 self.angle = self.clapper = 0.0
-                self.redraw()
                 return
-            decay = (1 - t) ** 2
-            self.angle = 16 * decay * math.sin(2 * math.pi * 2.5 * t)
-            self.clapper = 22 * decay * math.sin(2 * math.pi * 2.5 * t - 0.9)
+            d = math.exp(-3.4 * k) * (1 - k)             # dies away smoothly, exactly 0 at the end
+            w = 2 * math.pi * 2.6 * k
+            self.angle = 15 * d * math.sin(w)
+            self.clapper = 24 * d * math.sin(w - 1.15)
+        self._animate("ring", self.RING_MS, fn)
+
+    def set_count(self, n):
+        old, self.count = self.count, n
+        if not self._primed:                             # start-up: just show it
+            self._primed = True
+            self.shown, self.badge = n, (1.0 if n else 0.0)
             self.redraw()
-            self._ring_job = self.after(frame_delay(t0, NotificationPanel.FRAME_MS), step)
-        step()
+            return
+        if n == old:
+            self.redraw()
+            return
+        if n and not old:                                # pops in, overshooting a little
+            self.shown = n
+
+            def fn(k):
+                c1, c3 = 1.9, 2.9
+                self.badge = 1 + c3 * (k - 1) ** 3 + c1 * (k - 1) ** 2
+        elif not n:                                      # shrinks away, then the number goes
+            def fn(k):
+                self.badge = 1 - k * k * (3 - 2 * k)
+                if k >= 1.0:
+                    self.shown = 0
+        else:                                            # a new number: a soft pulse
+            self.shown = n
+
+            def fn(k):
+                self.badge = 1 + 0.24 * math.sin(math.pi * k) * (1 - k * 0.3)
+        self._animate("badge", self.BADGE_MS, fn)
+        if n > old:
+            self.ring()                                  # something new: the bell rings by itself
 
     @aa_drawn
     def redraw(self):
@@ -15904,9 +16082,9 @@ class BellButton(tk.Canvas):
         self.configure(bg=c["surface"])                  # it sits in the Dashboard's header card
         s = px(44)
         cx, cy = s / 2 + px(2), s / 2 + px(3)
-        field = blend(c["surface"], c["text"], 0.05)
+        field = blend(c["surface"], blend(c["text"], c["accent"], 0.45 * self.hov), 0.05 + 0.09 * self.hov)
         self.create_oval(cx - s / 2 + 1, cy - s / 2 + 1, cx + s / 2 - 1, cy + s / 2 - 1, fill=field, outline=field)
-        col = c["text"]
+        col = blend(c["text"], c["accent"], 0.35 * self.hov)
         # Bell outline as points (so it can swing): dome, sides, flared foot. Rotated about
         # the top of the dome by self.angle; the clapper hangs from there by self.clapper.
         piv_x, piv_y = cx, cy - px(9)
@@ -15919,15 +16097,18 @@ class BellButton(tk.Canvas):
         pts = [(cx + px(7), cy - px(1)), (cx + px(7), cy + px(4)), (cx + px(9), cy + px(6)),
                (cx - px(9), cy + px(6)), (cx - px(7), cy + px(4)), (cx - px(7), cy - px(1))]
         pts += [(cx - px(7) * math.cos(math.radians(a)), cy - px(1) - px(8) * math.sin(math.radians(a)))
-                for a in range(0, 181, 15)]               # dome, left to right
+                for a in range(0, 181, 6)]                # dome, left to right (fine steps: no facets as it swings)
         flat = [v for p in pts for v in rot(*p, self.angle)]
         self.create_line(*flat, fill=col, width=max(2, px(2)), joinstyle="round", capstyle="round")
         kx, ky = rot(cx, cy + px(9), self.clapper)
         self.create_oval(kx - px(2.5), ky - px(2), kx + px(2.5), ky + px(2), fill=col, outline="")
-        if self.count:
-            bx, by, r = cx + px(12), cy - px(12), px(9)
-            self.create_oval(bx - r, by - r, bx + r, by + r, fill=c["bad"], outline=c["surface"], width=px(2))
-            self.create_text(bx, by, text=str(min(self.count, 9)), fill="#ffffff", font=(HEAD, 8, "bold"))
+        if self.shown and self.badge > 0.02:
+            bx, by, r = cx + px(12), cy - px(12), px(9) * self.badge
+            self.create_oval(bx - r, by - r, bx + r, by + r, fill=c["bad"], outline=c["surface"],
+                             width=max(1.0, px(2) * min(1.0, self.badge)))
+            if self.badge > 0.45:
+                size = max(5, int(round(8 * min(1.15, self.badge))))
+                self.create_text(bx, by, text=str(min(self.shown, 9)), fill="#ffffff", font=(HEAD, size, "bold"))
 
 
 PAGE_KEYWORDS = {         # extra words the Dashboard's search finds each page by
@@ -16518,6 +16699,36 @@ class DashboardTab(ttk.Frame):
                      icon=a["icon"], detail=a["detail"], open=lambda: self._open(self.app.monitor_tab))
                 for k, a in w.active.items() if not k.startswith("disk:")]
 
+    @staticmethod
+    def _note_sig(it):
+        """What a notification says (without its "x minutes ago"): a cleared one shows again
+        only when this changes, e.g. 1 driver update becomes 2."""
+        return f"{it['title']}|{str(it.get('sub') or '').split('  ·  ')[0]}|{it.get('detail') or ''}"
+
+    def _cleared(self):
+        d = self.app.settings.setdefault("dash", {})
+        if not isinstance(d.get("cleared"), dict):
+            d["cleared"] = {}
+        return d["cleared"]
+
+    def _shown_notifications(self):
+        """The bell's notifications minus the cleared ones. A cleared one that changed or went
+        away is forgotten, so it can show again."""
+        items, cl = self._notifications(), self._cleared()
+        now = {it["title"]: self._note_sig(it) for it in items}
+        for title in [t for t, sig in cl.items() if now.get(t) != sig]:
+            del cl[title]
+        return [it for it in items if cl.get(it["title"]) != self._note_sig(it)]
+
+    def clear_notifications(self, titles=None):
+        """Clear these notifications (by title; None: all of them) from the bell."""
+        cl = self._cleared()
+        for it in self._notifications():
+            if titles is None or it["title"] in titles:
+                cl[it["title"]] = self._note_sig(it)
+        save_settings(self.app.settings)
+        self.refresh()
+
     def toggle_notifications(self):
         """Bell click: open the panel, or close it if it is already open."""
         if self._panel is not None:
@@ -16527,9 +16738,10 @@ class DashboardTab(ttk.Frame):
         app = self.app
         self.bell_btn.ring()
         self._panel = NotificationPanel(
-            app, self.bell_btn, self._notifications(),
+            app, self.bell_btn, self._shown_notifications(),
             f"Last check: {dash_ago(last)}" if last else "Nothing checked yet",
-            self.check_all, not (app.busy or self._step_i >= 0), self._panel_closed)
+            self.check_all, not (app.busy or self._step_i >= 0), self._panel_closed,
+            on_clear=self.clear_notifications)
 
     def _panel_closed(self):
         self._panel = None
@@ -16554,7 +16766,7 @@ class DashboardTab(ttk.Frame):
         full = [d for d in drives if d["pct"] >= 90]
         n_att = len(attention) + (1 if full else 0) + len(self._live_alerts())
         last = self._last_check()
-        self.bell_btn.set_count(n_att)
+        self.bell_btn.set_count(len(self._shown_notifications()))      # cleared ones don't count
         self.ring.set(self.health(drives)[0])
         self._show_plan()
         app.set_nav_badge(self, str(n_att) if n_att else ("✓" if last else None),

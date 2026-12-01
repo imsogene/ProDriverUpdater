@@ -3710,6 +3710,10 @@ def _clean_dash(d):
             key = {"pkg:VC++ Redistributable": "pkg:VC++"}.get(str(key), str(key))   # the page's old name
             res[key] = good
     out: "dict[str, typing.Any]" = {"res": res}
+    cl = d.get("cleared")
+    if isinstance(cl, dict):                     # notifications cleared from the bell: {title: what it said}
+        out["cleared"] = {str(k)[:200]: str(v)[:600] for k, v in list(cl.items())[:60]
+                          if isinstance(k, str) and isinstance(v, str)}
     for key in ("upd_hist", "free_hist", "health_hist"):
         hist = d.get(key)
         out[key] = [[float(x[0]), int(x[1])] for x in hist
