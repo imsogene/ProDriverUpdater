@@ -11594,6 +11594,86 @@ class ResultsList(EnterAnim, tk.Canvas):
         self.bind("<Button-1>", self._click)
         self.bind("<Button-3>", self._menu)
         self.bind("<MouseWheel>", self._wheel)
+        self.configure(takefocus=1)
+        for key, fn in (("<Up>", lambda: self._key_move(-1)), ("<Down>", lambda: self._key_move(1)),
+                        ("<Prior>", lambda: self._key_move(-8)), ("<Next>", lambda: self._key_move(8)),
+                        ("<Home>", lambda: self._key_move(-10 ** 6)), ("<End>", lambda: self._key_move(10 ** 6)),
+                        ("<space>", self._key_tick), ("<Return>", self._key_open),
+                        ("<Left>", lambda: self.panel.head.go_tab(-1)), ("<Right>", lambda: self.panel.head.go_tab(1)),
+                        ("<Control-a>", self._key_all), ("<Control-A>", self._key_all),
+                        ("<App>", self._key_menu), ("<Shift-F10>", self._key_menu)):
+            self.bind(key, lambda _e, f=fn: (f(), "break")[1])
+        self._kbd = False                                 # the highlight came from the keyboard
+
+    # ---- keyboard ----------------------------------------------------------------
+    def _row_keys(self):
+        return [(key, data) for kind, key, _h, data in self._layout() if kind == "row"]
+
+    def _key_move(self, step):
+        rows = self._row_keys()
+        if not rows:
+            return
+        keys = [k for k, _d in rows]
+        cur = self.hover[1] if self.hover and self.hover[0] == "row" and self.hover[1] in keys else None
+        i = 0 if cur is None and step > 0 else len(keys) - 1 if cur is None else \
+            max(0, min(len(keys) - 1, keys.index(cur) + step))
+        self._kbd, self.hot_more = True, None
+        self._scroll_to(keys[i])
+        self._set_hover(("row", keys[i]))
+
+    def _scroll_to(self, key):
+        """Scroll just enough to show the row."""
+        y = 0
+        for kind, k, h, _d in self._layout():
+            if kind == "row" and k == key:
+                H = self.winfo_height()
+                if y < self.top:
+                    self.top = float(y)
+                elif y + h > self.top + H:
+                    self.top = float(y + h - H)
+                self.redraw()
+                return
+            y += h
+
+    def _key_row(self):
+        if not (self.hover and self.hover[0] == "row"):
+            return None
+        return next(((k, d) for k, d in self._row_keys() if k == self.hover[1]), None)
+
+    def _key_tick(self):
+        r = self._key_row()
+        if r is None:
+            return
+        key, data = r
+        if data.get("tick") is not None:
+            self.panel.src.rp_tick(key)
+        elif data.get("switch") is not None:
+            self.panel.src.rp_switch(key)
+
+    def _key_open(self):
+        r = self._key_row()
+        if r is None:
+            return
+        key, data = r
+        src = self.panel.src
+        if data.get("more") and hasattr(src, "rp_more"):
+            src.rp_more(key)
+        else:
+            src.rp_select(key)
+
+    def _key_all(self):
+        src = self.panel.src
+        if src.rp_all()[0] is not None:
+            src.rp_tick_all()
+
+    def _key_menu(self):
+        r = self._key_row()
+        if r is None or not hasattr(self.panel.src, "rp_menu"):
+            return
+        for kind, key, y0, y1, _d in self._rows:
+            if kind == "row" and key == r[0]:
+                self.panel.src.rp_menu(key, self.winfo_rootx() + self.px(120), self.winfo_rooty() + int(y1))
+                return
 
     def rebuild(self, keep_top=True):
         if not keep_top:
@@ -11660,6 +11740,7 @@ class ResultsList(EnterAnim, tk.Canvas):
         return bool(h and h[0] == "row" and h[2].get("more") and x > self.winfo_width() - self.px(self.MORE_W))
 
     def _motion(self, e):
+        self._kbd = False
         h = self._hit(e.y)
         more = h[1] if self._on_more(h, e.x) else None
         if more != self.hot_more:
@@ -11668,6 +11749,7 @@ class ResultsList(EnterAnim, tk.Canvas):
         self._set_hover(h)
 
     def _click(self, e):
+        self.focus_set()                                  # so the arrow keys work here next
         h = self._hit(e.y)
         if h is None:
             return
@@ -11785,6 +11867,9 @@ class ResultsList(EnterAnim, tk.Canvas):
                 self.create_line(0, y, W, y, fill=hair, width=1)
                 if on:
                     self.create_rectangle(0, y, px(3), y + h, fill=c["accent"], outline="")
+                if hov and self._kbd:                    # the keyboard cursor: a clear accent outline
+                    t = max(1.0, px(1.6))
+                    self.create_rectangle(px(3), y + px(3), W - px(3), y + h - px(3), outline=c["accent"], width=t)
                 if data.get("tick") is not None:
                     draw_tick_box(self, px(58), cy, px(20), data["tick"], c, px, bg=fill)
                 tx = px(91)
@@ -12405,6 +12490,16 @@ class UpdateInfoDialog:
         self.cv.bind("<Button-1>", self._click)
         self.card.bind("<Escape>", lambda _e: self.close())
         self.dim.bind("<Button-1>", lambda _e: self.close())
+        # keyboard: Tab / arrows move between the buttons, Enter or Space presses the one lit
+        try:
+            self._back_to = app.focus_get()                   # focus returns here when it closes
+        except (tk.TclError, KeyError):
+            self._back_to = None
+        for key, step in (("<Tab>", 1), ("<Shift-Tab>", -1), ("<Right>", 1), ("<Left>", -1),
+                          ("<Down>", 1), ("<Up>", -1)):
+            self.card.bind(key, lambda _e, s=step: (self._key_step(s), "break")[1])
+        for key in ("<Return>", "<space>"):
+            self.card.bind(key, lambda _e: (self._key_press(), "break")[1])
         for w, a in ((self.dim, 0.0), (self.card, 0.0)):
             try:
                 w.attributes("-alpha", a)
@@ -12492,6 +12587,11 @@ class UpdateInfoDialog:
                     w.destroy()
                 except tk.TclError:
                     pass
+            try:
+                if self._back_to is not None and self._back_to.winfo_exists():
+                    self._back_to.focus_force()           # (the app window must become active again too)
+            except tk.TclError:
+                pass
         self._fade(1.0, 0.0, 0.12, then=gone)
 
     def _hit(self, x, y):
@@ -12505,6 +12605,24 @@ class UpdateInfoDialog:
 
     def _motion(self, e):
         self._set_hot(self._hit(e.x, e.y))
+
+    def _key_step(self, step):
+        n = len(self.buttons)
+        if n:
+            self._set_hot(((self.hot if isinstance(self.hot, int) else -1 if step > 0 else n) + step) % n)
+
+    def _key_press(self):
+        if isinstance(self.hot, int):
+            k = self.hot
+        else:
+            k = next((i for i, b in enumerate(self.buttons) if b[2]), None)      # the first real action
+            if k is None:
+                self.close()
+                return
+        cmd = self.buttons[k][2]
+        self.close()
+        if cmd:
+            self.app.after(10, cmd)
 
     def _click(self, e):
         k = self._hit(e.x, e.y)
@@ -13184,6 +13302,7 @@ class ResultsHeader(tk.Canvas):
         self.app, self.px = app, app.px
         self._aa_p = None
         self.title, self.tabs, self.active = title, list(tabs), 0
+        self._searching = False                           # the search box is open (clicked or Ctrl+F)
         self.on_tab, self.on_search, self.placeholder = on_tab, on_search, placeholder
         self.f_title = tkfont.Font(root=self, family=FONT, size=12, weight="bold")
         self.f_tab = tkfont.Font(root=self, family=FONT, size=10, weight="bold")
@@ -13196,7 +13315,7 @@ class ResultsHeader(tk.Canvas):
         self.entry = tk.Entry(self, textvariable=self.var, bd=0, highlightthickness=0, relief="flat",
                               font=self.f_search)
         self.entry.bind("<FocusIn>", lambda _e: self.redraw())
-        self.entry.bind("<FocusOut>", lambda _e: self.redraw())
+        self.entry.bind("<FocusOut>", lambda _e: (setattr(self, "_searching", False), self.redraw()))
         self.entry.bind("<Escape>", lambda _e: (self.var.set(""), self.focus_set()))
         self.bind("<Configure>", lambda _e: self.redraw())
         self.bind("<Motion>", self._motion)
@@ -13215,6 +13334,25 @@ class ResultsHeader(tk.Canvas):
         self.redraw()
 
     SLIDE_S = 0.30
+
+    def go_tab(self, step):
+        """The next or previous tab (keyboard), as a click on it would."""
+        if len(self.tabs) < 2:
+            return
+        to = (self.active + step) % len(self.tabs)
+        self.slide_from(self.active, to)
+        if self.on_tab:
+            self.on_tab(to)
+
+    def focus_search(self):
+        if not self.on_search:
+            return False
+        self._searching = True
+        self.redraw()
+        self.update_idletasks()                           # the box is placed first, so it can take focus
+        self.entry.focus_force()
+        self.entry.select_range(0, "end")
+        return True
 
     def slide_from(self, frm, to=None):
         """Open tab `to` (default: the open one), its highlight sliding over from tab `frm`."""
@@ -13286,7 +13424,7 @@ class ResultsHeader(tk.Canvas):
             p.line((x0 + ph / 2, ty, x1 - ph / 2, ty), edge, ph, cap="round")
             p.line((x0 + ph / 2, ty, x1 - ph / 2, ty), bg, ph - 2 * max(1.0, px(1)), cap="round")
             draw_info_icon(self, "search", x0 + px(21), ty, px(14), blend(bg, c["text"], 0.45))
-            if focused or self.var.get():
+            if focused or self.var.get() or self._searching:
                 self.entry.configure(bg=bg, fg=c["text"], insertbackground=c["text"])
                 self.create_window(x0 + px(36), ty, anchor="w", window=self.entry, width=int(pw - px(52)),
                                    height=px(22))
@@ -21625,6 +21763,14 @@ class App(tk.Tk):
         self.palette = CommandPalette(self)            # Ctrl+K from anywhere
         self.bind_all("<Control-k>", self.palette.toggle)
         self.bind_all("<Control-K>", self.palette.toggle)
+        for i in range(9):                                # Ctrl+1..9: the sidebar's pages, top down
+            self.bind_all(f"<Control-Key-{i + 1}>", lambda _e, i=i: self._key_page(i))
+        # (on the window's own tag, which runs before Tk's Tab-to-next-widget on "all")
+        self.bind("<Control-Tab>", lambda _e: self._key_page_step(1))
+        self.bind("<Control-Shift-Tab>", lambda _e: self._key_page_step(-1))
+        self.bind_all("<F5>", lambda _e: self._key_scan())
+        self.bind_all("<Control-f>", lambda _e: self._key_search())
+        self.bind_all("<Control-F>", lambda _e: self._key_search())
         self.alerts = AlertWatcher(self)                # CPU / memory / heat / disk alerts
         self.alerts.on_sensors(self.monitor_tab.show_sensors)
         self.side_nav.refresh()
@@ -22565,6 +22711,54 @@ class App(tk.Tk):
             return
         if widget in (self.cleaner, self.junk):
             self.cleanup.show(widget)
+
+    # ---- keyboard shortcuts --------------------------------------------------------
+    def _key_page(self, i):
+        tabs = self.top_nb.tabs()
+        if i < len(tabs) and not isinstance(self.focus_get(), tk.Entry):
+            self.top_nb.select(tabs[i])
+        return "break"
+
+    def _key_page_step(self, step):
+        tabs = self.top_nb.tabs()
+        if tabs:
+            self.top_nb.select(tabs[(self.top_nb.index("current") + step) % len(tabs)])
+        return "break"
+
+    def _visible_in_page(self, cls):
+        """Widgets of a class shown on the open page (the first found first)."""
+        try:
+            page = self.nametowidget(self.top_nb.select())
+        except (tk.TclError, KeyError):
+            return []
+        out, todo = [], [page]
+        while todo:
+            w = todo.pop(0)
+            if isinstance(w, cls) and w.winfo_ismapped():
+                out.append(w)
+            todo += w.winfo_children()
+        return out
+
+    def _key_scan(self):
+        """F5: start the open page's scan (its orb), or scan again from its results."""
+        if self.busy:
+            return "break"
+        for orb in self._visible_in_page(ScanOrb):
+            if orb.mode == "idle":
+                orb.start()
+                return "break"
+        for panel in self._visible_in_page(ResultsPanel):
+            if not panel.src.rp_busy():
+                panel.src.rp_rescan()
+                return "break"
+        return "break"
+
+    def _key_search(self):
+        """Ctrl+F: the open page's search box."""
+        for panel in self._visible_in_page(ResultsPanel):
+            if panel.head.focus_search():
+                break
+        return "break"
 
     def set_nav_badge(self, where, text, kind="warn"):
         """Small status pill on a sidebar item. where: a page widget (or a section inside a
