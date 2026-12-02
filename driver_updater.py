@@ -10412,15 +10412,18 @@ class ScanOrb(tk.Canvas):
         # keeps the plain layout.
         self._info = None
         if self.info_key() in SCAN_INFO and w >= px(640):
+            # No line of text under the orb here (the notes say what a scan does); while it
+            # works, the notes are hidden and the step being worked on shows in their place.
             info_h = px(172)
-            r = min(px(104), w * 0.13, (h - chips_h - info_h - px(92)) / 2.84)
+            r = min(px(104), w * 0.13, (h - chips_h - info_h - px(58)) / 2.84)
             if r >= px(54):
                 reach = r * 1.42
-                total = 2 * reach + px(22) + px(34) + info_h + px(14) + chips_h
+                total = 2 * reach + px(10) + info_h + px(14) + chips_h
                 cy = max(px(4), (h - total) / 2) + reach
                 hint_y = cy + reach + px(22)
-                self._info = (hint_y + px(34), info_h)
-                return r, cy, hint_y, hint_y + px(34) + info_h + px(14), cols, chip_h, gap, hint_y + px(74)
+                info_y = cy + reach + px(10)
+                self._info = (info_y, info_h)
+                return r, cy, hint_y, info_y + info_h + px(14), cols, chip_h, gap, hint_y + px(74)
         r = max(px(56), min(px(150), w * 0.16, (h - chips_h - px(166)) / 3.0))
         reach = r * 1.42                                  # glow and orbit reach this far
         total = 2 * reach + px(30) + px(24) + px(72) + chips_h    # room for Abort Scan too
@@ -10450,8 +10453,13 @@ class ScanOrb(tk.Canvas):
                 hint = self._draw_orb(c, px, bg, cx, cy, rr, now, busy, breathe, anim)
             finally:
                 self._p_now = None
-        self.create_text(cx, hint_y, text=hint, font=self.f_small, fill=c["muted"],
-                         width=max(px(200), w - px(80)), justify="center")
+        # Idle, the page's own line under its title (and the notes, where shown) already say
+        # what a scan does, so the orb repeats nothing; a status ("Scan aborted", "Another task
+        # is running") still shows, in place of the notes.
+        status = self.mode != "idle" or (hint and hint != self.idle_hint())
+        if status:
+            self.create_text(cx, hint_y, text=hint, font=self.f_small, fill=c["muted"],
+                             width=max(px(200), w - px(80)), justify="center")
         self._abort = None
         if self.mode == "scan":                          # Abort Scan, only while scanning
             label = "Abort Scan"
@@ -10466,7 +10474,7 @@ class ScanOrb(tk.Canvas):
             self._abort = (x0, y0, x0 + bw, y0 + bh)
         with AALayer(self, self._aa_chips, bg):
             self._chips(c, w, chips_y, cols, chip_h, gap)
-        if self._info and self.mode == "idle":           # (while it works, Abort Scan has this room)
+        if self._info and not status:                    # (while it works, Abort Scan has this room)
             self._draw_info(c, w, *self._info)
 
     def _draw_info(self, c, w, y0, hh):
