@@ -1614,12 +1614,13 @@ class PillTabs(tk.Canvas):
 
 
 class GradientButton(tk.Canvas):
-    """Material-style gradient pill button, a drop-in for ttk.Button (text=, command=,
-    style=, state=, width= in characters; configure/cget/["key"] all work).
-      style "Accent.TButton" (primary): filled with the gradient, white text
-      style "TButton" (secondary):      gradient outline; hover fills the chevron circle
-    Pressed and disabled states are drawn too. Buttons cycle through PILL_GRADIENTS
-    in the order they are added to the same container, like the pill tabs."""
+    """The app's pill button, a drop-in for ttk.Button (text=, command=, style=, state=,
+    width= in characters; configure/cget/["key"] all work). Drawn by draw_hollow_pill:
+      style "Accent.TButton" (primary): a thin gradient outline
+      style "TButton" (secondary):      a thin soft outline
+    both hollow; pointed at, the pill grows outwards into the room left round it and its
+    outline brightens (eased, see pill_hover). Pressed and disabled are drawn too. Primary
+    buttons cycle through PILL_GRADIENTS in the order they are added to a container."""
 
     _live = []
     _c = None
@@ -1631,8 +1632,8 @@ class GradientButton(tk.Canvas):
         PILL_GRADIENTS (by default buttons sharing a parent take them in turn)."""
         top = parent.winfo_toplevel()
         self.px = getattr(top, "px", lambda n: int(n))
-        self._h = 30 if compact else 36
-        super().__init__(parent, height=self.px(self._h), width=self.px(80),
+        self._h = 30 if compact else 36                  # the pill at rest; it grows into GROW round it
+        super().__init__(parent, height=self.px(self._h + 2 * self.GROW[1]), width=self.px(80),
                          highlightthickness=0, bd=0, takefocus=1, **kw)
         self._text, self._command, self._style = str(text), command, style
         self._state, self._chars = state, width
@@ -1650,6 +1651,8 @@ class GradientButton(tk.Canvas):
         self.bind("<Return>", lambda _e: self.invoke())
         self.bind("<space>", lambda _e: self.invoke())
         self._resize()
+
+    GROW = (6, 3)                                        # px it grows by each side when pointed at
 
     # ---- ttk.Button-compatible interface ----------------------------------------
     _OWN = ("text", "command", "style", "state", "width")
@@ -1735,11 +1738,12 @@ class GradientButton(tk.Canvas):
 
     # ---- drawing ---------------------------------------------------------------------
     def _resize(self):
-        h = self.px(self._h)
+        gx, gy = self.GROW
+        h = self.px(self._h + 2 * gy)
         tw = self.font.measure(self._text)
         if self._chars:
             tw = max(tw, int(self._chars) * self.font.measure("0"))
-        w = self.px(18) + tw + self.px(8) + h            # padding + label + chevron circle
+        w = 2 * self.px(gx) + 2 * self.px(22 if self._h > 30 else 18) + tw    # room to grow + padding + label
         if int(float(super().cget("width"))) != w:
             super().configure(width=w, height=h)
 
@@ -1804,6 +1808,11 @@ class GradientButton(tk.Canvas):
 
     @classmethod
     def prewarm_jobs(cls, cur, other, styles=None):
+        """(Nothing to prepare now: the pills are drawn as shapes, quickly, each time.)"""
+        return []
+
+    @classmethod
+    def _old_prewarm_jobs(cls, cur, other, styles=None):
         """Pictures every live button may need right after switching from theme colours cur
         to other (resting state, enabled and greyed out: buttons grey out while a task runs),
         as (button, key) jobs. styles: {button: style it will have in the other theme}, for
@@ -1830,6 +1839,7 @@ class GradientButton(tk.Canvas):
                     jobs.append((b, key))
         return jobs
 
+    @aa_drawn
     def _draw(self):
         c = self._c
         if not c:
@@ -1839,12 +1849,18 @@ class GradientButton(tk.Canvas):
             return
         bg = self._parent_bg()
         super().configure(bg=bg)
-        key, fg = self._spec(c, bg, self.hover, self.pressed)
-        img = self._render(key)
         self.delete("all")
-        self.create_image(0, 0, image=img, anchor="nw")
-        text_cx = (self.px(18) + w - h - self.px(8) + self.px(8)) / 2
-        self.create_text(text_cx, h / 2, text=self._text, font=self.font, fill=fg)
+        enabled = self._state != "disabled"
+        hv = pill_hover(self, 0, self.hover and enabled, self._draw)
+        gx, gy = self.px(self.GROW[0]), self.px(self.GROW[1])
+        primary = self._style.startswith("Accent")
+        p = self._aa_p
+        if p is None:
+            return
+        fg = draw_hollow_pill(p, gx, gy, w - gx, h - gy, c, bg, "primary" if primary else "outline", enabled,
+                              hv, self.pressed, grad=PILL_GRADIENTS[self.grad_index % len(PILL_GRADIENTS)],
+                              grow=(gx, gy))
+        self.create_text(w / 2, h / 2, text=self._text, font=self.font, fill=fg)   # (stays put as it grows)
 
 
 def round_rect(cv, x0, y0, x1, y1, r, **kw):
@@ -8662,7 +8678,7 @@ class ResultsDetail(tk.Canvas):
                 for (label, icon, cmd), bw in zip(btns, ws):
                     i = len(self._btns)
                     draw_pill_button(p, x, by, x + bw, by + bh, "", self.f_btn, self, c, bg, "outline", True,
-                                     1.0 if self.hot == i else 0.0)
+                                     pill_hover(self, ("b", i), self.hot == i, self.redraw))
                     draw_info_icon(self, icon, x + px(22), by + bh / 2, px(15), c["text"])
                     self.create_text(x + px(36), by + bh / 2, anchor="w", text=label, font=self.f_btn, fill=c["text"])
                     self._btns.append((x, by, x + bw, by + bh, cmd))
@@ -8715,7 +8731,7 @@ class ResultsDetail(tk.Canvas):
                     x, y = L, y + bh + px(10)
                 i = len(self._btns)
                 draw_pill_button(p, x, y, x + bw, y + bh, "", self.f_btn, self, c, bg, "outline", True,
-                                 1.0 if self.hot == i else 0.0)
+                                 pill_hover(self, ("b", i), self.hot == i, self.redraw))
                 draw_info_icon(self, icon, x + px(22), y + bh / 2, px(15), c["text"])
                 self.create_text(x + px(36), y + bh / 2, anchor="w", text=label, font=self.f_btn, fill=c["text"])
                 self._btns.append((x, y, x + bw, y + bh, cmd))
@@ -9297,7 +9313,7 @@ class UpdateInfoDialog:
             yb = H - px(46) - bh / 2
             for i, ((lbl, kind, _cmd), bw) in enumerate(zip(self.buttons, widths)):
                 draw_pill_button(p, x, yb - bh / 2, x + bw, yb + bh / 2, lbl, self.f_btn, cv, c, bg, kind, True,
-                                 1.0 if self.hot == i else 0.0)
+                                 pill_hover(cv, i, self.hot == i, self._draw))
                 self._hits[i] = (x, yb - bh / 2, x + bw, yb + bh / 2)
                 x += bw + gap
 
@@ -9875,32 +9891,83 @@ def fit_text(text, font, room):
     return text[:lo].rstrip() + "…" if lo else ""
 
 
-def draw_pill_button(p, x0, y0, x1, y1, label, font, cv, c, bg, kind="outline", enabled=True, hover=0.0):
-    """A capsule button like the mockup's: 'primary' (purple gradient, white text) or
-    'outline' (hairline edge, page text). Drawn into painter p; the label on canvas cv."""
-    h, cy = y1 - y0, (y0 + y1) / 2
-    r = h / 2
-    a, b = x0 + r, x1 - r
-    if kind == "primary":
-        c0, c1 = "#6444ee", "#a383ff"
-        if hover:
-            c0, c1 = blend(c0, "#ffffff", 0.1 * hover), blend(c1, "#ffffff", 0.1 * hover)
-        if not enabled:
-            c0, c1 = blend(bg, c0, 0.4), blend(bg, c1, 0.4)
-        p.line((a, cy, a + 0.01, cy), c0, h, cap="round")              # left cap
-        p.line((b - 0.01, cy, b, cy), c1, h, cap="round")              # right cap
+PILL_EASE_S = 0.2                    # how long a pill takes to grow or settle back
+
+
+def pill_hover(owner, key, on, redraw):
+    """The eased 0..1 hover of one pill button (key) drawn by owner (a widget): it heads for
+    1 while pointed at and back to 0 after, over PILL_EASE_S, and asks for redraw() each
+    frame while it moves. Straight there with Windows animations off."""
+    st = owner.__dict__.setdefault("_pill_hv", {})
+    now = time.perf_counter()
+    target = 1.0 if on else 0.0
+    v0, tgt, t0 = st.get(key, (target, target, now - PILL_EASE_S))
+    k = min(1.0, (now - t0) / PILL_EASE_S)
+    v = v0 + (tgt - v0) * (1 - (1 - k) ** 3)
+    if not windows_animations_on():
+        st[key] = (target, target, now - PILL_EASE_S)
+        return target
+    if tgt != target:
+        st[key] = (v, target, now)
+        k = 0.0
+    if k < 1.0 and not owner.__dict__.get("_pill_job"):
+        def frame():
+            owner._pill_job = None
+            try:
+                if owner.winfo_exists():
+                    redraw()
+            except tk.TclError:
+                pass
+        owner._pill_job = owner.after(16, frame)
+    return v
+
+
+def draw_hollow_pill(p, x0, y0, x1, y1, c, bg, kind="outline", enabled=True, hover=0.0, pressed=False,
+                     grad=None, grow=None, tint=None):
+    """The app's pill button (every one is drawn by this): hollow, just a thin outline -
+    a gradient one for 'primary', a soft one for 'outline' (or in tint, e.g. red for Abort
+    Scan). Pointed at (hover 0..1, eased by pill_hover) it grows outwards by grow = (dx, dy)
+    px (by default a share of its height) and its outline brightens; pressed, it tucks back
+    in with a faint tint. Drawn into painter p; returns the colour for its label."""
+    h = y1 - y0
+    gx, gy = grow if grow is not None else (h * 0.16, h * 0.09)
+    e = (hover if enabled else 0.0) - (0.45 if pressed and enabled else 0.0)
+    x0, x1, y0, y1 = x0 - gx * e, x1 + gx * e, y0 - gy * e, y1 + gy * e
+    H, cy = y1 - y0, (y0 + y1) / 2
+    r = H / 2
+    a, b = x0 + r, max(x0 + r + 0.01, x1 - r)
+    stroke = max(1.0, min(2.0, h / 26))
+    lit = max(0.0, e)
+    if not enabled:
+        cols = (blend(bg, c["muted"], 0.45),) * 2
+    elif kind == "primary":
+        c0, c1 = grad or ("#6444ee", "#a383ff")
+        cols = (blend(c0, "#ffffff", 0.22 * lit), blend(c1, "#ffffff", 0.22 * lit))
+    else:
+        rest = blend(bg, tint, 0.6) if tint else blend(bg, c["text"], 0.3)
+        hot = tint or c["accent"]
+        cols = (blend(rest, hot, lit),) * 2
+    if cols[0] == cols[1]:
+        p.line((a, cy, b, cy), cols[0], H, cap="round")
+    else:
+        p.line((a, cy, a + 0.01, cy), cols[0], H, cap="round")          # left cap
+        p.line((b - 0.01, cy, b, cy), cols[1], H, cap="round")          # right cap
         n = 24
         for k in range(n):                                              # the gradient in between
             xa, xb = a + (b - a) * k / n, a + (b - a) * (k + 1) / n + 0.6
-            p.line((xa, cy, min(b, xb), cy), blend(c0, c1, (k + 0.5) / n), h, cap="butt")
-        ink = "#ffffff" if enabled else blend(bg, "#ffffff", 0.55)
-    else:
-        edge = blend(bg, c["text"], 0.22 + 0.18 * hover)
-        fill = blend(bg, c["text"], 0.03 + 0.05 * hover)
-        p.line((a, cy, b, cy), edge, h, cap="round")
-        p.line((a, cy, b, cy), fill, h - 2 * max(1.0, h / 40), cap="round")
-        ink = c["text"] if enabled else blend(bg, c["text"], 0.4)
-    cv.create_text((x0 + x1) / 2, cy, text=label, font=font, fill=ink)
+            p.line((xa, cy, min(b, xb), cy), blend(cols[0], cols[1], (k + 0.5) / n), H, cap="butt")
+    inner = blend(bg, tint or c["accent"], 0.12) if pressed and enabled else bg
+    p.line((a, cy, b, cy), inner, H - 2 * stroke, cap="round")          # hollow inside
+    if not enabled:
+        return blend(bg, c["text"], 0.4)
+    return blend(c["text"], tint, 0.6 * lit) if tint else c["text"]
+
+
+def draw_pill_button(p, x0, y0, x1, y1, label, font, cv, c, bg, kind="outline", enabled=True, hover=0.0):
+    """A pill button inside a canvas (see draw_hollow_pill): 'primary' or 'outline'.
+    hover: its eased value from pill_hover. Drawn into painter p; the label on canvas cv."""
+    ink = draw_hollow_pill(p, x0, y0, x1, y1, c, bg, kind, enabled, hover)
+    cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=label, font=font, fill=ink)
 
 
 class ResultsHeader(tk.Canvas):
@@ -10153,7 +10220,7 @@ class ResultsFooter(tk.Canvas):
                 continue
             bw = self.f_btn.measure(label) + px(48)
             draw_pill_button(p, x - bw, cy - bh / 2, x, cy + bh / 2, label, self.f_btn, self, c, bg, kind, on,
-                             1.0 if self.hot == key else 0.0)
+                             pill_hover(self, key, on and self.hot == key, self.redraw))
             self._hits[key] = (x - bw, cy - bh / 2, x, cy + bh / 2)
             x -= bw + px(14)
         if self.state["count"]:
@@ -10497,12 +10564,10 @@ class ScanOrb(tk.Canvas):
             label = "Abort Scan"
             bw, bh = self.f_chip.measure(label) + px(44), px(36)
             x0, y0 = cx - bw / 2, btn_y - bh / 2
-            hot = self.abort_hover
-            with AALayer(self, self._aa_abort, bg):
-                round_rect(self, x0, y0, x0 + bw, y0 + bh, bh / 2,
-                           fill=blend(bg, c["bad"], 0.16 if hot else 0.07),
-                           outline=blend(bg, c["bad"], 0.85 if hot else 0.55), width=max(1, px(1.5)))
-            self.create_text(cx, btn_y, text=label, font=self.f_chip, fill=c["bad"] if hot else c["text"])
+            hv = pill_hover(self, "abort", self.abort_hover, self._draw)
+            with AALayer(self, self._aa_abort, bg) as p:
+                ink = draw_hollow_pill(p, x0, y0, x0 + bw, y0 + bh, c, bg, hover=hv, tint=c["bad"])
+            self.create_text(cx, btn_y, text=label, font=self.f_chip, fill=ink)
             self._abort = (x0, y0, x0 + bw, y0 + bh)
         with AALayer(self, self._aa_chips, bg):
             self._chips(c, w, chips_y, cols, chip_h, gap)
@@ -14483,41 +14548,188 @@ def snapshot_widget(widget, bg, blank=()):
         return None
 
 
+_ulw = None
+
+
+def _ulw_api():
+    """user32 / gdi32 / dwmapi calls for the layered pictures CoverFade slides about (with
+    their own 64-bit-safe signatures, kept apart like _snapshot_api's)."""
+    global _ulw
+    if _ulw is None:
+        from ctypes import wintypes as wt
+        vp = ctypes.c_void_p
+        u, g, dwm = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32"), ctypes.WinDLL("dwmapi")
+        for f, args, res in (
+                (u.UpdateLayeredWindow, [vp, vp, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE), vp,
+                                         ctypes.POINTER(wt.POINT), wt.DWORD, ctypes.POINTER(_BlendFunction),
+                                         wt.DWORD], wt.BOOL),
+                (u.ShowWindow, [vp, ctypes.c_int], wt.BOOL),
+                (u.SetWindowPos, [vp, vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint],
+                 wt.BOOL),
+                (u.CreateWindowExW, [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, vp, vp, vp, vp], vp),
+                (u.FillRect, [vp, ctypes.POINTER(wt.RECT), vp], ctypes.c_int),
+                (u.GetDC, [vp], vp), (u.ReleaseDC, [vp, vp], ctypes.c_int),
+                (u.PrintWindow, [vp, vp, ctypes.c_uint], wt.BOOL),
+                (u.GetClientRect, [vp, ctypes.POINTER(wt.RECT)], wt.BOOL),
+                (u.ClientToScreen, [vp, ctypes.POINTER(wt.POINT)], wt.BOOL),
+                (g.CreateCompatibleDC, [vp], vp), (g.DeleteDC, [vp], wt.BOOL),
+                (g.SelectObject, [vp, vp], vp), (g.DeleteObject, [vp], wt.BOOL),
+                (g.CreateDIBSection, [vp, vp, ctypes.c_uint, ctypes.POINTER(vp), vp, wt.DWORD], vp),
+                (g.CreateSolidBrush, [wt.DWORD], vp),
+                (g.BitBlt, [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp, ctypes.c_int,
+                            ctypes.c_int, wt.DWORD], wt.BOOL),
+                (g.GdiFlush, [], wt.BOOL), (dwm.DwmFlush, [], ctypes.c_long)):
+            f.argtypes, f.restype = args, res
+        _ulw = (u, g, dwm, wt)
+    return _ulw
+
+
+class _BlendFunction(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+
+class _Shot:
+    """A picture held in a GDI memory DC, ready for UpdateLayeredWindow (no Tk image, no
+    copying pixels about in Python). Free it with free()."""
+
+    def __init__(self, w, h):
+        u, g, _dwm, _wt = _ulw_api()
+        self.w, self.h = w, h
+        self.dc = self.bmp = self.old = None
+        self.bits = ctypes.c_void_p()
+        sdc = u.GetDC(None)
+        try:
+            self.dc = g.CreateCompatibleDC(sdc)
+            bih = _BitmapInfoHeader(ctypes.sizeof(_BitmapInfoHeader), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+            self.bmp = g.CreateDIBSection(sdc, ctypes.byref(bih), 0, ctypes.byref(self.bits), None, 0)
+        finally:
+            u.ReleaseDC(None, sdc)
+        if not (self.dc and self.bmp and self.bits.value):
+            self.free()
+            raise OSError("no bitmap")
+        self.old = g.SelectObject(self.dc, self.bmp)
+
+    @classmethod
+    def window(cls, top):
+        """The client area of toplevel top, as drawn by itself (PrintWindow: windows lying
+        over it aren't in it), and the client area's place on the screen."""
+        u, g, _dwm, wt = _ulw_api()
+        hwnd = int(top.wm_frame(), 16)
+        rc, pt = wt.RECT(), wt.POINT(0, 0)
+        if not (u.GetClientRect(hwnd, ctypes.byref(rc)) and u.ClientToScreen(hwnd, ctypes.byref(pt))):
+            raise OSError("no client area")
+        shot = cls(rc.right, rc.bottom)
+        ok = u.PrintWindow(hwnd, shot.dc, 3)                  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+        g.GdiFlush()
+        if not ok or not ctypes.string_at(shot.bits.value or 0, shot.w * shot.h * 4).strip(b"\x00"):
+            shot.free()                                       # (all black: the capture didn't work)
+            raise OSError("capture failed")
+        return shot, (pt.x, pt.y)
+
+    def copy(self, x, y, w, h):
+        out = _Shot(w, h)
+        _ulw_api()[1].BitBlt(out.dc, 0, 0, w, h, self.dc, x, y, 0x00CC0020)       # SRCCOPY
+        return out
+
+    def fill(self, x0, y0, x1, y1, colour):
+        u, g, _dwm, wt = _ulw_api()
+        r, gg, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+        brush = g.CreateSolidBrush(r | (gg << 8) | (b << 16))
+        u.FillRect(self.dc, ctypes.byref(wt.RECT(int(x0), int(y0), int(x1), int(y1))), brush)
+        g.DeleteObject(brush)
+
+    def free(self):
+        _u, g, _dwm, _wt = _ulw_api()
+        if self.dc and self.old:
+            g.SelectObject(self.dc, self.old)
+        if self.bmp:
+            g.DeleteObject(self.bmp)
+        if self.dc:
+            g.DeleteDC(self.dc)
+        self.dc = self.bmp = self.old = None
+
+
+class _Layer:
+    """A borderless window over the app that shows part of a _Shot. Its picture, place, size
+    and opacity are all set at once by UpdateLayeredWindow, which the desktop compositor
+    shows as is: nothing is painted by Tk, so it can never flash old content, and moving
+    or clipping it costs next to nothing. It lets the mouse through and never takes focus."""
+
+    def __init__(self, app):
+        # A plain Win32 popup owned by the app window (kept above it), not a Tk toplevel: Tk
+        # makes borderless windows desktop children with SetLayeredWindowAttributes, and
+        # UpdateLayeredWindow refuses those. Layered, click-through, tool, never activated.
+        u = _ulw_api()[0]
+        owner = int(app.wm_frame(), 16)
+        self.hwnd = u.CreateWindowExW(0x80000 | 0x20 | 0x80 | 0x08000000, "Static", None, 0x80000000,
+                                      -32000, -32000, 1, 1, owner, None, None, None)
+        if not self.hwnd:
+            raise OSError("no layer window")
+        self.shown = False
+
+    def put(self, shot, sx, sy, w, h, x, y, alpha):
+        """Show shot's (sx, sy, w, h) at screen (x, y), alpha 0..1."""
+        u, _g, _dwm, wt = _ulw_api()
+        w, h = max(1, min(int(w), shot.w - int(sx))), max(1, min(int(h), shot.h - int(sy)))
+        a = max(0, min(255, int(round(255 * alpha))))
+        u.UpdateLayeredWindow(self.hwnd, None, ctypes.byref(wt.POINT(int(x), int(y))), ctypes.byref(wt.SIZE(w, h)),
+                              shot.dc, ctypes.byref(wt.POINT(int(sx), int(sy))), 0,
+                              ctypes.byref(_BlendFunction(0, 0, a, 0)), 2)           # ULW_ALPHA
+
+    def show(self):
+        if not self.shown:
+            _ulw_api()[0].ShowWindow(self.hwnd, 4)            # SW_SHOWNOACTIVATE
+            self.shown = True
+
+    def hide(self):
+        if self.shown:
+            _ulw_api()[0].ShowWindow(self.hwnd, 0)
+            self.shown = False
+
+    def to_top(self):
+        _ulw_api()[0].SetWindowPos(self.hwnd, None, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)  # HWND_TOP, no move/size/activate
+
+
+def _smooth(k):
+    k = max(0.0, min(1.0, k))
+    return k * k * (3 - 2 * k)
+
+
 class CoverFade:
     """Seamless changes of a big area (a page switch, the scan screen lifting off): a picture
-    of the area as it is now goes into a borderless see-through window laid exactly over it,
-    the area underneath changes at once, then the picture glides a little and fades away.
-    Only that window's place and opacity change each frame, which the desktop compositor
-    does on its own: nothing in the app moves or is drawn again, so it stays smooth however
-    heavy the area is (moving a widget makes Windows repaint everything in it every frame)."""
+    of the area as it is now is laid exactly over it in a layered window (see _Layer), the
+    area underneath changes at once, then the picture glides off and fades away (and for a
+    page switch, a picture of the new page glides in). Only the layers' pictures, places and
+    opacity change each frame, which the desktop compositor does on its own: nothing in the
+    app moves or is drawn again, so it stays smooth however heavy the page is."""
+
+    LAYERS = ("back", "inn", "out", "pin")                   # bottom to top
 
     def __init__(self, app):
         self.app = app
-        self.lay = self.cv = None
         self.state = None
+        self._lay: "dict | None | bool" = None
 
-    def _layer(self):
-        try:
-            if self.lay is not None and self.lay.winfo_exists():
-                return True
-        except tk.TclError:
-            pass
-        try:
-            lay = tk.Toplevel(self.app)
-            lay.withdraw()
-            lay.overrideredirect(True)
-            lay.transient(self.app)                   # kept above the app window, out of the taskbar
-            lay.attributes("-alpha", 1.0)
-            cv = tk.Canvas(lay, highlightthickness=0, bd=0)
-            cv.pack(fill="both", expand=True)
-        except tk.TclError:
-            return False
-        self.lay, self.cv = lay, cv
-        return True
+    def _layers(self):
+        if self._lay is None:
+            try:
+                self._lay = {k: _Layer(self.app) for k in self.LAYERS}
+            except Exception:
+                self._lay = False
+        return self._lay if isinstance(self._lay, dict) else None
 
     @property
     def busy(self):
         return self.state is not None
+
+    def _stack(self):
+        L = self._layers()
+        if L:
+            for k in self.LAYERS:
+                if L[k].shown:
+                    L[k].to_top()
 
     def cover(self, widget, keep_clear=None, pin=None):
         """Lay a picture of widget over it. keep_clear: a widget that may float over the left
@@ -14527,248 +14739,191 @@ class CoverFade:
         self.finish()
         app, c = self.app, getattr(self.app, "c", None)
         try:
-            if not c or not windows_animations_on() or app.state() == "iconic" or not widget.winfo_viewable():
+            if (sys.platform != "win32" or not c or not windows_animations_on() or app.state() == "iconic"
+                    or not widget.winfo_viewable()):
                 return False
         except tk.TclError:
             return False
-        pins = (pin,) if pin is not None else ()
-        shot = snapshot_widget(widget, c["bg"], blank=pins)
-        if shot is None:
+        L = self._layers()
+        if not L:
             return False
+        shots = []
         try:
+            cap, (cx, cy) = _Shot.window(widget.winfo_toplevel())
+            shots.append(cap)
             x, y = widget.winfo_rootx(), widget.winfo_rooty()
             w, h = widget.winfo_width(), widget.winfo_height()
             dx = 0
             if keep_clear is not None and keep_clear.winfo_ismapped():
                 dx = max(0, min(w - 8, keep_clear.winfo_rootx() + keep_clear.winfo_width() - x))
-            if not self._layer():
-                raise tk.TclError("no layer")
-            lay, cv = self.lay, self.cv
-            assert lay is not None and cv is not None
-            cv.delete("all")
-            cv.configure(bg=c["bg"])
-            cv.create_image(-dx, 0, image=shot, anchor="nw")
-            lay.attributes("-alpha", 1.0)
-            lay.geometry(f"{w - dx}x{h}+{x + dx}+{y}")
-            lay.deiconify()
-            lay.lift(app)
-            lay.update_idletasks()                    # on screen before what's underneath changes
-        except tk.TclError:
-            self._free(shot)
+            sx, sy, W = x + dx - cx, y - cy, w - dx
+            if W < 8 or h < 8 or sx < 0 or sy < 0 or sx + W > cap.w or sy + h > cap.h:
+                raise OSError("outside the window")
+            pin_box = None
+            if pin is not None and pin.winfo_ismapped():
+                p0, q0 = pin.winfo_rootx() - cx, pin.winfo_rooty() - cy
+                pw, ph = pin.winfo_width(), pin.winfo_height()
+                if pw > 1 and ph > 1 and p0 >= 0 and q0 >= 0 and p0 + pw <= cap.w and q0 + ph <= cap.h:
+                    pin_shot = cap.copy(p0, q0, pw, ph)
+                    shots.append(pin_shot)
+                    cap.fill(p0, q0, p0 + pw, q0 + ph, c["bg"])
+                    pin_box = (p0, q0, pw, ph)
+                    L["pin"].put(pin_shot, 0, 0, pw, ph, p0 + cx, q0 + cy, 1.0)
+                    L["pin"].show()
+            L["out"].put(cap, sx, sy, W, h, x + dx, y, 1.0)
+            L["out"].show()
+            self._stack()
+            _ulw_api()[2].DwmFlush()                          # on screen before what's underneath changes
+        except Exception:
+            for k in self.LAYERS:
+                L[k].hide()
+            for s in shots:
+                s.free()
             return False
-        self.state = {"img": shot, "job": None, "pos": (x + dx, y), "dx": dx, "size": (w - dx, h),
-                      "widget": widget, "pins": pins}
-        self._show_pin(pin, c)
+        self.state = {"cap": cap, "src": (sx, sy), "pos": (x + dx, y), "size": (W, h), "widget": widget,
+                      "client": (cx, cy), "pin_box": pin_box, "shots": shots, "job": None}
         return True
 
-    def _show_pin(self, pin, c):
-        """A copy of the pinned widget in its own little layer above the others."""
-        try:
-            if pin is None or not pin.winfo_ismapped():
-                return
-            img = snapshot_widget(pin, c["bg"])
-            if img is None:
-                return
-            if getattr(self, "lay_pin", None) is None or not self.lay_pin.winfo_exists():
-                t = tk.Toplevel(self.app)
-                t.withdraw()
-                t.overrideredirect(True)
-                t.transient(self.app)
-                cv = tk.Canvas(t, highlightthickness=0, bd=0)
-                cv.pack(fill="both", expand=True)
-                self.lay_pin, self.cv_pin = t, cv
-            self.cv_pin.delete("all")
-            self.cv_pin.create_image(0, 0, image=img, anchor="nw")
-            self.lay_pin.geometry(f"{pin.winfo_width()}x{pin.winfo_height()}+{pin.winfo_rootx()}+{pin.winfo_rooty()}")
-            self.lay_pin.deiconify()
-            assert self.state is not None
-            self.state["img_pin"] = img
-            self._lift_pin()
-        except (tk.TclError, AssertionError):
-            pass
+    def _place(self, layer, shot, src, off, alpha):
+        """Show the picture shifted by off px (+ down), clipped to the covered area."""
+        st = self.state
+        assert st is not None
+        (X, Y), (W, H) = st["pos"], st["size"]
+        off = int(round(off))
+        vis = H - abs(off)
+        if vis < 1:
+            layer.put(shot, src[0], src[1], W, 1, X, Y, 0.0)
+        elif off >= 0:                                        # shifted down: its bottom is cut off
+            layer.put(shot, src[0], src[1], W, vis, X, Y + off, alpha)
+        else:                                                 # shifted up: its top is cut off
+            layer.put(shot, src[0], src[1] - off, W, vis, X, Y, alpha)
 
-    def _lift_pin(self):
-        try:
-            if self.state and self.state.get("img_pin") is not None:
-                self.lay_pin.lift(self.lay)
-        except tk.TclError:
-            pass
-
-    # ---- the page switch: the old page slides off as the new one slides in ----------------
-    def _extra_layers(self):
-        """Two more layers for slide(): a plain backdrop and the incoming page's picture."""
-        try:
-            if getattr(self, "lay_in", None) is not None and self.lay_in.winfo_exists():
-                return True
-        except tk.TclError:
-            pass
-        try:
-            layers = []
-            for _ in range(2):
-                t = tk.Toplevel(self.app)
-                t.withdraw()
-                t.overrideredirect(True)
-                t.transient(self.app)
-                cv = tk.Canvas(t, highlightthickness=0, bd=0)
-                cv.pack(fill="both", expand=True)
-                layers.append((t, cv))
-        except tk.TclError:
-            return False
-        (self.back, self.back_cv), (self.lay_in, self.cv_in) = layers
-        return True
-
-    def slide(self, d=1, dur=0.34, out_px=56, in_px=72, ready=None):
-        """The page switch: the old page's picture slides off (up for d = 1, down for d = -1)
-        and fades while a picture of the new page slides in from the other side, each
-        clipped to the page area, over a plain backdrop. As with reveal(), it waits for the
-        new page to finish painting first, and only the layers' places, sizes and opacity
-        change each frame. Falls back to reveal() if the new page can't be pictured.
-        ready(): True once the new page is complete (its heading is set after the switch)."""
-        state = self.state
-        if not state:
+    # ---- the page switch: the old page lifts away as the new one rises in ------------------
+    def slide(self, d=1, dur=0.5, out_px=64, in_px=110, ready=None):
+        """The page switch, run right after the page underneath has changed: the old page's
+        picture glides off (up for d = 1, down for d = -1) and fades straight away, over a
+        plain backdrop, while the new page finishes painting; then a picture of the new page
+        glides in from the other side and fades up (dur seconds). ready(): True once the new
+        page is complete (its heading is set after the switch)."""
+        st = self.state
+        L = self._layers()
+        c = getattr(self.app, "c", None)
+        if not st or not L or not c:
+            self.finish()
             return
-        app, lay, cv = self.app, self.lay, self.cv
-        c = getattr(app, "c", None)
-        x, y = state["pos"]
-        w, h = state["size"]
+        app = self.app
+        (X, Y), (W, H) = st["pos"], st["size"]
         out_px, in_px = app.px(out_px), app.px(in_px)
-        hold = {"since": time.perf_counter(), "last": time.perf_counter(), "calm": 0, "t0": None}
+        out_dur = dur * 0.62
+        try:
+            back = _Shot(W, H)
+            st["shots"].append(back)
+            back.fill(0, 0, W, H, c["bg"])
+            L["back"].put(back, 0, 0, W, H, X, Y, 1.0)
+            L["back"].show()
+            self._stack()
+        except Exception:
+            self.finish()
+            return
+        now = time.perf_counter()
+        clk = {"t0": now, "last": now, "calm": 0, "rdy": -1, "in0": None, "failed": False}
 
-        def start():
-            """The new page has painted: picture it and set the layers up."""
-            try:
-                app.update_idletasks()                     # (its heading, just set, drawn too)
-            except tk.TclError:
-                return False
-            shot = snapshot_widget(state["widget"], c["bg"], blank=state["pins"]) if c else None
-            if shot is None or not self._extra_layers():
-                if shot is not None:
-                    self._free(shot)
-                self.reveal(d, 0.22, 26)                   # (the plain fade instead)
-                return None
-            state["img_in"] = shot
-            try:
-                self.back_cv.configure(bg=c["bg"])
-                self.back.geometry(f"{w}x{h}+{x}+{y}")
-                self.cv_in.delete("all")
-                self.cv_in.configure(bg=c["bg"])
-                state["in_item"] = self.cv_in.create_image(-state["dx"], 0, image=shot, anchor="nw")
-                state["out_item"] = cv.find_all()[0] if cv.find_all() else None
-                self.lay_in.attributes("-alpha", 0.0)
-                self.lay_in.geometry(f"{w}x{h}+{x}+{y}")
-                for t in (self.back, self.lay_in):
-                    t.deiconify()
-                self.back.lift(app)
-                self.lay_in.lift(self.back)
-                lay.lift(self.lay_in)
-                self._lift_pin()
-            except tk.TclError:
-                return False
-            return True
-
-        def place(t, canvas, item, off, alpha):
-            """Show the picture shifted by off px (+ down), clipped to the page area."""
-            off = int(round(off))
-            vis = max(1, h - abs(off))
-            if off >= 0:                                   # shifted down: its bottom is cut off
-                t.geometry(f"{w}x{vis}+{x}+{y + off}")
-                canvas.coords(item, -state["dx"], 0)
-            else:                                          # shifted up: its top is cut off
-                t.geometry(f"{w}x{vis}+{x}+{y}")
-                canvas.coords(item, -state["dx"], off)
-            t.attributes("-alpha", max(0.0, min(1.0, alpha)))
+        def capture_in():
+            """The new page has painted: picture it and lay it in, still see-through."""
+            app.update_idletasks()                            # (its heading, just set, drawn too)
+            cap, (cx, cy) = _Shot.window(st["widget"].winfo_toplevel())
+            st["shots"].append(cap)
+            sx, sy = X - cx, Y - cy
+            if sx < 0 or sy < 0 or sx + W > cap.w or sy + H > cap.h:
+                raise OSError("moved")
+            if st["pin_box"]:
+                p0, q0, pw, ph = st["pin_box"]
+                cap.fill(p0, q0, p0 + pw, q0 + ph, c["bg"])
+            st["in"] = (cap, (sx, sy))
+            self._place(L["inn"], cap, (sx, sy), d * in_px, 0.0)
+            L["inn"].show()
+            self._stack()
 
         def tick():
-            if self.state is not state or lay is None:
+            if self.state is not st:
                 return
             now = time.perf_counter()
-            if hold["t0"] is None:
-                gap, hold["last"] = now - hold["last"], now
-                hold["calm"] = hold["calm"] + 1 if gap < 0.022 else 0
-                if ready is None or ready():               # (then two more frames: a label just
-                    hold["rdy"] = hold.get("rdy", -1) + 1  # shown is painted on the next one)
-                done = hold.get("rdy", -1) >= 2
-                if (hold["calm"] >= 2 and done) or now - hold["since"] > (0.15 if done else 0.4):
-                    ok = start()
-                    if not ok:
-                        if ok is False:
-                            self.finish()
-                        return
-                    hold["t0"] = time.perf_counter()
-                else:
-                    state["job"] = app.after(8, tick)
-                    return
-            t = min(1.0, (time.perf_counter() - hold["t0"]) / dur)
+            if clk["in0"] is None and not clk["failed"]:
+                gap, clk["last"] = now - clk["last"], now
+                clk["calm"] = clk["calm"] + 1 if gap < 0.024 else 0
+                if ready is None or ready():                  # (then two more frames: a label just
+                    clk["rdy"] += 1                           # shown is painted on the next one)
+                done = clk["rdy"] >= 2
+                if (clk["calm"] >= 2 and done) or now - clk["t0"] > (0.15 if done else 0.45):
+                    try:
+                        capture_in()
+                        clk["in0"] = time.perf_counter()
+                    except Exception:
+                        clk["failed"] = True                  # no picture: the real page shows
+                        L["back"].hide()                      # as the old one leaves
             try:
-                if app.state() == "iconic":
-                    t = 1.0
-                ease = 1 - (1 - t) ** 3                    # quick start, soft landing
-                k_out = min(1.0, t / 0.45)                 # the old page is mostly gone...
-                k_in = max(0.0, min(1.0, (t - 0.18) / 0.62))   # ...as the new one comes in
-                if state.get("out_item") is not None:
-                    place(lay, cv, state["out_item"], -d * out_px * ease, 1 - k_out * k_out * (3 - 2 * k_out))
-                place(self.lay_in, self.cv_in, state["in_item"], d * in_px * (1 - ease),
-                      k_in * k_in * (3 - 2 * k_in))
-            except tk.TclError:
-                t = 1.0
-            if t < 1:
-                state["job"] = app.after(frame_delay(hold["t0"], 16), tick)
-            else:
-                state["job"] = None
+                iconic = app.state() == "iconic"
+                k_out = 1.0 if iconic else min(1.0, (now - clk["t0"]) / out_dur)
+                self._place(L["out"], st["cap"], st["src"], -d * out_px * (1 - (1 - k_out) ** 3), 1 - _smooth(k_out))
+                k_in = 1.0
+                if clk["in0"] is not None:
+                    k_in = 1.0 if iconic else min(1.0, (now - clk["in0"]) / dur)
+                    cap, src = st["in"]
+                    self._place(L["inn"], cap, src, d * in_px * (1 - k_in) ** 3, _smooth(k_in / 0.6))
+            except Exception:
+                k_out = k_in = 1.0
+            if k_out >= 1 and k_in >= 1 and (clk["in0"] is not None or clk["failed"]):
+                st["job"] = None
                 self.finish()
-        try:
-            app.update_idletasks()
-        except tk.TclError:
-            pass
+            else:
+                st["job"] = app.after(frame_delay(clk["t0"], 16), tick)
         tick()
 
     def reveal(self, d=1, dur=0.22, glide=26):
         """Glide the picture (up for d = 1, down for d = -1) while it fades out. It waits for
         what's underneath to finish painting first (heavy pages take 20-60 ms), so the fade
         itself never stutters."""
-        state = self.state
-        if not state:
+        st = self.state
+        L = self._layers()
+        if not st or not L:
+            self.finish()
             return
-        app, lay = self.app, self.lay
-        x, y = state["pos"]
+        app = self.app
         glide = app.px(glide)
         hold = {"since": time.perf_counter(), "last": time.perf_counter(), "calm": 0, "t0": None}
 
         def tick():
-            if self.state is not state or lay is None:
+            if self.state is not st:
                 return
             now = time.perf_counter()
             if hold["t0"] is None:
                 gap, hold["last"] = now - hold["last"], now
-                hold["calm"] = hold["calm"] + 1 if gap < 0.022 else 0
+                hold["calm"] = hold["calm"] + 1 if gap < 0.024 else 0
                 if hold["calm"] >= 2 or now - hold["since"] > 0.15:
                     hold["t0"] = now
                 else:
-                    state["job"] = app.after(8, tick)
+                    st["job"] = app.after(8, tick)
                     return
             t = min(1.0, (now - hold["t0"]) / dur)
             try:
-                if app.state() == "iconic":                # minimised meanwhile: land it
+                if app.state() == "iconic":                   # minimised meanwhile: land it
                     t = 1.0
-                fade = t * t * (3 - 2 * t)                 # smooth start and end
-                move = 1 - (1 - t) ** 3                    # glides off quickly, settles softly
-                lay.attributes("-alpha", max(0.0, 1.0 - fade))
-                lay.geometry(f"+{x}+{int(round(y - d * glide * move))}")
-            except tk.TclError:
+                self._place(L["out"], st["cap"], st["src"], -d * glide * (1 - (1 - t) ** 3), 1 - _smooth(t))
+            except Exception:
                 t = 1.0
             if t < 1:
-                state["job"] = app.after(frame_delay(hold["t0"], 16), tick)
+                st["job"] = app.after(frame_delay(hold["t0"], 16), tick)
             else:
-                state["job"] = None
+                st["job"] = None
                 self.finish()
         try:
-            app.update_idletasks()                         # laid out while still covered
+            app.update_idletasks()                            # laid out while still covered
         except tk.TclError:
             pass
         tick()
 
     def finish(self):
-        """End it at once (the picture gone)."""
+        """End it at once (the pictures gone)."""
         state, self.state = self.state, None
         if not state:
             return
@@ -14777,33 +14932,18 @@ class CoverFade:
                 self.app.after_cancel(state["job"])
             except tk.TclError:
                 pass
-        try:
-            for t, cv in ((self.lay, self.cv), (getattr(self, "lay_in", None), getattr(self, "cv_in", None)),
-                          (getattr(self, "back", None), None)):
-                if t is not None:
-                    t.withdraw()
-                if cv is not None:
-                    cv.delete("all")
-        except tk.TclError:
-            pass
-        try:
-            if getattr(self, "lay_pin", None) is not None:
-                self.lay_pin.withdraw()
-                self.cv_pin.delete("all")
-        except tk.TclError:
-            pass
-        self._free(state["img"])
-        for k in ("img_in", "img_pin"):
-            if state.get(k) is not None:
-                self._free(state[k])
-
-    def _free(self, img):
-        # Free the picture (~10 MB) now. Left to Python it waited for the cycle collector, so
-        # quick page switching piled up hundreds of MB before it ran.
-        try:
-            self.app.tk.call("image", "delete", img.name)
-        except tk.TclError:
-            pass
+        L = self._layers()
+        if L:
+            for k in self.LAYERS:
+                try:
+                    L[k].hide()
+                except Exception:
+                    pass
+        for s in state["shots"]:
+            try:
+                s.free()
+            except Exception:
+                pass
 
 
 class PageNotebook(ttk.Notebook):
@@ -19101,8 +19241,8 @@ class App(tk.Tk):
             lw.pack_forget()
 
     # ---- page switch animation ----------------------------------------------
-    # The page being left fades and glides away over the new one (see CoverFade).
-    PAGE_PUSH_S = 0.34          # seconds for one switch (after the new page has painted)
+    # The page being left lifts away as the new one rises in (see CoverFade).
+    PAGE_PUSH_S = 0.5           # seconds the new page takes to glide in (once it has painted)
 
     def _page_push_prepare(self, tab_id):
         """Called just before the page notebook switches pages: covers the page with its
