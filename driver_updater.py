@@ -4772,6 +4772,7 @@ class UninstallTab(ttk.Frame):
     def _row(self, e):
         bits = [b for b in (e.get("publisher"), e.get("date")) if b]
         return {"key": e["id"], "title": e["name"], "sub": " \u00b7 ".join(bits),
+                "img": self.icons.get(e["id"]), "img_px": self.app.px(28),     # (its own icon)
                 "right": fmt_kb(e["size_kb"]) if e["size_kb"] else "",
                 "tick": None if e["no_remove"] else ("on" if e["id"] in self.selected else "off"),
                 "dim": e["no_remove"]}
@@ -4786,20 +4787,33 @@ class UninstallTab(ttk.Frame):
                             "count": f"{len(ps)} app{'s' if len(ps) != 1 else ''}", "rows": [self._row(e) for e in ps],
                             "tick": self._gtick(ps)})
             return out
-        for bkey, blabel, floor in UNINST_BUCKETS:
-            if bkey == "none":
-                mem = [e for e in ps if e["size_kb"] == 0]
-            else:
-                ceil = {"big": None, "mid": 1 << 20, "small": 100 << 10}[bkey]
-                mem = [e for e in ps if e["size_kb"] >= floor and (ceil is None or e["size_kb"] < ceil)]
-            if not mem:
-                continue
-            key = {"size": lambda e: (-e["size_kb"], e["name"].lower()), "name": lambda e: e["name"].lower(),
-                   "date": lambda e: (e.get("date") or "")}[self.sort_key]
-            mem.sort(key=key, reverse=self.sort_key == "date")
-            out.append({"key": bkey, "name": blabel, "icon": "disk",
-                        "count": f"{len(mem)} app{'s' if len(mem) != 1 else ''}", "rows": [self._row(e) for e in mem],
-                        "tick": self._gtick(mem)})
+        # By publisher: one group per publisher with two or more apps (so related apps sit
+        # together, e.g. everything from Adobe), then the rest under "Other apps".
+        sk = self.sort_key
+        app_key = {"size": lambda e: (-e["size_kb"], e["name"].lower()), "name": lambda e: e["name"].lower(),
+                   "date": lambda e: tuple(-ord(ch) for ch in (e.get("date") or ""))}[sk]
+        by_pub = {}
+        for e in ps:
+            k = publisher_key(e.get("publisher"))
+            if k:
+                by_pub.setdefault(k.lower(), (k, []))[1].append(e)
+        groups = [(k, title, apps) for k, (title, apps) in by_pub.items() if len(apps) >= 2]
+        grouped = {e["id"] for _k, _t, apps in groups for e in apps}
+        group_key = {"size": lambda g: (-sum(e["size_kb"] for e in g[2]), g[1].lower()),
+                     "name": lambda g: g[1].lower(),
+                     "date": lambda g: (tuple(-ord(ch) for ch in max((e.get("date") or "" for e in g[2]), default="")),
+                                        g[1].lower())}[sk]
+        for k, title, apps in sorted(groups, key=group_key):
+            apps.sort(key=app_key)
+            size = sum(e["size_kb"] for e in apps)
+            out.append({"key": "pub:" + k, "name": title, "icon": "apps",
+                        "count": f"{len(apps)} apps" + (f" · {fmt_kb(size)}" if size else ""),
+                        "rows": [self._row(e) for e in apps], "tick": self._gtick(apps)})
+        rest = sorted((e for e in ps if e["id"] not in grouped), key=app_key)
+        if rest:
+            out.append({"key": "other", "name": "Other apps" if groups else "All apps", "icon": "apps",
+                        "count": f"{len(rest)} app{'s' if len(rest) != 1 else ''}",
+                        "rows": [self._row(e) for e in rest], "tick": self._gtick(rest)})
         return out
 
     def _gtick(self, ps):
@@ -5055,6 +5069,7 @@ class UninstallTab(ttk.Frame):
     def _icons_paint(self):
         self._icon_job = None
         self.list.redraw()
+        self.panel.list.redraw()
         if self.selected:
             self.pane.redraw()
 
@@ -18445,8 +18460,8 @@ class App(tk.Tk):
             pass
         self._ui_scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
         setup_fonts(self)
-        height = min(self.px(820), self.winfo_screenheight() - self.px(90))
-        width = min(self.px(1300), self.winfo_screenwidth() - self.px(40))
+        height = min(self.px(800), self.winfo_screenheight() - self.px(90))     # 1280 x 800 at 100 %
+        width = min(self.px(1280), self.winfo_screenwidth() - self.px(40))
         self.geometry(f"{width}x{height}")
         self.minsize(min(self.px(1080), width), min(self.px(640), height))
 
