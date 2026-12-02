@@ -13977,7 +13977,7 @@ class BarCard(DashCard):
             self.create_text(px(22), y, text=self.fmt(self.top * t / 4), anchor="w", fill=c["muted"], font=(FONT, 8))
         n = max(1, len(self.bars))
         slot = (x1 - x0) / n
-        bw = max(px(6), min(px(14), slot * 0.38))
+        bw = max(px(8), min(px(16), slot * 0.4))
         for i, b in enumerate(self.bars):
             cx = x0 + slot * (i + 0.5)
             self._slots.append((cx - slot / 2, cx + slot / 2, y0 - px(20), h))
@@ -13989,20 +13989,18 @@ class BarCard(DashCard):
                 self.create_oval(cx - bw / 2, y1 - bw, cx + bw / 2, y1, fill="",
                                  outline=blend(c["surface"], c["muted"], 0.6), width=max(1, px(1.5)))
                 continue
-            top_col = blend(col, "#ffffff", 0.12) if hot else col
-            hgt = max(bw, (y1 - y0) * min(1.0, val / self.top)) if val > 0 else bw * 0.6
+            # A hollow capsule: the outline in the card's colour, the inside left empty (a
+            # faint tint of the colour while hovered). Nothing found: a small, paler ring.
+            edge = blend(col, "#ffffff", 0.18) if hot else col
+            inside = blend(c["surface"], col, 0.14) if hot else c["surface"]
+            lw = max(1.5, px(2))
+            hgt = max(bw, (y1 - y0) * min(1.0, val / self.top)) if val > 0 else bw
             ytop = y1 - hgt
-            if hgt <= bw:                                    # too short for a body: one round blob
-                self.create_oval(cx - bw / 2, ytop, cx + bw / 2, y1, fill=light if val == 0 else top_col, outline="")
-                continue
-            self.create_oval(cx - bw / 2, ytop, cx + bw / 2, ytop + bw, fill=top_col, outline="")
-            self.create_oval(cx - bw / 2, y1 - bw, cx + bw / 2, y1, fill=light, outline="")
-            steps = max(4, int((hgt - bw) / px(3)))
-            seg = (hgt - bw) / steps
-            for k in range(steps):                           # saturated at the top, lighter below
-                yy = ytop + bw / 2 + k * seg
-                self.create_rectangle(cx - bw / 2, yy, cx + bw / 2, yy + seg + 1,
-                                      fill=blend(top_col, light, k / max(1, steps - 1)), outline="")
+            if val == 0:
+                edge = light
+            ya, yb = ytop + bw / 2, max(ytop + bw / 2 + 0.01, y1 - bw / 2)    # (round ends: a line)
+            self.create_line(cx, ya, cx, yb, fill=edge, width=bw, capstyle="round")
+            self.create_line(cx, ya, cx, yb, fill=inside, width=bw - 2 * lw, capstyle="round")
         if self.hover is not None and self.hover < len(self.bars):   # details of the hovered bar
             b = self.bars[self.hover]
             cx = x0 + slot * (self.hover + 0.5)
