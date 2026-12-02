@@ -13918,65 +13918,6 @@ def draw_arrow(cv, x, y, up, col, px):
                           x + s * 0.35, y - s, x + s * 0.35, y - s * 0.2, x + s, y - s * 0.2, fill=col, outline=col)
 
 
-class MiniStatCard(DashCard):
-    """Small figure card: title, big figure, a filled trend line, and the change since last
-    time with an up/down arrow (green when it's good news, red when not)."""
-
-    def __init__(self, parent, app, title, colour="accent"):
-        super().__init__(parent, app, height=112)
-        self.title, self.colour = title, colour
-        self.value, self.note, self.delta, self.kind, self.up, self.series = "-", "", "", "muted", None, []
-        self.on_click = None
-        self.bind("<Button-1>", lambda _e: self.on_click and self.on_click())
-
-    def set(self, value, note, delta, kind, up, series, on_click=None):
-        self.value, self.note, self.delta, self.kind, self.up = value, note, delta, kind, up
-        self.series, self.on_click = list(series), on_click
-        self.configure(cursor="hand2" if on_click else "")
-        self.redraw()
-
-    def draw(self, c, w, h):
-        px = self.px
-        h -= px(4)                                          # card_box ends px(4) above h
-        tall = h >= px(100)                                 # short card (small window): tighter, no note
-        t = self.create_text(px(22), px(24 if tall else 20), text=self.title, anchor="w", fill=c["text"],
-                             font=(FONT, 10 if tall else 9))
-        vy = h * 0.50 if tall else h - px(20)
-        v = self.create_text(px(22), vy, text=self.value, anchor="w", fill=c["text"],
-                             font=(HEAD, 19 if tall else 15, "bold"))
-        if tall:
-            self.create_text(px(22), h - px(20), text=self.note, anchor="w", fill=c["muted"], font=(FONT, 8))
-        if self.delta:
-            col = c.get(self.kind, c["muted"]) if self.kind != "muted" else c["muted"]
-            dy = h - px(20)
-            d = self.create_text(w - px(24), dy, text=self.delta, anchor="e", fill=col, font=(FONT, 8, "bold"))
-            if self.up is not None:
-                draw_arrow(self, self.bbox(d)[0] - px(7), dy, self.up, col, px)
-        col = c.get(self.colour, self.colour)               # trend line, top right
-        gx0 = max(w * 0.52, (self.bbox(v)[2] if tall else self.bbox(t)[2]) + px(24))
-        gx1 = w - px(24)
-        gy0, gy1 = (px(18), h * 0.60) if tall else (px(12), h - px(36))
-        if gy1 - gy0 < px(12):
-            return
-        data = self.series[-12:]
-        if gx1 - gx0 < px(40):
-            return
-        if len(data) < 2 or max(data) == min(data):
-            ym = gy1 - px(6)
-            self.create_line(gx0, ym, gx1, ym, fill=blend(c["surface"], col, 0.6 if len(data) >= 2 else 0.25),
-                             width=max(2, px(2)), dash=() if len(data) >= 2 else (3, 4))
-            return
-        lo, hi = min(data), max(data)
-        pts = []
-        for k, val in enumerate(data):
-            pts += [gx0 + (gx1 - gx0) * k / (len(data) - 1), gy1 - (gy1 - gy0) * ((val - lo) / (hi - lo) * 0.85 + 0.08)]
-        curve = smooth_points(pts, gy0, gy1)
-        for band, a in ((1.0, 0.10), (0.55, 0.10)):          # a fill that fades downwards
-            pts2 = [curve[i] if i % 2 == 0 else curve[i] + (gy1 - curve[i]) * (1 - band) for i in range(len(curve))]
-            self.create_polygon([gx0, gy1] + pts2 + [gx1, gy1], fill=blend(c["surface"], col, a * 2), outline="")
-        self.create_line(curve, fill=col, width=max(2, px(2.5)), capstyle="round", joinstyle="round")
-
-
 class BarCard(DashCard):
     """Bar chart card: title, a period-style label, the big figure, then rounded gradient
     bars with their names under them. Hover a bar for its details; click to open its page."""
@@ -14178,94 +14119,6 @@ class LineCard(DashCard):
         self.create_text(cx - cw / 2 + px(12), top + px(13), text=small, anchor="w", fill=c["muted"], font=(FONT, 7))
         self.create_text(cx - cw / 2 + px(12), top + px(29), text=big, anchor="w", fill=c["text"],
                          font=(HEAD, 9, "bold"))
-
-
-class DonutCard(DashCard):
-    """Storage as two rings (used outside, free inside) with both amounts below."""
-
-    def __init__(self, parent, app):
-        super().__init__(parent, app, height=250)
-        self.used = self.free = 0
-        self.drives = 0
-        self.on_clean = None
-        self._link = None
-        self.bind("<Motion>", self._motion)
-        self.bind("<Button-1>", self._click)
-
-    def set(self, used, free, drives, on_clean):
-        self.used, self.free, self.drives, self.on_clean = used, free, drives, on_clean
-        self.redraw()
-
-    def _in_link(self, e):
-        b = self._link
-        return b is not None and b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]
-
-    def _motion(self, e):
-        self.configure(cursor="hand2" if self._in_link(e) else "")
-
-    def _click(self, e):
-        if self._in_link(e) and self.on_clean:
-            self.on_clean()
-
-    def draw(self, c, w, h):
-        px = self.px
-        h -= px(4)
-        purple, orange = c["accent"], c["orange"]
-        self.create_text(px(22), px(26), text="Storage", anchor="w", fill=c["text"], font=(FONT, 10))
-        t = self.create_text(w - px(24), px(26), text="Free up space ›", anchor="e", fill=c["accent"],
-                             font=(FONT, 9, "bold"))
-        b = self.bbox(t)
-        self._link = (b[0] - px(6), b[1] - px(6), b[2] + px(6), b[3] + px(6))
-        total = self.used + self.free
-        v = self.create_text(px(22), px(60), text=fmt_bytes(total, 1) if total else "-", anchor="w",
-                             fill=c["text"], font=(HEAD, 19, "bold"))
-        n = self.drives
-        self.create_text(self.bbox(v)[2] + px(8), px(64), anchor="w", fill=c["muted"], font=(FONT, 9),
-                         text=f"on {n} drive{'s' if n != 1 else ''}" if n else "")
-        if not total:
-            return
-        for val, label, col, anchor, x in ((self.used, "Used", purple, "w", px(22)),
-                                           (self.free, "Free", orange, "e", w - px(24))):
-            self.create_text(x, h - px(36), text=fmt_bytes(val, 1), anchor=anchor, fill=c["text"],
-                             font=(HEAD, 13, "bold"))
-            t = self.create_text(x, h - px(14), text=label, anchor=anchor, fill=c["muted"], font=(FONT, 8))
-            if anchor == "w":
-                self.move(t, px(14), 0)
-                dx = x + px(4)
-            else:
-                dx = self.bbox(t)[0] - px(10)
-            self.create_oval(dx - px(4), h - px(18), dx + px(4), h - px(10), fill=col, outline="")
-        foot = px(52)
-        top, bottom = px(82), h - foot
-        R = min((bottom - top) / 2, (w - px(60)) / 2) - px(2)
-        if R < px(22):                                       # too short for rings: one slim split bar
-            y = (top + bottom) / 2
-            bh = px(10)
-            if bottom - top < bh + px(4):
-                return
-            bx0, bx1 = px(22), w - px(24)
-            split = bx0 + (bx1 - bx0) * self.used / total
-            round_rect(self, bx0, y - bh / 2, bx1, y + bh / 2, bh / 2, fill=orange, outline="")
-            round_rect(self, bx0, y - bh / 2, max(bx0 + bh, split), y + bh / 2, bh / 2, fill=purple, outline="")
-            return
-        cx, cy = w / 2, (top + bottom) / 2
-        wd = max(4, min(px(13), R * 0.2))
-        track = blend(c["surface"], c["text"], 0.06)
-        for rad, frac, col in ((R - wd / 2, self.used / total, purple), (R - wd * 2.1, self.free / total, orange)):
-            self.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, outline=track, width=wd)
-            ext = 359.9 * frac
-            if ext < 1:
-                continue
-            self.create_arc(cx - rad, cy - rad, cx + rad, cy + rad, start=90, extent=-ext, style="arc",
-                            outline=col, width=wd)
-            for ang in (90, 90 - ext):                       # round ends
-                a = math.radians(ang)
-                ex, ey = cx + rad * math.cos(a), cy - rad * math.sin(a)
-                self.create_oval(ex - wd / 2, ey - wd / 2, ex + wd / 2, ey + wd / 2, fill=col, outline="")
-        if R >= px(48):                                      # room inside the rings for the figure
-            pct = 100.0 * self.used / total
-            self.create_text(cx, cy - px(2), text=f"{pct:.0f}%", fill=c["text"], font=(HEAD, 12, "bold"))
-            self.create_text(cx, cy + px(15), text="used", fill=c["muted"], font=(FONT, 8))
 
 
 def frame_delay(t0, frame_ms):
@@ -16660,30 +16513,22 @@ class DashboardTab(ttk.Frame):
         self.results = SearchResults(self, app, self._open_result)
         hin.bind("<Configure>", lambda _e: self._fit_header(), add="+")
 
-        # ---- cards ----
+        # ---- cards: three, each saying one thing (updates, storage, what the PC is doing) ----
         grid = ttk.Frame(self, style="App.TFrame")
         grid.pack(fill="both", expand=True)
-        for col in (0, 1, 2):
+        for col in (0, 1):
             grid.columnconfigure(col, weight=1, uniform="dash")
-        grid.rowconfigure(0, weight=5)
-        grid.rowconfigure(1, weight=6)
-        g = px(8)
-        stack = ttk.Frame(grid, style="App.TFrame")
-        stack.grid(row=0, column=0, sticky="nsew", padx=(0, g), pady=(0, g))
-        self.mini_upd = MiniStatCard(stack, app, "Updates available", "accent")
-        self.mini_upd.pack(fill="both", expand=True, pady=(0, g))
-        self.mini_free = MiniStatCard(stack, app, "Free disk space", "orange")
-        self.mini_free.pack(fill="both", expand=True, pady=(g, 0))
-        self.bar_upd = BarCard(grid, app, "Updates by area", "accent")
-        self.bar_upd.grid(row=0, column=1, sticky="nsew", padx=(g, g), pady=(0, g))
-        self.bar_drv = BarCard(grid, app, "Drive usage", "orange")
-        self.bar_drv.grid(row=0, column=2, sticky="nsew", padx=(g, 0), pady=(0, g))
+        grid.rowconfigure(0, weight=1)
+        grid.rowconfigure(1, weight=1)
+        g = px(10)
+        self.bar_upd = BarCard(grid, app, "Updates", "accent")
+        self.bar_upd.grid(row=0, column=0, sticky="nsew", padx=(0, g), pady=(0, g))
+        self.bar_drv = BarCard(grid, app, "Storage", "orange")
+        self.bar_drv.grid(row=0, column=1, sticky="nsew", padx=(g, 0), pady=(0, g))
         self.line = LineCard(grid, app)
-        self.line.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=(0, g), pady=(g, 0))
+        self.line.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(g, 0))
         self.line.on_click = lambda: self._open(app.monitor_tab)
-        self.donut = DonutCard(grid, app)
-        self.donut.grid(row=1, column=2, sticky="nsew", padx=(g, 0), pady=(g, 0))
-        self.cards = (self.mini_upd, self.mini_free, self.bar_upd, self.bar_drv, self.line, self.donut, self.ring)
+        self.cards = (self.bar_upd, self.bar_drv, self.line, self.ring)
 
         self.bind("<Map>", lambda _e: self._on_visible(True), add="+")
         self.bind("<Unmap>", lambda _e: self._on_visible(False), add="+")
@@ -16973,26 +16818,8 @@ class DashboardTab(ttk.Frame):
         self.btn_check.configure(state="disabled" if (app.busy or self._step_i >= 0) else "normal",
                                  text="Checking…" if self._step_i >= 0 else "Check everything")
 
-        # updates: figure, trend and the change since the check before
+        # free space: one saved reading every 6 hours (kept for the trend history)
         res = self._res()
-        known = [k for k in DASH_UPDATE_KEYS if k in res]
-        hist = [v for _t, v in app.settings.get("dash", {}).get("upd_hist", [])]
-        open_upd = self.review if attention else (lambda: self._open(app.drivers_page))
-        if known:
-            total = sum(res[k].get("updates", 0) for k in known)
-            if len(hist) >= 2:
-                d = hist[-1] - hist[-2]
-                delta, kind, up = ((str(d), "bad", True) if d > 0 else (str(-d), "good", False) if d < 0
-                                   else ("No change", "muted", None))
-                note = "Since the check before"
-            else:
-                delta, kind, up = "", "muted", None
-                note = f"Across {len(known)} of {len(DASH_UPDATE_KEYS)} checks"
-            self.mini_upd.set(str(total), note, delta, kind, up, hist or [total], open_upd)
-        else:
-            self.mini_upd.set("-", "Press Check everything", "", "muted", None, [], open_upd)
-
-        # free space (one saved reading every 6 hours draws the trend)
         free = sum(d["free"] for d in drives)
         used = sum(d["used"] for d in drives)
         dash = app.settings.setdefault("dash", {})
@@ -17002,23 +16829,6 @@ class DashboardTab(ttk.Frame):
             del fh[:-20]
             save_settings(app.settings)
         open_clean = lambda: self._open(app.cleaner)
-        if drives:
-            series = [v for _t, v in fh[-11:]] + [free]
-            if len(fh) >= 2:
-                prev_t, prev = fh[-2] if time.time() - fh[-1][0] < 60 else fh[-1]
-                d = free - prev
-                if abs(d) >= 1 << 20:
-                    delta, kind, up = fmt_bytes(abs(d)), ("good" if d > 0 else "bad" if d < -(1 << 30) else "muted"), d > 0
-                else:
-                    delta, kind, up = "No change", "muted", None
-                note = f"Since {dash_ago(prev_t)}"
-            else:
-                pct = 100 - 100 * free / ((free + used) or 1)
-                delta, kind, up = "", "muted", None
-                note = f"{len(drives)} drive{'s' if len(drives) != 1 else ''}  ·  {pct:.0f}% used"
-            self.mini_free.set(fmt_bytes(free, 1), note, delta, kind, up, series, open_clean)
-        else:
-            self.mini_free.set("-", "Couldn't read the drives", "", "muted", None, [], open_clean)
 
         # updates per area
         pk = {t.label: t for t in app.pkg_tabs}
@@ -17049,11 +16859,9 @@ class DashboardTab(ttk.Frame):
         dbars = [dict(label=d["letter"], value=d["pct"],
                       tip=f"{d['letter']} {d['pct']:.0f}% used · {fmt_bytes(d['free'], 1)} free",
                       open=open_clean) for d in drives]
-        pct_all = 100.0 * used / ((used + free) or 1)
-        self.bar_drv.set(f"{pct_all:.0f}%" if drives else "-", "used" if drives else "",
+        self.bar_drv.set(fmt_bytes(free, 1) if drives else "-", "free" if drives else "",
                          f"{len(drives)} drive{'s' if len(drives) != 1 else ''}", dbars, 100,
                          fmt=lambda v: f"{v:.0f}%")
-        self.donut.set(used, free, len(drives), open_clean)
 
     # ---- health score ----------------------------------------------------------------
     def health(self, drives=None):
@@ -20151,7 +19959,8 @@ class App(tk.Tk):
     # and, where they have one, the details link.)
     BARLESS_PAGES = ("Drivers", "Programs", "Python", ".NET", "VC++", "Cleanup", "Uninstaller")
     NO_PROGRESS_PAGES = ("Welcome", "Settings", "Monitor", "Shutdown Scheduler",
-                         "Startup Apps")                 # its scan orb shows the progress
+                         "Startup Apps",                 # its scan orb shows the progress
+                         "Dashboard")                    # its header line says what Check everything is doing
 
     def _current_page(self):
         try:
