@@ -13919,8 +13919,15 @@ def draw_arrow(cv, x, y, up, col, px):
 
 
 class BarCard(DashCard):
-    """Bar chart card: title, a period-style label, the big figure, then rounded gradient
-    bars with their names under them. Hover a bar for its details; click to open its page."""
+    """Bar chart card: title, a period-style label, the big figure, then hollow capsule bars
+    with their names under them. Hover a bar for its details; click to open its page.
+
+    It moves: arriving on the Dashboard the bars grow from the baseline one after another
+    (hold() then enter()), a changed value slides its bar to the new height while a
+    whole-number figure counts to its new value, and the bar under the pointer lifts and
+    brightens softly. All on one clock-timed frame loop that runs only while something moves."""
+
+    GROW_MS, STAGGER_MS, CHANGE_MS, HOVER_MS = 720, 75, 560, 170
 
     def __init__(self, parent, app, title, colour="accent"):
         super().__init__(parent, app, height=236)
@@ -13930,23 +13937,142 @@ class BarCard(DashCard):
         self.hover = None
         self._slots = []
         self.f_lab = tkfont.Font(root=self, family=FONT, size=8)
+        self._tw = {}               # bar -> (from, to, start, ms, overshoot): its height (0..1) moving
+        self._hk = {}               # bar -> (from, to, start): its hover lift (0..1) moving
+        self._num = None            # (from, to, start, ms) while the big figure counts
+        self._held = False          # bars kept down until enter() (the page is on its way in)
+        self._job = None
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", lambda _e: self._set_hover(None))
         self.bind("<Button-1>", self._click)
 
-    def set(self, value, unit, pill, bars, top, fmt: "typing.Callable[[typing.Any], str]" = str):
-        self.value, self.unit, self.pill, self.bars, self.top, self.fmt = value, unit, pill, bars, top, fmt
+    # ---- what each bar shows, and the frame loop --------------------------------------
+    def _target(self, i):
+        val = self.bars[i].get("value") if i < len(self.bars) else None
+        return 0.0 if not val else min(1.0, val / (self.top or 1))
+
+    @staticmethod
+    def _ease(k, overshoot):
+        if overshoot:                                    # a little past, then settles
+            c1 = 1.25
+            return 1 + (c1 + 1) * (k - 1) ** 3 + c1 * (k - 1) ** 2
+        return 1 - (1 - k) ** 3
+
+    def _frac(self, i, now=None):
+        """The height bar i shows right now (0..1 of the axis)."""
+        tw = self._tw.get(i)
+        if tw is None:
+            return 0.0 if self._held else self._target(i)
+        f, t, t0, ms, over = tw
+        k = max(0.0, min(1.0, ((now or time.perf_counter()) - t0) * 1000 / ms))
+        return max(0.0, f + (t - f) * self._ease(k, over))
+
+    def _lift(self, i, now=None):
+        hk = self._hk.get(i)
+        if hk is None:
+            return 1.0 if i == self.hover else 0.0
+        f, t, t0 = hk
+        k = max(0.0, min(1.0, ((now or time.perf_counter()) - t0) * 1000 / self.HOVER_MS))
+        return f + (t - f) * (1 - (1 - k) ** 3)
+
+    def _shown_value(self, now=None):
+        if self._held and self.value.isdigit():
+            return "0"
+        if self._num is None:
+            return self.value
+        f, t, t0, ms = self._num
+        k = max(0.0, min(1.0, ((now or time.perf_counter()) - t0) * 1000 / ms))
+        return str(int(round(f + (t - f) * (1 - (1 - k) ** 3))))
+
+    def _run(self):
+        if self._job is None:
+            self._tick()
+
+    def _tick(self):
+        self._job = None
+        now = time.perf_counter()
+        busy = False
+        for i, tw in list(self._tw.items()):
+            if now - tw[2] >= tw[3] / 1000:
+                del self._tw[i]                          # landed
+            else:
+                busy = True
+        for i, hk in list(self._hk.items()):
+            if now - hk[2] >= self.HOVER_MS / 1000:
+                del self._hk[i]
+            else:
+                busy = True
+        if self._num is not None:
+            if now - self._num[2] >= self._num[3] / 1000:
+                self._num = None
+            else:
+                busy = True
+        try:
+            self.redraw()
+            if busy:
+                self._job = self.after(frame_delay(now, 16), self._tick)
+        except tk.TclError:
+            pass
+
+    def hold(self):
+        """Keep the bars down: the Dashboard is on its way in, and enter() raises them."""
+        if not windows_animations_on():
+            return
+        self._held = True
+        self._tw.clear()
+        self._num = None
         self.redraw()
+
+    def enter(self):
+        """The bars grow from the baseline one after another, and the figure counts up."""
+        if not self._held:
+            return
+        self._held = False
+        now = time.perf_counter()
+        for i in range(len(self.bars)):
+            self._tw[i] = (0.0, self._target(i), now + i * self.STAGGER_MS / 1000, self.GROW_MS, True)
+        n = len(self.bars)
+        self._num = (0, int(self.value), now, self.GROW_MS + self.STAGGER_MS * max(0, n - 1)) \
+            if self.value.isdigit() else None
+        self._run()
+
+    def set(self, value, unit, pill, bars, top, fmt: "typing.Callable[[typing.Any], str]" = str):
+        now = time.perf_counter()
+        before = [self._frac(i, now) for i in range(len(self.bars))]
+        old_value = self._shown_value(now)
+        self.value, self.unit, self.pill, self.bars, self.top, self.fmt = value, unit, pill, bars, top, fmt
+        if self._held or not windows_animations_on():
+            self.redraw()                                # (held: enter() raises them to these)
+            return
+        for i in range(len(bars)):                       # a changed value slides there
+            f = before[i] if i < len(before) else 0.0
+            t = self._target(i)
+            if abs(t - f) > 0.002 and not (i in self._tw and abs(self._tw[i][1] - t) < 0.002):
+                self._tw[i] = (f, t, now, self.CHANGE_MS, False)
+        for i in [k for k in self._tw if k >= len(bars)]:
+            del self._tw[i]
+        if (value.isdigit() and old_value.isdigit() and old_value != value
+                and (self._num is None or self._num[1] != int(value))):
+            self._num = (int(old_value), int(value), now, self.CHANGE_MS)
+        self._run()
 
     def _at(self, x, y):
         return next((i for i, (x0, x1, y0, y1) in enumerate(self._slots) if x0 <= x <= x1 and y0 <= y <= y1), None)
 
     def _set_hover(self, i):
         if i != self.hover:
+            now = time.perf_counter()
+            for j in (self.hover, i):                    # the old one settles, the new one lifts
+                if j is not None:
+                    self._hk[j] = (self._lift(j, now), 1.0 if j == i else 0.0, now)
             self.hover = i
             ok = i is not None and i < len(self.bars) and self.bars[i].get("open")
             self.configure(cursor="hand2" if ok else "")
-            self.redraw()
+            if windows_animations_on():
+                self._run()
+            else:
+                self._hk.clear()
+                self.redraw()
 
     def _motion(self, e):
         self._set_hover(self._at(e.x, e.y))
@@ -13962,7 +14088,9 @@ class BarCard(DashCard):
         self.create_text(px(22), px(26), text=self.title, anchor="w", fill=c["text"], font=(FONT, 10))
         if self.pill:
             draw_pill(self, c, px, w - px(22), px(26), self.pill)
-        v = self.create_text(px(22), px(60), text=self.value, anchor="w", fill=c["text"], font=(HEAD, 19, "bold"))
+        now = time.perf_counter()
+        v = self.create_text(px(22), px(60), text=self._shown_value(now), anchor="w", fill=c["text"],
+                             font=(HEAD, 19, "bold"))
         if self.unit:
             self.create_text(self.bbox(v)[2] + px(8), px(64), text=self.unit, anchor="w", fill=c["muted"], font=(FONT, 9))
         x0, x1, y0, y1 = px(64), w - px(22), px(98), h - px(36)        # left: room for "100%"
@@ -13981,9 +14109,9 @@ class BarCard(DashCard):
         for i, b in enumerate(self.bars):
             cx = x0 + slot * (i + 0.5)
             self._slots.append((cx - slot / 2, cx + slot / 2, y0 - px(20), h))
-            hot = i == self.hover
+            lift = self._lift(i, now)
             label = b["label"] if self.f_lab.measure(b["label"]) <= slot - px(6) else b.get("short", b["label"])
-            self.create_text(cx, y1 + px(17), text=label, fill=c["text"] if hot else c["muted"], font=self.f_lab)
+            self.create_text(cx, y1 + px(17), text=label, fill=blend(c["muted"], c["text"], lift), font=self.f_lab)
             val = b.get("value")
             if val is None:                                  # not checked yet: an empty ring
                 self.create_oval(cx - bw / 2, y1 - bw, cx + bw / 2, y1, fill="",
@@ -13991,14 +14119,15 @@ class BarCard(DashCard):
                 continue
             # A hollow capsule: the outline in the card's colour, the inside left empty (a
             # faint tint of the colour while hovered). Nothing found: a small, paler ring.
-            edge = blend(col, "#ffffff", 0.18) if hot else col
-            inside = blend(c["surface"], col, 0.14) if hot else c["surface"]
-            lw = max(1.5, px(2))
-            hgt = max(bw, (y1 - y0) * min(1.0, val / self.top)) if val > 0 else bw
-            ytop = y1 - hgt
+            edge = blend(col, "#ffffff", 0.18 * lift)
+            inside = blend(c["surface"], col, 0.14 * lift)
+            lw = max(1.5, px(2)) + px(0.5) * lift
+            up = px(4) * lift                                # (the hovered bar lifts a little)
+            hgt = max(bw, (y1 - y0) * self._frac(i, now))
+            ytop = y1 - hgt - up
             if val == 0:
-                edge = light
-            ya, yb = ytop + bw / 2, max(ytop + bw / 2 + 0.01, y1 - bw / 2)    # (round ends: a line)
+                edge = blend(light, edge, 0.5 * lift)
+            ya, yb = ytop + bw / 2, max(ytop + bw / 2 + 0.01, y1 - up - bw / 2)    # (round ends: a line)
             self.create_line(cx, ya, cx, yb, fill=edge, width=bw, capstyle="round")
             self.create_line(cx, ya, cx, yb, fill=inside, width=bw - 2 * lw, capstyle="round")
         if self.hover is not None and self.hover < len(self.bars):   # details of the hovered bar
@@ -16532,6 +16661,17 @@ class DashboardTab(ttk.Frame):
         self.bind("<Unmap>", lambda _e: self._on_visible(False), add="+")
 
     # ---- header: search ------------------------------------------------------------
+    def _bars_in(self, tries=0):
+        """Grow the bar graphs once the page switch has finished (so the slide shows them
+        down and they rise in plain view)."""
+        fade = getattr(self.app, "_page_fade", None)
+        if fade is not None and fade.busy and tries < 60:
+            self.after(25, lambda: self._bars_in(tries + 1))
+            return
+        if self._visible:
+            for card in (self.bar_upd, self.bar_drv):
+                card.enter()
+
     def _search_focused(self):
         try:                       # focus_get() fails while focus is in a drop-down's popup list
             return self.focus_get() is self.search_entry
@@ -17027,10 +17167,13 @@ class DashboardTab(ttk.Frame):
     # ---- live chart ----------------------------------------------------------------
     def _on_visible(self, shown):
         if shown and not self._visible:
+            for card in (self.bar_upd, self.bar_drv):
+                card.hold()                              # (down while the page slides in)
             self._visible = True
             self.refresh()
             self._prev_cpu = None
             self._tick()
+            self._bars_in()
         elif not shown and self._visible:
             self._visible = False
             self.close_notifications()
