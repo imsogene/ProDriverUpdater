@@ -17179,13 +17179,13 @@ class Spring:
 
 WELCOME_CARDS = (
     {"title": "Cleanup", "page": "Cleanup", "icon": "trash", "go": "OPEN CLEANUP",
-     "fill": ("#c9dcff", "#ffffff"), "ink": "#2c63f2",
+     "fill": ("#101a33", "#2b4a8c"), "ink": "#2c63f2",
      "text": "With one click, clear temp files, browser caches and other junk to free up space on your drives."},
     {"title": "Optimization", "page": "Startup Apps", "icon": "rocket", "go": "OPEN STARTUP APPS",
      "fill": ("#15122c", "#3d3680"), "ink": "#15122c",
      "text": "Start Windows faster: see which apps launch when you sign in and keep only the ones you need."},
     {"title": "Updates", "page": "Programs", "icon": "sync", "go": "OPEN APP UPDATES",
-     "fill": ("#e4dafe", "#ffffff"), "ink": "#7c3aed",
+     "fill": ("#0f0c20", "#2c2558"), "ink": "#7c3aed",
      "text": "Keep your apps up to date: find newer versions of your programs and update them in one go."},
 )
 
