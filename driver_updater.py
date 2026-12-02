@@ -17636,7 +17636,7 @@ class WelcomePage(tk.Canvas):
         top, bottom, gap = px(104), px(74), px(30)
         avail_h = max(px(220), H - top - bottom)
         cw = max(px(150), min(px(300), (W - px(28) - gap * (n - 1)) / n))
-        ch = min(px(420), avail_h, cw * 1.36)
+        ch = min(px(500), avail_h, cw * 1.6)
         xs = (W - (n * cw + (n - 1) * gap)) / 2
         cyb = top + avail_h / 2
         states = {}
