@@ -12004,7 +12004,13 @@ class ShutdownView(tk.Canvas):
                                                  weight="bold" if bold else "normal")
         self.f_status, self.f_sub, self.f_field = f(12), f(10, False), f(11)
         self.f_btn, self.f_note, self.f_cap = f(12), f(9, False), f(10, False)
-        self.f_big = tkfont.Font(root=self, family=HEAD, size=-40, weight="bold")
+        # the countdown's digits: Orbitron (bundled), a digital-clock face; Inter if it's missing
+        have = {n.lower() for n in tkfont.families(self)}
+        if "orbitron semibold" in have:
+            self.f_big = tkfont.Font(root=self, family="Orbitron SemiBold", size=-42)
+        else:
+            self.f_big = tkfont.Font(root=self, family=HEAD, size=-40, weight="bold")
+        self._digit_w = max(self.f_big.measure(d) for d in "0123456789")
         self.bind("<Configure>", lambda _e: self.redraw())
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", lambda _e: self._set_hot(None))
@@ -12073,7 +12079,9 @@ class ShutdownView(tk.Canvas):
         k = min(1.0, (now - self._digits_t) / self.ROLL_S) if anim and self._digits_prev else 1.0
         e = 1 - (1 - k) ** 3
         f = self.f_big
-        widths = [f.measure(ch) for ch in text]
+        # every digit gets the same slot, so the time doesn't shift sideways as it counts
+        widths = [self._digit_w if ch.isdigit() else
+                  f.measure(ch) + (self._digit_w * 0.6 if ch == ":" else 0) for ch in text]
         x = cx - sum(widths) / 2
         lift = f.metrics("linespace") * 0.3
         for i, ch in enumerate(text):
@@ -12204,8 +12212,9 @@ class ShutdownView(tk.Canvas):
         p.line((cx - R * 0.12 * math.cos(a), dy + R * 0.12 * math.sin(a),
                 cx + (hr_ - px(6)) * math.cos(a), dy - (hr_ - px(6)) * math.sin(a)),
                blend(disc, glow, 0.38 + 0.25 * beat), px(1.3))
-        p.oval(cx - px(5), dy - px(5), cx + px(5), dy + px(5), fill=blend(disc, glow, 0.6))
-        p.oval(cx - px(2.2), dy - px(2.2), cx + px(2.2), dy + px(2.2), fill=disc)
+        if not armed:                                         # (armed, the countdown's colon sits here)
+            p.oval(cx - px(5), dy - px(5), cx + px(5), dy + px(5), fill=blend(disc, glow, 0.6))
+            p.oval(cx - px(2.2), dy - px(2.2), cx + px(2.2), dy + px(2.2), fill=disc)
         # the second hand's tip: a bright bead on the marks, with a soft halo that flares on the tick
         hx, hy = cx + hr_ * math.cos(a), dy - hr_ * math.sin(a)
         for kk in range(3):
