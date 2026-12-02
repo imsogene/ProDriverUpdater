@@ -4772,7 +4772,6 @@ class UninstallTab(ttk.Frame):
     def _row(self, e):
         bits = [b for b in (e.get("publisher"), e.get("date")) if b]
         return {"key": e["id"], "title": e["name"], "sub": " \u00b7 ".join(bits),
-                "img": self.icons.get(e["id"]), "img_px": self.app.px(28),     # (its own icon)
                 "right": fmt_kb(e["size_kb"]) if e["size_kb"] else "",
                 "tick": None if e["no_remove"] else ("on" if e["id"] in self.selected else "off"),
                 "dim": e["no_remove"]}
@@ -5069,7 +5068,6 @@ class UninstallTab(ttk.Frame):
     def _icons_paint(self):
         self._icon_job = None
         self.list.redraw()
-        self.panel.list.redraw()
         if self.selected:
             self.pane.redraw()
 
