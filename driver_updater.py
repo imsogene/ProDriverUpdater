@@ -14195,7 +14195,19 @@ class LineCard(DashCard):
         x0, x1, y0, y1 = px(60), w - px(24), px(100), h - px(36)
         if x1 - x0 < px(80) or y1 - y0 < px(40):
             return
-        grid = blend(c["surface"], c["border"], 0.55)
+        grid = blend(c["surface"], c["text"], 0.12)
+        # A square grid: half the 25 % row height each way, the lines from "now" leftwards (so
+        # the newest square is whole); the in-between rows a touch fainter than the 25 % ones.
+        cell = (y1 - y0) / 8
+        fine = blend(c["surface"], c["text"], 0.065)
+        if cell >= px(6):
+            for k in (1, 3, 5, 7):
+                y = y0 + cell * k
+                self.create_line(x0, y, x1, y, fill=fine)
+            x = x1
+            while x >= x0 - 0.5:
+                self.create_line(x, y0, x, y1, fill=fine)
+                x -= cell
         roomy = (y1 - y0) / 4 >= px(16)                      # short chart: label every other line
         for k, lab in enumerate(("100%", "75%", "50%", "25%", "0%")):
             y = y0 + (y1 - y0) * k / 4
@@ -14214,9 +14226,9 @@ class LineCard(DashCard):
             self.create_text((x0 + x1) / 2, (y0 + y1) / 2, text="Collecting live readings…", fill=c["muted"],
                              font=(FONT, 10))
             return
-        self.create_line(smooth_points(pts_for(self.mem), y0, y1, 5), fill=orange, width=max(2, px(2.5)),
+        self.create_line(smooth_points(pts_for(self.mem), y0, y1, 5), fill=orange, width=max(1.0, px(0.9)),
                          capstyle="round", joinstyle="round")
-        self.create_line(smooth_points(pts_for(self.cpu), y0, y1, 5), fill=purple, width=max(2, px(2.5)),
+        self.create_line(smooth_points(pts_for(self.cpu), y0, y1, 5), fill=purple, width=max(1.0, px(0.9)),
                          capstyle="round", joinstyle="round")
         n, off = len(self.cpu), 60 - len(self.cpu)
         if self.hover_x is not None and x0 <= self.hover_x <= x1:
@@ -14225,8 +14237,8 @@ class LineCard(DashCard):
             k = n - 1
         bx = x0 + (x1 - x0) * (off + k) / 59
         by = y1 - (y1 - y0) * max(0.0, min(100.0, self.cpu[k])) / 100
-        r = px(5)
-        self.create_oval(bx - r, by - r, bx + r, by + r, fill=c["surface"], outline=purple, width=max(2, px(2.5)))
+        r = px(3.5)
+        self.create_oval(bx - r, by - r, bx + r, by + r, fill=c["surface"], outline=purple, width=max(1.0, px(1.2)))
         ago = n - 1 - k
         small = "now" if ago == 0 else f"{ago} s ago"
         big = f"CPU {self.cpu[k]:.0f}%  ·  RAM {self.mem[k]:.0f}%"
