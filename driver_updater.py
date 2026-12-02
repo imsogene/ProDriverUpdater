@@ -14426,9 +14426,11 @@ class CoverFade:
     def busy(self):
         return self.state is not None
 
-    def cover(self, widget, keep_clear=None):
+    def cover(self, widget, keep_clear=None, pin=None):
         """Lay a picture of widget over it. keep_clear: a widget that may float over the left
-        part of it (the sidebar), which is left uncovered. False if it can't be done."""
+        part of it (the sidebar), which is left uncovered. pin: a small widget drawn over it
+        (the window buttons) that stays put on top instead of moving with the picture.
+        False if it can't be done."""
         self.finish()
         app, c = self.app, getattr(self.app, "c", None)
         try:
@@ -14436,7 +14438,8 @@ class CoverFade:
                 return False
         except tk.TclError:
             return False
-        shot = snapshot_widget(widget, c["bg"])
+        pins = (pin,) if pin is not None else ()
+        shot = snapshot_widget(widget, c["bg"], blank=pins)
         if shot is None:
             return False
         try:
@@ -14460,8 +14463,171 @@ class CoverFade:
         except tk.TclError:
             self._free(shot)
             return False
-        self.state = {"img": shot, "job": None, "pos": (x + dx, y)}
+        self.state = {"img": shot, "job": None, "pos": (x + dx, y), "dx": dx, "size": (w - dx, h),
+                      "widget": widget, "pins": pins}
+        self._show_pin(pin, c)
         return True
+
+    def _show_pin(self, pin, c):
+        """A copy of the pinned widget in its own little layer above the others."""
+        try:
+            if pin is None or not pin.winfo_ismapped():
+                return
+            img = snapshot_widget(pin, c["bg"])
+            if img is None:
+                return
+            if getattr(self, "lay_pin", None) is None or not self.lay_pin.winfo_exists():
+                t = tk.Toplevel(self.app)
+                t.withdraw()
+                t.overrideredirect(True)
+                t.transient(self.app)
+                cv = tk.Canvas(t, highlightthickness=0, bd=0)
+                cv.pack(fill="both", expand=True)
+                self.lay_pin, self.cv_pin = t, cv
+            self.cv_pin.delete("all")
+            self.cv_pin.create_image(0, 0, image=img, anchor="nw")
+            self.lay_pin.geometry(f"{pin.winfo_width()}x{pin.winfo_height()}+{pin.winfo_rootx()}+{pin.winfo_rooty()}")
+            self.lay_pin.deiconify()
+            assert self.state is not None
+            self.state["img_pin"] = img
+            self._lift_pin()
+        except (tk.TclError, AssertionError):
+            pass
+
+    def _lift_pin(self):
+        try:
+            if self.state and self.state.get("img_pin") is not None:
+                self.lay_pin.lift(self.lay)
+        except tk.TclError:
+            pass
+
+    # ---- the page switch: the old page slides off as the new one slides in ----------------
+    def _extra_layers(self):
+        """Two more layers for slide(): a plain backdrop and the incoming page's picture."""
+        try:
+            if getattr(self, "lay_in", None) is not None and self.lay_in.winfo_exists():
+                return True
+        except tk.TclError:
+            pass
+        try:
+            layers = []
+            for _ in range(2):
+                t = tk.Toplevel(self.app)
+                t.withdraw()
+                t.overrideredirect(True)
+                t.transient(self.app)
+                cv = tk.Canvas(t, highlightthickness=0, bd=0)
+                cv.pack(fill="both", expand=True)
+                layers.append((t, cv))
+        except tk.TclError:
+            return False
+        (self.back, self.back_cv), (self.lay_in, self.cv_in) = layers
+        return True
+
+    def slide(self, d=1, dur=0.34, out_px=56, in_px=72, ready=None):
+        """The page switch: the old page's picture slides off (up for d = 1, down for d = -1)
+        and fades while a picture of the new page slides in from the other side, each
+        clipped to the page area, over a plain backdrop. As with reveal(), it waits for the
+        new page to finish painting first, and only the layers' places, sizes and opacity
+        change each frame. Falls back to reveal() if the new page can't be pictured.
+        ready(): True once the new page is complete (its heading is set after the switch)."""
+        state = self.state
+        if not state:
+            return
+        app, lay, cv = self.app, self.lay, self.cv
+        c = getattr(app, "c", None)
+        x, y = state["pos"]
+        w, h = state["size"]
+        out_px, in_px = app.px(out_px), app.px(in_px)
+        hold = {"since": time.perf_counter(), "last": time.perf_counter(), "calm": 0, "t0": None}
+
+        def start():
+            """The new page has painted: picture it and set the layers up."""
+            try:
+                app.update_idletasks()                     # (its heading, just set, drawn too)
+            except tk.TclError:
+                return False
+            shot = snapshot_widget(state["widget"], c["bg"], blank=state["pins"]) if c else None
+            if shot is None or not self._extra_layers():
+                if shot is not None:
+                    self._free(shot)
+                self.reveal(d, 0.22, 26)                   # (the plain fade instead)
+                return None
+            state["img_in"] = shot
+            try:
+                self.back_cv.configure(bg=c["bg"])
+                self.back.geometry(f"{w}x{h}+{x}+{y}")
+                self.cv_in.delete("all")
+                self.cv_in.configure(bg=c["bg"])
+                state["in_item"] = self.cv_in.create_image(-state["dx"], 0, image=shot, anchor="nw")
+                state["out_item"] = cv.find_all()[0] if cv.find_all() else None
+                self.lay_in.attributes("-alpha", 0.0)
+                self.lay_in.geometry(f"{w}x{h}+{x}+{y}")
+                for t in (self.back, self.lay_in):
+                    t.deiconify()
+                self.back.lift(app)
+                self.lay_in.lift(self.back)
+                lay.lift(self.lay_in)
+                self._lift_pin()
+            except tk.TclError:
+                return False
+            return True
+
+        def place(t, canvas, item, off, alpha):
+            """Show the picture shifted by off px (+ down), clipped to the page area."""
+            off = int(round(off))
+            vis = max(1, h - abs(off))
+            if off >= 0:                                   # shifted down: its bottom is cut off
+                t.geometry(f"{w}x{vis}+{x}+{y + off}")
+                canvas.coords(item, -state["dx"], 0)
+            else:                                          # shifted up: its top is cut off
+                t.geometry(f"{w}x{vis}+{x}+{y}")
+                canvas.coords(item, -state["dx"], off)
+            t.attributes("-alpha", max(0.0, min(1.0, alpha)))
+
+        def tick():
+            if self.state is not state or lay is None:
+                return
+            now = time.perf_counter()
+            if hold["t0"] is None:
+                gap, hold["last"] = now - hold["last"], now
+                hold["calm"] = hold["calm"] + 1 if gap < 0.022 else 0
+                if ready is None or ready():               # (then two more frames: a label just
+                    hold["rdy"] = hold.get("rdy", -1) + 1  # shown is painted on the next one)
+                done = hold.get("rdy", -1) >= 2
+                if (hold["calm"] >= 2 and done) or now - hold["since"] > (0.15 if done else 0.4):
+                    ok = start()
+                    if not ok:
+                        if ok is False:
+                            self.finish()
+                        return
+                    hold["t0"] = time.perf_counter()
+                else:
+                    state["job"] = app.after(8, tick)
+                    return
+            t = min(1.0, (time.perf_counter() - hold["t0"]) / dur)
+            try:
+                if app.state() == "iconic":
+                    t = 1.0
+                ease = 1 - (1 - t) ** 3                    # quick start, soft landing
+                k_out = min(1.0, t / 0.45)                 # the old page is mostly gone...
+                k_in = max(0.0, min(1.0, (t - 0.18) / 0.62))   # ...as the new one comes in
+                if state.get("out_item") is not None:
+                    place(lay, cv, state["out_item"], -d * out_px * ease, 1 - k_out * k_out * (3 - 2 * k_out))
+                place(self.lay_in, self.cv_in, state["in_item"], d * in_px * (1 - ease),
+                      k_in * k_in * (3 - 2 * k_in))
+            except tk.TclError:
+                t = 1.0
+            if t < 1:
+                state["job"] = app.after(frame_delay(hold["t0"], 16), tick)
+            else:
+                state["job"] = None
+                self.finish()
+        try:
+            app.update_idletasks()
+        except tk.TclError:
+            pass
+        tick()
 
     def reveal(self, d=1, dur=0.22, glide=26):
         """Glide the picture (up for d = 1, down for d = -1) while it fades out. It waits for
@@ -14519,12 +14685,24 @@ class CoverFade:
             except tk.TclError:
                 pass
         try:
-            if self.lay is not None and self.cv is not None:
-                self.lay.withdraw()
-                self.cv.delete("all")
+            for t, cv in ((self.lay, self.cv), (getattr(self, "lay_in", None), getattr(self, "cv_in", None)),
+                          (getattr(self, "back", None), None)):
+                if t is not None:
+                    t.withdraw()
+                if cv is not None:
+                    cv.delete("all")
+        except tk.TclError:
+            pass
+        try:
+            if getattr(self, "lay_pin", None) is not None:
+                self.lay_pin.withdraw()
+                self.cv_pin.delete("all")
         except tk.TclError:
             pass
         self._free(state["img"])
+        for k in ("img_in", "img_pin"):
+            if state.get(k) is not None:
+                self._free(state[k])
 
     def _free(self, img):
         # Free the picture (~10 MB) now. Left to Python it waited for the cycle collector, so
@@ -18733,8 +18911,7 @@ class App(tk.Tk):
 
     # ---- page switch animation ----------------------------------------------
     # The page being left fades and glides away over the new one (see CoverFade).
-    PAGE_PUSH_S = 0.22          # seconds for one switch (after the new page has painted)
-    PAGE_GLIDE = 26             # how far the old page glides (px at 100 %)
+    PAGE_PUSH_S = 0.34          # seconds for one switch (after the new page has painted)
 
     def _page_push_prepare(self, tab_id):
         """Called just before the page notebook switches pages: covers the page with its
@@ -18750,17 +18927,23 @@ class App(tk.Tk):
             old, new = self.top_nb.index(cur), self.top_nb.index(tab_id)
         except tk.TclError:
             return None
-        if old == new or not fade.cover(self._main, keep_clear=self.side):
+        if old == new or not fade.cover(self._main, keep_clear=self.side, pin=self.win_controls):
             return None
-        return lambda: fade.reveal(1 if new > old else -1, self.PAGE_PUSH_S, self.PAGE_GLIDE)
+        seen = self._nav_changes
+
+        return lambda: fade.slide(1 if new > old else -1, self.PAGE_PUSH_S,
+                                  ready=lambda: self._nav_changes != seen)
 
     def _page_push_finish(self):
         """End a running page switch at once."""
         self._page_fade.finish()
 
     # ---- theming ----------------------------------------------------------
+    _nav_changes = 0            # counts page changes handled (the page switch waits for it)
+
     def _on_nav_change(self, _event=None):
         """Keep the page heading in step with the selected sidebar item."""
+        self._nav_changes += 1
         try:
             title = self.top_nb.tab(self.top_nb.select(), "text")
         except tk.TclError:
