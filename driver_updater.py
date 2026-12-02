@@ -11730,145 +11730,661 @@ def fmt_when(ts):
     return f"{day} at {t.strftime('%I:%M %p').lstrip('0')}"
 
 
+POWER_ICONS = {"shutdown": "power", "restart": "refresh", "sleep": "moon", "hibernate": "snow"}
+# each action's own colour: (dark theme, light theme)
+POWER_COLOURS = {"power": ("#f87171", "#dc2626"), "refresh": ("#60a5fa", "#2563eb"),
+                 "moon": ("#facc15", "#d97706"), "snow": ("#67e8f9", "#0891b2")}
+
+
+def power_colour(kind, theme):
+    """The colour of a power action's icon (POWER_COLOURS) in the given theme."""
+    pair = POWER_COLOURS.get(kind)
+    return (pair[1] if theme == "light" else pair[0]) if pair else None
+
+
+def draw_power_icon(cv, kind, cx, cy, s, col, bg):
+    """The icon for a power action (POWER_ICONS), about s across: a power symbol, two
+    arrows chasing round, a crescent moon with a little star (Sleep), a snowflake
+    (Hibernate)."""
+    if kind == "moon":
+        r = s * 0.36
+        mx = cx - s * 0.06
+        cv.create_oval(mx - r, cy - r, mx + r, cy + r, fill=col, outline="")
+        o = r * 0.6
+        cv.create_oval(mx - r + o, cy - r - o * 0.5, mx + r + o, cy + r - o * 0.5, fill=bg, outline="")
+        k, sx, sy = s * 0.11, cx + s * 0.3, cy - s * 0.26           # the star: four points
+        q = k * 0.3
+        cv.create_polygon(sx, sy - k, sx + q, sy - q, sx + k, sy, sx + q, sy + q, sx, sy + k, sx - q, sy + q,
+                          sx - k, sy, sx - q, sy - q, fill=col, outline="")
+    elif kind == "snow":
+        w, r = max(1.2, s * 0.085), s * 0.42
+        for i in range(3):                                          # three bars, 60 degrees apart
+            a = math.radians(90 + 60 * i)
+            dx, dy = r * math.cos(a), r * math.sin(a)
+            cv.create_line(cx - dx, cy - dy, cx + dx, cy + dy, fill=col, width=w, capstyle="round")
+            for sgn in (1, -1):                                     # a small V near each tip
+                tx, ty = cx + sgn * dx * 0.62, cy + sgn * dy * 0.62
+                for b in (35, -35):
+                    bb = a + math.radians(b) + (0 if sgn > 0 else math.pi)
+                    cv.create_line(tx, ty, tx + r * 0.34 * math.cos(bb), ty + r * 0.34 * math.sin(bb),
+                                   fill=col, width=w, capstyle="round")
+    else:
+        draw_info_icon(cv, kind, cx, cy, s, col)
+
+
+class DropList(tk.Toplevel):
+    """A drop-down list in the app's colours, opened under a field: rows of (key, label,
+    icon); the current one is ticked, the pointed-at one lit. Picking a row calls
+    on_pick(key) and closes it; Escape or a click anywhere else just closes it."""
+
+    ROW_H = 40
+
+    def __init__(self, app, x, y, w, rows, current, on_pick):
+        super().__init__(app)
+        self.app, self.px, self.c = app, app.px, app.c
+        self.rows, self.current, self.on_pick = rows, current, on_pick
+        self.hot = None
+        self.overrideredirect(True)
+        self.transient(app)
+        self.attributes("-topmost", True)                 # over everything, like a menu
+        px = self.px
+        h = px(8) * 2 + px(self.ROW_H) * len(rows)
+        self.cv = tk.Canvas(self, width=w, height=h, highlightthickness=1, bd=0,
+                            highlightbackground=blend(self.c["surface2"], self.c["text"], 0.18))
+        self.cv.pack()
+        self._aa_p = None
+        self.f = tkfont.Font(root=self, family=FONT, size=10, weight="bold")
+        self.geometry(f"+{int(x)}+{int(y)}")
+        self.cv.bind("<Motion>", self._motion)
+        self.cv.bind("<Leave>", lambda _e: self._set_hot(None))
+        self.bind("<Button-1>", self._click)
+        self.bind("<Escape>", lambda _e: self.close())
+        self.draw()
+        self.update_idletasks()
+        self.lift()                                       # above the app window
+        try:
+            self.grab_set()                                   # clicks elsewhere come here: close
+        except tk.TclError:
+            pass
+        self.focus_force()
+
+    def _row_at(self, y):
+        i = int((y - self.px(8)) // self.px(self.ROW_H))
+        return i if 0 <= i < len(self.rows) else None
+
+    def _set_hot(self, i):
+        if i != self.hot:
+            self.hot = i
+            self.cv.configure(cursor="hand2" if i is not None else "")
+            self.draw()
+
+    def _motion(self, e):
+        self._set_hot(self._row_at(e.y))
+
+    def _click(self, e):
+        w = self.winfo_containing(e.x_root, e.y_root)
+        if w is not self.cv:
+            self.close()
+            return
+        i = self._row_at(e.y_root - self.cv.winfo_rooty())
+        if i is not None:
+            key = self.rows[i][0]
+            self.close()
+            self.on_pick(key)
+
+    def close(self):
+        try:
+            self.grab_release()
+            self.destroy()
+        except tk.TclError:
+            pass
+
+    def draw(self):
+        cv, c, px = self.cv, self.c, self.px
+        bg = c["surface2"]
+        cv.configure(bg=bg)
+        cv.delete("all")
+        W = int(cv.cget("width"))
+        if not hasattr(self, "_img"):
+            self._img = AAImage(cv)                       # (kept: the canvas shows this picture)
+        with AALayer(cv, self._img, bg) as p:
+            for i, (key, label, icon) in enumerate(self.rows):
+                y0 = px(8) + i * px(self.ROW_H)
+                y1 = y0 + px(self.ROW_H)
+                on = key == self.current
+                if i == self.hot:
+                    p.rrect(px(6), y0 + px(2), W - px(6), y1 - px(2), px(9), fill=blend(bg, c["accent"], 0.16))
+                ink = c["accent"] if on else c["text"]
+                if icon:                                  # in its own colour
+                    draw_power_icon(cv, icon, px(26), (y0 + y1) / 2, px(18),
+                                    power_colour(icon, self.app.theme) or ink,
+                                    bg if i != self.hot else blend(bg, c["accent"], 0.16))
+                cv.create_text(px(46) if icon else px(18), (y0 + y1) / 2, text=label, anchor="w", font=self.f, fill=ink)
+                if on:
+                    cy = (y0 + y1) / 2
+                    p.line((W - px(30), cy, W - px(25), cy + px(5), W - px(16), cy - px(5)), c["accent"], px(2))
+
+
+class TimePicker(DropList):
+    """The time drop-down: quick picks ("In 15 min" ...) across the top, then columns of
+    hours, minutes (5-minute steps) and AM / PM. Clicking an hour, minute or AM / PM sets
+    it and keeps the picker open; a quick pick or Done closes it."""
+
+    PRESETS = (("In 15 min", 15), ("In 30 min", 30), ("In 1 h", 60), ("In 2 h", 120))
+    CELL_H = 30
+
+    def __init__(self, app, x, y, w, tab):
+        self.tab = tab
+        tk.Toplevel.__init__(self, app)
+        self.app, self.px, self.c = app, app.px, app.c
+        self.hot = None
+        self.overrideredirect(True)
+        self.transient(app)
+        self.attributes("-topmost", True)
+        px = self.px
+        self.W = max(w, px(330))
+        self.H = px(12) + px(34) + px(12) + px(self.CELL_H) * 12 + px(12) + px(40) + px(12)
+        self.cv = tk.Canvas(self, width=self.W, height=self.H, highlightthickness=1, bd=0,
+                            highlightbackground=blend(self.c["surface2"], self.c["text"], 0.18))
+        self.cv.pack()
+        self._aa_p = None
+        self.f = tkfont.Font(root=self, family=FONT, size=10, weight="bold")
+        self.f_s = tkfont.Font(root=self, family=FONT, size=9, weight="bold")
+        self.f_cap = tkfont.Font(root=self, family=FONT, size=8, weight="bold")
+        self._hits = []
+        self.geometry(f"+{int(x)}+{int(y)}")
+        self.cv.bind("<Motion>", self._motion)
+        self.cv.bind("<Leave>", lambda _e: self._set_hot(None))
+        self.bind("<Button-1>", self._click)
+        self.bind("<Escape>", lambda _e: self.close())
+        self.draw()
+        self.update_idletasks()
+        self.lift()                                       # above the app window
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.focus_force()
+
+    def _hit(self, x, y):
+        for key, (x0, y0, x1, y1) in self._hits:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return key
+        return None
+
+    def _motion(self, e):
+        self._set_hot(self._hit(e.x, e.y))
+
+    def _click(self, e):
+        if self.winfo_containing(e.x_root, e.y_root) is not self.cv:
+            self.close()
+            return
+        key = self._hit(e.x_root - self.cv.winfo_rootx(), e.y_root - self.cv.winfo_rooty())
+        if key is None:
+            return
+        kind, val = key
+        t = self.tab
+        if kind == "preset":
+            t.set_time_in(val)
+            self.close()
+            return
+        if kind == "done":
+            self.close()
+            return
+        {"h": t.hour, "m": t.minute, "ap": t.ampm}[kind].set(val)
+        self.draw()
+
+    def draw(self):
+        cv, c, px, t = self.cv, self.c, self.px, self.tab
+        bg = c["surface2"]
+        cv.configure(bg=bg)
+        cv.delete("all")
+        W = self.W
+        self._hits = []
+        if not hasattr(self, "_img"):
+            self._img = AAImage(cv)
+        with AALayer(cv, self._img, bg) as p:
+            # quick picks
+            n = len(self.PRESETS)
+            gap = px(8)
+            cw = (W - px(24) - gap * (n - 1)) / n
+            y0, y1 = px(12), px(12) + px(34)
+            for i, (label, mins) in enumerate(self.PRESETS):
+                x0 = px(12) + i * (cw + gap)
+                key = ("preset", mins)
+                hot = self.hot == key
+                p.rrect(x0, y0, x0 + cw, y1, px(17), fill=blend(bg, c["accent"], 0.18 if hot else 0.0),
+                        outline=blend(bg, c["accent"] if hot else c["text"], 0.9 if hot else 0.3), width=px(1.2))
+                cv.create_text(x0 + cw / 2, (y0 + y1) / 2, text=label, font=self.f_s, fill=c["text"])
+                self._hits.append((key, (x0, y0, x0 + cw, y1)))
+            # the three columns
+            top = y1 + px(12)
+            cols = (("h", "Hour", ShutdownTab.HOURS12, t.hour.get(), 0.36),
+                    ("m", "Minute", [f"{m:02d}" for m in range(0, 60, 5)], t.minute.get(), 0.36),
+                    ("ap", "", ["AM", "PM"], t.ampm.get(), 0.28))
+            x = px(12)
+            for kind, cap, vals, cur, share in cols:
+                w = (W - px(24)) * share
+                for j, v in enumerate(vals):
+                    ya = top + j * px(self.CELL_H)
+                    key = (kind, v)
+                    on, hot = v == cur, self.hot == key
+                    if on or hot:
+                        p.rrect(x + px(4), ya + px(2), x + w - px(4), ya + px(self.CELL_H) - px(2), px(8),
+                                fill=blend(bg, c["accent"], 0.85 if on else 0.16))
+                    cv.create_text(x + w / 2, ya + px(self.CELL_H) / 2, text=v, font=self.f,
+                                   fill=c["accent_text"] if on else c["text"])
+                    self._hits.append((key, (x, ya, x + w, ya + px(self.CELL_H))))
+                if kind != "ap":
+                    p.line((x + w, top + px(4), x + w, top + px(self.CELL_H) * 12 - px(4)),
+                           blend(bg, c["text"], 0.1), 1)
+                x += w
+            # Done
+            yb0 = top + px(self.CELL_H) * 12 + px(12)
+            key = ("done", None)
+            hv = 1.0 if self.hot == key else 0.0
+            ink = draw_hollow_pill(p, W / 2 - px(70), yb0, W / 2 + px(70), yb0 + px(40), c, bg, "primary", True,
+                                   hv, grad=PILL_GRADIENTS[2])
+            cv.create_text(W / 2, yb0 + px(20), text="Done", font=self.f, fill=ink)
+            self._hits.append((key, (W / 2 - px(70), yb0, W / 2 + px(70), yb0 + px(40))))
+
+
+class ShutdownView(tk.Canvas):
+    """The Shutdown Scheduler, drawn: a status line at the top, a glowing dial showing the
+    chosen (or armed) time with, once armed, a ring that runs down to it; under it two
+    drop-down fields (what to do, and when) and the Arm Schedule pill (Disarm once armed)."""
+
+    def __init__(self, tab):
+        super().__init__(tab, highlightthickness=0, bd=0)
+        self.tab, self.app, self.px = tab, tab.app, tab.app.px
+        self._aa_p = None
+        self.hot = None
+        self._hits = {}
+        f = lambda size, bold=True: tkfont.Font(root=self, family=FONT, size=size,   # noqa: E731
+                                                 weight="bold" if bold else "normal")
+        self.f_status, self.f_sub, self.f_field = f(12), f(10, False), f(11)
+        self.f_btn, self.f_note, self.f_cap = f(12), f(9, False), f(10, False)
+        self.f_big = tkfont.Font(root=self, family=HEAD, size=-40, weight="bold")
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hot(None))
+        self.bind("<Button-1>", self._click)
+        self.bind("<MouseWheel>", self._wheel)
+        # the dial's animation: its clock, the ring sweeping in / unwinding, the rolling digits
+        self.t0 = time.perf_counter()
+        self._was_armed = None
+        self._ring_t, self._ring_from, self._ring_to = 0.0, 0.0, 0.0
+        self._ring_last = 0.0                             # the ring as last drawn (to unwind from)
+        self._digits, self._digits_prev, self._digits_t = "", "", 0.0
+        self._job = self.after(200, self._frame)
+
+    FRAME_MS = 33                                         # ~30 fps: plenty for slow, soft motion
+
+    def _frame(self):
+        """Redraw every frame while the page shows (and Windows animations are on)."""
+        self._job = None
+        try:
+            if not self.winfo_exists():
+                return
+            on = self.winfo_viewable() and windows_animations_on()
+        except tk.TclError:
+            return
+        if on:
+            self.redraw()
+        self._job = self.after(frame_delay(self.t0, self.FRAME_MS) if on else 400, self._frame)
+
+    # ---- pointer -----------------------------------------------------------------
+    def _hit(self, x, y):
+        for key, (x0, y0, x1, y1) in self._hits.items():
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return key
+        return None
+
+    def _set_hot(self, k):
+        if k != self.hot:
+            self.hot = k
+            self.configure(cursor="hand2" if k else "")
+            self.redraw()
+
+    def _motion(self, e):
+        self._set_hot(self._hit(e.x, e.y))
+
+    def _click(self, e):
+        k = self._hit(e.x, e.y)
+        if k == "go":
+            self.tab.arm_or_disarm()
+        elif k in ("action", "time"):
+            self.tab.open_drop(k, self._hits[k], self)
+
+    def _wheel(self, e):
+        if self._hit(e.x, e.y) == "time":
+            self.tab.nudge_minutes(1 if e.delta > 0 else -1)
+
+    # ---- drawing -----------------------------------------------------------------
+    ROLL_S = 0.32                                         # how long a digit takes to roll over
+
+    def _rolling(self, text, cx, cy, disc, col, anim):
+        """The countdown, centred at (cx, cy): each character that just changed rolls up,
+        the old one rising and fading as the new one comes up from below."""
+        now = time.perf_counter()
+        if text != self._digits:
+            self._digits_prev = self._digits if len(self._digits) == len(text) else ""
+            self._digits, self._digits_t = text, now
+        k = min(1.0, (now - self._digits_t) / self.ROLL_S) if anim and self._digits_prev else 1.0
+        e = 1 - (1 - k) ** 3
+        f = self.f_big
+        widths = [f.measure(ch) for ch in text]
+        x = cx - sum(widths) / 2
+        lift = f.metrics("linespace") * 0.3
+        for i, ch in enumerate(text):
+            mid = x + widths[i] / 2
+            old = self._digits_prev[i] if self._digits_prev else ch
+            if old != ch and k < 1.0:                     # (staggered, so they hardly overlap)
+                a_old, a_new = 1 - _smooth(k / 0.4), _smooth((k - 0.2) / 0.5)
+                if a_old > 0.01:
+                    self.create_text(mid, cy - lift * e, text=old, font=f, fill=blend(disc, col, a_old))
+                self.create_text(mid, cy + lift * (1 - e), text=ch, font=f, fill=blend(disc, col, a_new))
+            else:
+                self.create_text(mid, cy, text=ch, font=f, fill=col)
+            x += widths[i]
+
+    @aa_drawn
+    def redraw(self):
+        c = getattr(self.app, "c", None)
+        p = self._aa_p
+        if not c or p is None:
+            return
+        px, t = self.px, self.tab
+        self.delete("all")
+        W, H = self.winfo_width(), self.winfo_height()
+        bg = c["bg"]
+        self.configure(bg=bg)
+        if W < 100 or H < 100:
+            return
+        self._hits = {}
+        armed = t.target is not None
+        left = (t.target - time.time()) if armed else 0
+        action = t.scheduled_action if armed else t.action.get()
+        verb, noun, _what = POWER_ACTIONS[action]
+        colw = min(W - px(48), px(470))
+        cx = W / 2
+
+        # how big the dial can be, so everything fits
+        fixed = px(62) + px(22) + px(30) + px(48) + px(18) + px(56) + px(14) + px(22) + px(16)
+        R = max(px(84), min(px(150), (H - fixed) / 2 - px(14)))
+        y = px(8)
+
+        # status line
+        if armed and left <= 60:
+            kind, col = "alert", c["warn"]
+            head = f"{noun} in {max(0, int(left))} s"
+        elif armed:
+            kind, col, head = "clock", c["accent"], f"{noun} armed"
+        else:
+            kind, col, head = "shield", c["good"], "Ready to schedule"
+        tw = self.f_status.measure(head)
+        draw_info_icon(self, kind, cx - tw / 2 - px(14), y + px(14), px(19), col)
+        self.create_text(cx + px(10), y + px(14), text=head, font=self.f_status, fill=col)
+        sub = (f"Your PC will {verb} {fmt_when(t.target)}. Disarm any time before then." if armed else
+               "Pick what to do and when, then press Arm Schedule.")
+        self.create_text(cx, y + px(40), text=sub, font=self.f_sub, fill=c["muted"], width=W - px(40),
+                         justify="center")
+
+        # the dial, ticking like a quartz clock: 60 marks round the inside and a second hand
+        # that jumps one mark each second (a quick step with a slight overshoot) and then sits
+        # still; the mark it lands on flashes. Idle, it follows the real clock's seconds and
+        # two dots outside step round with it; armed, it counts the wait down, the ring steps
+        # down a notch on every tick and the glow beats in time.
+        anim = windows_animations_on()
+        now = time.perf_counter()
+        dy = y + px(62) + px(22) + R
+        glow = c["warn"] if armed and left <= 60 else c["accent"]
+
+        def tick(frac):
+            """0 at a tick, then 1 after a short spring (overshooting a little)."""
+            if not anim:
+                return 1.0
+            x = min(1.0, frac / 0.2)
+            return 1 + 2.4 * (x - 1) ** 3 + 1.4 * (x - 1) ** 2
+        if armed:
+            n = math.ceil(left)                               # the second the countdown shows
+            since = 1.0 - (left % 1.0)                        # time since its last tick
+            stepped = n + (1.0 - tick(since))                 # the wait as the hand shows it
+            total = max(60.0, t.target - (t.armed_at or t.target - max(left, 3600)))
+            f = max(0.0, min(1.0, left / total))              # the ring glides (it flashes on each tick)
+            hand = (math.ceil(total) - stepped) % 60          # marks gone by, ticking round
+        else:
+            wall = time.time()
+            since = wall % 1.0
+            f = 0.0
+            hand = (math.floor(wall) - 1 + tick(since)) % 60  # the real clock's second
+        if armed != self._was_armed:                          # armed or disarmed: sweep in / unwind
+            self._ring_t, self._ring_from = now, (self._ring_last if self._was_armed is not None else f)
+            self._was_armed = armed
+        k = min(1.0, (now - self._ring_t) / (0.9 if armed else 0.55)) if anim else 1.0
+        e = 1 - (1 - k) ** 3
+        ring = self._ring_from + ((f if armed else 0.0) - self._ring_from) * e
+        self._ring_last = ring
+        beat = math.exp(-since * 6.0) if anim else 0.0        # each tick's pulse, fading
+        g_alpha = (0.14 + 0.10 * beat) if armed else (0.08 + 0.04 * beat)
+        for kk in range(7):                                   # soft glow round it
+            rr = R + px(3) + kk * px(4) + px(2.5) * beat
+            p.oval(cx - rr, dy - rr, cx + rr, dy + rr, outline=glow, width=px(4),
+                   alpha=g_alpha * (1 - kk / 7) ** 1.6)
+        disc = blend(bg, "#000000", 0.35) if self.app.theme == "dark" else blend(bg, c["accent"], 0.05)
+        p.oval(cx - R, dy - R, cx + R, dy + R, fill=disc)
+        p.oval(cx - R, dy - R, cx + R, dy + R, outline=blend(disc, glow, 0.85 + 0.15 * beat), width=px(2.5))
+        p.oval(cx - R + px(7), dy - R + px(7), cx + R - px(7), dy + R - px(7),
+               outline=blend(disc, glow, 0.22), width=px(1))
+        # the 60 marks; the one under the hand lights up, the one it just left fades back
+        r_out = R - px(15)
+        at = int(round(hand)) % 60
+        for m in range(60):
+            five = m % 5 == 0
+            r_in = r_out - (px(9) if five else px(5))
+            lit_k = (0.35 + 0.65 * beat) if m == at else 0.0
+            col = blend(blend(disc, c["text"], 0.32 if five else 0.16), glow, lit_k)
+            a = math.radians(90 - 6 * m)
+            ca, sa = math.cos(a), math.sin(a)
+            p.line((cx + r_in * ca, dy - r_in * sa, cx + r_out * ca, dy - r_out * sa), col,
+                   px(2.2) if five or m == at else px(1.3))
+        # clock hands in the background, faint so the text reads over them: the hour and
+        # minute hands glide with the real time; a thin second hand reaches out to the bead
+        # below and ticks with it
+        lt = time.localtime()
+        mins = lt.tm_min + (time.time() % 60) / 60.0
+        hours = lt.tm_hour % 12 + mins / 60.0
+        hand_ink = blend(disc, c["text"], 0.17)
+        for turn, length, width in ((hours / 12, 0.36, 4.2), (mins / 60, 0.56, 3.0)):
+            a = math.radians(90 - 360 * turn)
+            p.line((cx - R * 0.07 * math.cos(a), dy + R * 0.07 * math.sin(a),
+                    cx + R * length * math.cos(a), dy - R * length * math.sin(a)), hand_ink, px(width))
+        a = math.radians(90 - 6 * hand)
+        hr_ = r_out - px(4)
+        p.line((cx - R * 0.12 * math.cos(a), dy + R * 0.12 * math.sin(a),
+                cx + (hr_ - px(6)) * math.cos(a), dy - (hr_ - px(6)) * math.sin(a)),
+               blend(disc, glow, 0.38 + 0.25 * beat), px(1.3))
+        p.oval(cx - px(5), dy - px(5), cx + px(5), dy + px(5), fill=blend(disc, glow, 0.6))
+        p.oval(cx - px(2.2), dy - px(2.2), cx + px(2.2), dy + px(2.2), fill=disc)
+        # the second hand's tip: a bright bead on the marks, with a soft halo that flares on the tick
+        hx, hy = cx + hr_ * math.cos(a), dy - hr_ * math.sin(a)
+        for kk in range(3):
+            gr = px(4) + px(3.5) * kk + px(3) * beat
+            p.oval(hx - gr, hy - gr, hx + gr, hy + gr, fill=glow, alpha=(0.2 + 0.15 * beat) / (kk + 1))
+        p.oval(hx - px(4), hy - px(4), hx + px(4), hy + px(4), fill=blend(glow, "#ffffff", 0.6))
+        if not armed and anim:                                # idle: two dots outside, stepping too
+            for kk in range(2):
+                a = math.radians(90 - 6 * hand) + kk * math.pi
+                ro = R + px(16)
+                dr = px(3.2)
+                ox, oy = cx + ro * math.cos(a), dy - ro * math.sin(a)
+                p.oval(ox - dr, oy - dr, ox + dr, oy + dr, fill=blend(bg, glow, 0.55 + 0.35 * beat))
+        rr = R - px(7)
+        if ring > 0.002:                                      # the wait, gliding down; each tick
+            kick = beat if armed else 0.0                     # it flashes and swells a moment
+            lit = blend(blend(glow, "#ffffff", 0.25), "#ffffff", 0.35 * kick)
+            p.arc(cx - rr, dy - rr, cx + rr, dy + rr, 90, 360 * ring, lit, px(4) + px(1.6) * kick)
+            a = math.radians(90 + 360 * ring)                 # the comet at its tip, flaring on the tick
+            tx, ty = cx + rr * math.cos(a), dy - rr * math.sin(a)
+            for kk in range(3):
+                gr = px(5) + px(4) * kk + px(4) * kick
+                p.oval(tx - gr, ty - gr, tx + gr, ty + gr, fill=glow, alpha=(0.22 + 0.12 * kick) / (kk + 1))
+            p.oval(tx - px(5), ty - px(5), tx + px(5), ty + px(5), fill="#ffffff")
+        # calendar icon
+        ic, iy = px(11), dy - R * 0.45
+        ink = blend(c["text"], glow, 0.55)
+        p.rrect(cx - ic, iy - ic * 0.8, cx + ic, iy + ic, px(3), outline=ink, width=px(1.6))
+        p.line((cx - ic, iy - ic * 0.25, cx + ic, iy - ic * 0.25), ink, px(1.6))
+        for sx in (-0.45, 0.45):
+            p.line((cx + ic * sx, iy - ic * 1.15, cx + ic * sx, iy - ic * 0.55), ink, px(1.6))
+        when = t.target if armed else t.chosen_ts()
+        tm = datetime.datetime.fromtimestamp(when) if when else None
+        self.f_big.configure(size=-int(R * 0.30))
+        if armed:
+            secs = max(0, int(math.ceil(left)))
+            h_, rem = divmod(secs, 3600)
+            text = f"{h_}:{rem // 60:02d}:{rem % 60:02d}" if h_ else f"{rem // 60:02d}:{rem % 60:02d}"
+            red = c["bad"]                                # an active timer reads in red; in the
+            if left <= 60:                                # last minute it flashes on each tick
+                red = blend(red, "#ffffff", 0.35 * beat)
+            self._rolling(text, cx, dy + R * 0.06, disc, red, anim)
+            self.create_text(cx, dy - R * 0.19, text=f"{noun} in", font=self.f_cap, fill=c["muted"])  # (over it)
+            day = f"at {tm.strftime('%I:%M %p').lstrip('0')} {fmt_when(when).split(' at ')[0]}" if tm else ""
+        else:
+            self._digits = ""
+            self.create_text(cx, dy - R * 0.19, text="Scheduled at", font=self.f_cap, fill=c["muted"])
+            self.create_text(cx, dy + R * 0.06, text=tm.strftime("%I:%M %p").lstrip("0") if tm else "--:--",
+                             font=self.f_big, fill=c["text"])
+            day = fmt_when(when).split(" at ")[0] if when else ""
+        self.create_text(cx, dy + R * 0.32, text=day, font=self.f_cap, fill=c["muted"])
+
+        # the two drop-down fields
+        fy0 = dy + R + px(30)
+        fy1 = fy0 + px(48)
+        gap = px(12)
+        fw = (colw - gap) / 2
+        lock = armed
+        for key, x0 in (("action", cx - colw / 2), ("time", cx - colw / 2 + fw + gap)):
+            x1 = x0 + fw
+            hv = pill_hover(self, key, self.hot == key and not lock, self.redraw)
+            g = px(3) * hv
+            edge = blend(blend(bg, c["text"], 0.22), c["accent"], hv)
+            if lock:
+                edge = blend(bg, c["text"], 0.12)
+            p.rrect(x0 - g, fy0 - g, x1 + g, fy1 + g, px(13) + g, fill=blend(bg, c["surface"], 0.6),
+                    outline=edge, width=px(1.3))
+            ink = blend(bg, c["text"], 0.45) if lock else c["text"]
+            fcy = (fy0 + fy1) / 2
+            if key == "action":
+                a_now = t.scheduled_action if armed else t.action.get()
+                fill_bg = blend(bg, c["surface"], 0.6)
+                icol = power_colour(POWER_ICONS[a_now], self.app.theme) or ink
+                draw_power_icon(self, POWER_ICONS[a_now], x0 + px(24), fcy, px(19),
+                                blend(fill_bg, icol, 0.45) if lock else icol, fill_bg)
+                self.create_text(x0 + px(44), fcy, text=POWER_ACTIONS[a_now][1], anchor="w", font=self.f_field,
+                                 fill=ink)
+                draw_info_icon(self, "chev_down", x1 - px(22), fcy, px(18), ink)
+            else:
+                self.create_text(x0 + px(20), fcy, text=tm.strftime("%I:%M %p").lstrip("0") if tm else "",
+                                 anchor="w", font=self.f_field, fill=ink)
+                draw_info_icon(self, "clock", x1 - px(24), fcy, px(18), ink)
+            if not lock:
+                self._hits[key] = (x0, fy0, x1, fy1)
+
+        # Arm Schedule / Disarm
+        by0 = fy1 + px(18)
+        by1 = by0 + px(56)
+        bx0, bx1 = cx - colw / 2, cx + colw / 2
+        hv = pill_hover(self, "go", self.hot == "go", self.redraw)
+        label = "Disarm" if armed else "Arm Schedule"
+        ink = draw_hollow_pill(p, bx0, by0, bx1, by1, c, bg, "outline" if armed else "primary", True, hv,
+                               grad=PILL_GRADIENTS[2], grow=(px(8), px(4)), tint=c["bad"] if armed else None)
+        if not armed:
+            ink = blend(c["text"], "#ffffff", 0.3 * hv) if self.app.theme == "dark" else c["text"]
+        lw = self.f_btn.measure(label)
+        ix, icy, s = cx - lw / 2 - px(16), (by0 + by1) / 2, px(7)
+        if armed:
+            p.rrect(ix - s, icy - s, ix + s, icy + s, px(2.5), outline=ink, width=px(1.8))
+        else:
+            p.line((ix - s * 0.7, icy - s, ix + s * 0.95, icy, ix - s * 0.7, icy + s, ix - s * 0.7, icy - s), ink,
+                   px(1.8))
+        self.create_text(cx + px(10), icy, text=label, font=self.f_btn, fill=ink)
+        self._hits["go"] = (bx0, by0, bx1, by1)
+
+        # what will happen
+        what = POWER_ACTIONS[action][2]
+        note = (f"When the time comes, Windows {what} - save your work before then."
+                if action in ("shutdown", "restart") else
+                f"When the time comes, Windows {what}.")
+        self.create_text(cx, by1 + px(22), text=note, font=self.f_note,
+                         fill=c["warn"] if action in ("shutdown", "restart") else c["muted"],
+                         width=W - px(40), justify="center")
+
+
 class ShutdownTab(ttk.Frame):
-    """Auto shutdown: pick a time of day (or a countdown) from drop-downs and Windows
-    turns the PC off then. Shows a live countdown and can cancel it."""
+    """Auto shutdown: pick what Windows should do and when (two drop-downs under a dial),
+    press Arm Schedule, and Windows does it then. The dial counts down; Disarm cancels."""
 
     HOURS12 = [str(h) for h in range(1, 13)]
-    HOURS24 = [str(h) for h in range(0, 24)]
     MINUTES = [f"{m:02d}" for m in range(60)]
 
     def __init__(self, app, parent):
         px = app.px
-        super().__init__(parent, style="App.TFrame", padding=(0, px(14), 0, 0))
+        super().__init__(parent, style="App.TFrame", padding=(0, px(6), 0, 0))
         self.app = app
         self._tick = None
-        self.combos = []
-
-        card = tk.Frame(self, highlightthickness=1, bd=0)
-        card.pack(fill="x")
-        app._cards.append(card)
-        inner = ttk.Frame(card, style="Card.TFrame", padding=(px(22), px(18)))
-        inner.pack(fill="x")
-
-        ttk.Label(inner, text="Auto shutdown", style="CardText.TLabel",
-                  font=(HEAD, 11, "bold")).pack(anchor="w")
-        ttk.Label(inner, text="Choose what Windows should do and when. You can cancel it any time "
-                              "before then, and you get a minute's warning while this app is open.",
-                  style="CardMuted.TLabel").pack(anchor="w", pady=(px(2), px(12)))
-
+        self._drop = None
+        self._warn_win = None
         saved = app.settings.get("shutdown_action")
         self.action = tk.StringVar(value=saved if saved in POWER_ACTIONS else "shutdown")
-        acts = ttk.Frame(inner, style="Card.TFrame")
-        acts.pack(anchor="w", pady=(0, px(10)))
-        for value, (_verb, noun, _what) in POWER_ACTIONS.items():
-            ttk.Radiobutton(acts, text=noun, value=value, variable=self.action, style="Card.TRadiobutton",
-                            command=self._action_changed).pack(side="left", padx=(0, px(22)))
-        self._warn_win = None
-
-        self.mode = tk.StringVar(value="time")
-        modes = ttk.Frame(inner, style="Card.TFrame")
-        modes.pack(anchor="w")
-        for value, label in (("time", "At a specific time"), ("countdown", "After a countdown")):
-            ttk.Radiobutton(modes, text=label, value=value, variable=self.mode, style="Card.TRadiobutton",
-                            command=self._mode_changed).pack(side="left", padx=(0, px(22)))
-
-        pick = ttk.Frame(inner, style="Card.TFrame")
-        pick.pack(anchor="w", pady=(px(14), 0))
-        now = datetime.datetime.now() + datetime.timedelta(hours=1)
-        self.hour = tk.StringVar(value=str(now.hour % 12 or 12))
-        self.minute = tk.StringVar(value="00")
-        self.ampm = tk.StringVar(value="PM" if now.hour >= 12 else "AM")
-        self.lbl_hour = ttk.Label(pick, text="Hour", style="CardCap.TLabel")
-        self.lbl_hour.pack(side="left", padx=(0, px(8)))
-        self.cb_hour = self._combo(pick, self.hour, self.HOURS12, 4)
-        self.cb_hour.pack(side="left")
-        ttk.Label(pick, text="Minute", style="CardCap.TLabel").pack(side="left", padx=(px(18), px(8)))
-        self.cb_min = self._combo(pick, self.minute, self.MINUTES, 4)
-        self.cb_min.pack(side="left")
-        self.cb_ampm = self._combo(pick, self.ampm, ["AM", "PM"], 4)
-        self.cb_ampm.pack(side="left", padx=(px(12), 0))
-
-        self.preview = ttk.Label(inner, text="", style="CardText.TLabel")
-        self.preview.pack(anchor="w", pady=(px(14), 0))
-        self.caution = ttk.Label(inner, text="", style="CardWarn.TLabel")
-        self.caution.pack(anchor="w", pady=(px(4), px(14)))
-
-        btns = ttk.Frame(inner, style="Card.TFrame")
-        btns.pack(anchor="w")
-        self.btn_go = GradientButton(btns, text="Schedule shutdown", style="Accent.TButton",
-                                     command=self.schedule)
-        self.btn_go.pack(side="left")
-        self.btn_cancel = GradientButton(btns, text="Cancel shutdown", command=self.cancel,
-                                         state="disabled")
-        self.btn_cancel.pack(side="left", padx=(px(10), 0))
-
-        # Status card with the live countdown
-        scard = tk.Frame(self, highlightthickness=1, bd=0)
-        scard.pack(fill="x", pady=(px(14), 0))
-        app._cards.append(scard)
-        sin = ttk.Frame(scard, style="Card.TFrame", padding=(px(22), px(16)))
-        sin.pack(fill="x")
-        ttk.Label(sin, text="STATUS", style="CardCap.TLabel").pack(anchor="w")
-        self.status = ttk.Label(sin, text="", style="CardMuted.TLabel", font=(HEAD, 12, "bold"))
-        self.status.pack(anchor="w", pady=(px(6), 0))
-
-        for v in (self.hour, self.minute, self.ampm, self.mode):
-            v.trace_add("write", lambda *_a: self._update_preview())
-        self._mode_changed()
-        self._action_changed()
-        self.scheduled_action = self.action.get()   # what is actually scheduled (the radios may differ)
+        self.hour, self.minute, self.ampm = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.set_time_in(60)                                   # an hour from now, to start with
+        self.view = ShutdownView(self)
+        self.view.pack(fill="both", expand=True)
+        for v in (self.hour, self.minute, self.ampm, self.action):
+            v.trace_add("write", lambda *_a: self.view.redraw())
+        self.scheduled_action = self.action.get()   # what is actually scheduled (the drop-down may differ)
         at = app.settings.get("shutdown_at")
         self.target = at if at and at > time.time() + 1 else None
+        self.armed_at = app.settings.get("shutdown_set_at") if self.target else None
         if not self.target and "shutdown_at" in app.settings:
             app.settings.pop("shutdown_at", None)
+            app.settings.pop("shutdown_set_at", None)
             save_settings(app.settings)
         self._refresh_status()
 
-    # ---- widgets ------------------------------------------------------------------
-    def _combo(self, parent, var, values, width):
-        cb = ttk.Combobox(parent, textvariable=var, values=values, width=width, state="readonly",
-                          font=(FONT, 11), justify="center", height=12)
-        self.combos.append(cb)
-        return cb
+    def apply_colors(self, _c):
+        self.view.redraw()
 
-    def apply_colors(self, c):
-        """Recolour the drop-down lists (their popups are plain Tk listboxes)."""
-        for cb in self.combos:
-            try:
-                pop = cb.tk.eval(f"ttk::combobox::PopdownWindow {cb}")
-                cb.tk.call(f"{pop}.f.l", "configure", "-background", c["surface2"],
-                           "-foreground", c["text"], "-selectbackground", c["accent"],
-                           "-selectforeground", c["accent_text"], "-font", f"{{{FONT}}} 11")
-            except tk.TclError:
-                pass
+    # ---- the chosen time ---------------------------------------------------------
+    def set_time_in(self, minutes):
+        """Set the time drop-down to now + minutes (rounded up to the next 5 minutes when
+        it's an hour or more away)."""
+        t = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
+        if minutes >= 60:
+            t += datetime.timedelta(minutes=(5 - t.minute % 5) % 5)
+        self._set_clock(t)
 
-    def _mode_changed(self):
-        timed = self.mode.get() == "time"
-        if timed:
-            self.cb_hour.configure(values=self.HOURS12)
-            if self.hour.get() not in self.HOURS12:
-                self.hour.set("12")
-            self.cb_ampm.pack(side="left", padx=(self.app.px(12), 0))
-            self.lbl_hour.configure(text="Hour")
-        else:
-            self.cb_hour.configure(values=self.HOURS24)
-            self.cb_ampm.pack_forget()
-            self.lbl_hour.configure(text="Hours")
-            self.hour.set("1")
-            self.minute.set("00")
-        self._update_preview()
+    def _set_clock(self, t):
+        self.hour.set(str(t.hour % 12 or 12))
+        self.minute.set(f"{t.minute:02d}")
+        self.ampm.set("PM" if t.hour >= 12 else "AM")
 
-    # ---- time maths -------------------------------------------------------------
+    def nudge_minutes(self, step):
+        ts = self.chosen_ts()
+        if ts:
+            self._set_clock(datetime.datetime.fromtimestamp(ts) + datetime.timedelta(minutes=step))
+
+    def chosen_ts(self):
+        secs = self._target_from_inputs()
+        return time.time() + secs if secs is not None else None
+
     def _target_from_inputs(self):
-        """Seconds from now until the chosen moment, or None if the choice is empty/zero."""
+        """Seconds from now until the chosen time of day (tomorrow if it has passed)."""
         try:
             h, m = int(self.hour.get()), int(self.minute.get())
         except ValueError:
             return None
-        if self.mode.get() == "countdown":
-            secs = h * 3600 + m * 60
-            return secs if secs >= 60 else None
         h24 = h % 12 + (12 if self.ampm.get() == "PM" else 0)
         now = datetime.datetime.now()
         when = now.replace(hour=h24, minute=m, second=0, microsecond=0)
@@ -11876,42 +12392,46 @@ class ShutdownTab(ttk.Frame):
             when += datetime.timedelta(days=1)
         return (when - now).total_seconds()
 
-    def _action_changed(self):
-        verb, noun, what = POWER_ACTIONS[self.action.get()]
-        self.caution.configure(
-            text=(f"When the time comes, Windows {what} - save your work before then."
-                  if self.action.get() in ("shutdown", "restart") else
-                  f"When the time comes, Windows {what}. Unsaved work is kept, but save it anyway."))
-        if not getattr(self, "target", None):
-            self.btn_go.configure(text=f"Schedule {noun.lower()}")
-        self._update_preview()
+    # ---- the drop-downs ----------------------------------------------------------
+    def open_drop(self, which, box, cv):
+        if self._drop is not None:
+            try:
+                self._drop.close()
+            except tk.TclError:
+                pass
+        x0, _y0, x1, y1 = box
+        x, y = cv.winfo_rootx() + x0, cv.winfo_rooty() + y1 + self.app.px(6)
+        if which == "action":
+            rows = [(k, v[1], POWER_ICONS[k]) for k, v in POWER_ACTIONS.items()]
+            self._drop = DropList(self.app, x, y, int(x1 - x0), rows, self.action.get(), self._pick_action)
+        else:
+            self._drop = TimePicker(self.app, x, y, int(x1 - x0), self)
 
-    def _update_preview(self):
-        secs = self._target_from_inputs()
-        if secs is None:
-            self.preview.configure(text="Pick at least 1 minute.")
-            return
-        verb = POWER_ACTIONS[self.action.get()][0]
-        self.preview.configure(text=f"Your PC will {verb} {fmt_when(time.time() + secs)} "
-                                    f"(in {fmt_left(secs).rsplit(' ', 2)[0] if secs >= 3600 else fmt_left(secs)}).")
+    def _pick_action(self, key):
+        self.action.set(key)
+        self.app.settings["shutdown_action"] = key
+        save_settings(self.app.settings)
 
     # ---- actions -------------------------------------------------------------------
+    def arm_or_disarm(self):
+        if self.target:
+            self.cancel()
+        else:
+            self.schedule()
+
     def schedule(self):
         secs = self._target_from_inputs()
         if secs is None:
-            messagebox.showinfo("Auto shutdown", "Pick at least 1 minute.", parent=self.app)
             return
         when = time.time() + secs
         action = self.action.get()
         verb, noun, what = POWER_ACTIONS[action]
-        replace = (f"\n\nThis replaces the {POWER_ACTIONS[self.scheduled_action][1].lower()} already "
-                   f"scheduled for {fmt_when(self.target)}." if self.target else "")
         lose = (" so any unsaved work will be lost." if action in ("shutdown", "restart") else ".")
         if not messagebox.askyesno(
-                f"Schedule {noun.lower()}",
-                f"{noun} this PC {fmt_when(when)}?{replace}\n\n"
+                f"Arm {noun.lower()}",
+                f"{noun} this PC {fmt_when(when)}?\n\n"
                 f"At that time Windows {what}{lose} This keeps working even if you close this app. "
-                "You can cancel it here before then.",
+                "You can disarm it here before then.",
                 icon="question", default="yes", parent=self.app):
             return
         self._schedule(action, secs)
@@ -11924,7 +12444,9 @@ class ShutdownTab(ttk.Frame):
             messagebox.showerror("Auto shutdown", f"Windows refused the schedule:\n\n{msg}", parent=self.app)
             return False
         self.target, self.scheduled_action = time.time() + secs, action
+        self.armed_at = time.time()
         self.app.settings["shutdown_at"] = self.target
+        self.app.settings["shutdown_set_at"] = self.armed_at
         self.app.settings["shutdown_action"] = action
         save_settings(self.app.settings)
         self.app.log(f"{noun} scheduled for {fmt_when(self.target)}.")
@@ -11946,8 +12468,9 @@ class ShutdownTab(ttk.Frame):
         self._clear()
 
     def _clear(self):
-        self.target = None
+        self.target = self.armed_at = None
         self.app.settings.pop("shutdown_at", None)
+        self.app.settings.pop("shutdown_set_at", None)
         save_settings(self.app.settings)
         self._refresh_status()
 
@@ -11955,26 +12478,16 @@ class ShutdownTab(ttk.Frame):
         if self._tick:
             self.after_cancel(self._tick)
             self._tick = None
-        noun = POWER_ACTIONS[self.scheduled_action][1]
-        if not self.target:
-            self.status.configure(text="Nothing scheduled.", style="CardMuted.TLabel")
-            self.btn_cancel.configure(state="disabled", text="Cancel")
-            self.btn_go.configure(text=f"Schedule {POWER_ACTIONS[self.action.get()][1].lower()}")
-            return
-        left = self.target - time.time()
-        if left <= 0:
-            self.status.configure(text=f"{noun} now...", style="CardWarn.TLabel")
+        if self.target and self.target - time.time() <= 0:
             self.app.settings.pop("shutdown_at", None)
+            self.app.settings.pop("shutdown_set_at", None)
             save_settings(self.app.settings)
             self._close_warning()
-            self.target = None
-            return
-        self.status.configure(text=f"{noun} {fmt_when(self.target)} - {fmt_left(left)} left",
-                              style="CardGood.TLabel")
-        self.btn_cancel.configure(state="normal", text=f"Cancel {noun.lower()}")
-        self.btn_go.configure(text="Reschedule")
-        if left <= 60:
-            self._show_warning(left)
+            self.target = self.armed_at = None
+        elif self.target and self.target - time.time() <= 60:
+            self._show_warning(self.target - time.time())
+        self.view.redraw()
+        # every second: the countdown, and (unarmed) "today" turning into "tomorrow"
         self._tick = self.after(1000, self._refresh_status)
 
     # ---- the last-minute warning ---------------------------------------------------
@@ -19216,7 +19729,7 @@ class App(tk.Tk):
 
     # ---- the shared log, folded behind 'Show details' ---------------------------
     FOLDED_LOG_PAGES = ()                            # pages with the log behind "Show details" (none now)
-    OPEN_LOG_PAGES = ("Shutdown Scheduler",)          # no status row for the link: log always shown
+    OPEN_LOG_PAGES = ()                               # pages with the log always shown (none now)
 
     def _set_log_open(self, flag):
         self._log_open = bool(flag)
