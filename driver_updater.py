@@ -8162,7 +8162,7 @@ class EnterAnim:
         return e, self.px(18) * (1 - e)
 
 
-class ResultsList(EnterAnim, tk.Canvas):
+class ResultsList(EnterAnim, DragScrollbar, tk.Canvas):
     """The grouped tick list on the left of a results panel (the mockup's layout): a top row
     ('Select all', or a short line) with a round rescan button, then groups that fold up,
     each with an icon, a count and its rows. A row: a tick box (or a switch on the right),
@@ -8192,6 +8192,7 @@ class ResultsList(EnterAnim, tk.Canvas):
         self.bind("<Button-1>", self._click)
         self.bind("<Button-3>", self._menu)
         self.bind("<MouseWheel>", self._wheel)
+        self._sb_init()                                   # its scrollbar can be dragged and clicked
         self.configure(takefocus=1)
         for key, fn in (("<Up>", lambda: self._key_move(-1)), ("<Down>", lambda: self._key_move(1)),
                         ("<Prior>", lambda: self._key_move(-8)), ("<Next>", lambda: self._key_move(8)),
@@ -8278,6 +8279,14 @@ class ResultsList(EnterAnim, tk.Canvas):
             self.top = 0.0
         self.redraw()
 
+    @property
+    def offset(self):                                     # (DragScrollbar's name for self.top)
+        return self.top
+
+    @offset.setter
+    def offset(self, v):
+        self.top = float(v)
+
     def _layout(self):
         """[(kind, key, height, data)] of everything in the list, folded groups closed."""
         px, src = self.px, self.panel.src
@@ -8339,6 +8348,12 @@ class ResultsList(EnterAnim, tk.Canvas):
 
     def _motion(self, e):
         self._kbd = False
+        if self._sb_drag is not None:
+            return
+        if self._sb_set_hover(e.x):                       # over the scrollbar: no row is pointed at
+            self.hot_more = None
+            self._set_hover(None)
+            return
         h = self._hit(e.y)
         more = h[1] if self._on_more(h, e.x) else None
         if more != self.hot_more:
@@ -8348,6 +8363,8 @@ class ResultsList(EnterAnim, tk.Canvas):
 
     def _click(self, e):
         self.focus_set()                                  # so the arrow keys work here next
+        if self._sb_press(e):
+            return
         h = self._hit(e.y)
         if h is None:
             return
@@ -8542,11 +8559,7 @@ class ResultsList(EnterAnim, tk.Canvas):
                 if msg:
                     self.create_text(W / 2, y + px(50), text=msg, font=self.f_n, fill=c["muted"], width=W - px(40),
                                      justify="center")
-        if total > H:
-            th = max(px(30), H * H / total)
-            ty = (H - th) * (self.top / max(1, total - H))
-            self.create_line(W - px(4), ty + px(4), W - px(4), ty + th - px(4), fill=blend(base, c["text"], 0.25),
-                             width=max(3, px(4)), capstyle="round")
+        self._sb_draw(dict(c, surface=base), W, H)       # draggable scrollbar
 
 
 class ResultsDetail(tk.Canvas):
