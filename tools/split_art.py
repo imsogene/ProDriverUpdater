@@ -4,6 +4,7 @@
     py -3.14 tools/split_art.py uninstall    (the Uninstaller's picture)
     py -3.14 tools/split_art.py cleanup      (the Cleanup page's category icons)
     py -3.14 tools/split_art.py intro        (the pictures on the scan screens)
+    py -3.14 tools/split_art.py orb          (the pictures inside the scan orbs)
 
 Reads art/<set>/*.png (1:1 RGBA images made with KIE's gpt-image-2-6/economy-text-to-image,
 transparent background), and for each:
@@ -368,12 +369,61 @@ def intro():
     return art
 
 
+def thicken(png, name):
+    """The line art's lines made about a pixel bolder (they thin out when shrunk): a 3x3
+    max of the alpha, twice, softened so the edges stay smooth. White, like the input."""
+    dec = du.png_rgba_decode(png)
+    if dec is None:
+        raise SystemExit("couldn't read the scaled line art back")
+    w, h, px = dec
+    a = [px[i] for i in range(3, len(px), 4)]
+    for _ in range(2):
+        b = a[:]
+        for y in range(h):
+            for x in range(w):
+                m = max(a[yy * w + xx] for yy in range(max(0, y - 1), min(h, y + 2))
+                        for xx in range(max(0, x - 1), min(w, x + 2)))
+                b[y * w + x] = max(a[y * w + x], int(m * 0.85))
+        a = b
+    q = bytearray(w * h * 4)
+    for i, v in enumerate(a):
+        q[4 * i:4 * i + 4] = bytes((255, 255, 255, v))
+    out = du.png_rgba_encode(w, h, q)
+    with open(os.path.join(OUT, name + "_bold.png"), "wb") as f:
+        f.write(out)
+    return out
+
+
+def orb():
+    """The pictures inside the scan orbs (so far the Cleanup page's broom mascot), 256 px.
+    _cleanup_lines.png is _cleanup.png's dark ink lines only, in white (the app tints it to
+    its text colour). It is cut by place into the parts that move when the orb is pointed
+    at: the push broom's head (sweeps), the dust and speed lines (drift off), the body
+    (rocks on its feet)."""
+    global SIZE
+    SIZE = 256
+
+    def cut(x, y, _rgb):                 # x, y in the 1254 px original
+        if (x > 868 and y > 890 and not (x < 925 and y > 1120)) or (255 < x < 425 and 1040 < y < 1185):
+            return "dust"
+        if y > 1072 and 440 < x < 915:
+            return "brush"
+        return "body"
+
+    art = split("_cleanup_lines", None, {"body": lambda x0, y0, x1, y1: ((x0 + x1) / 2, y1),
+                                         "brush": lambda x0, y0, x1, y1: ((x0 + x1) / 2, y0)}, cut=cut)
+    for part, e in art.items():
+        e["png"] = base64.b64encode(thicken(base64.b64decode(e["png"]), "_cleanup_" + part)).decode("ascii")
+    return {"orb_cleanup": art}
+
+
 def main():
     global ART, OUT
     which = sys.argv[1] if len(sys.argv) > 1 else "welcome"
     ART = os.path.join(ROOT, "art", which)
     OUT = os.path.join(ART, "parts")
-    art = {"welcome": welcome, "uninstall": uninstall, "updaters": updaters, "cleanup": cleanup, "intro": intro}[which]()
+    art = {"welcome": welcome, "uninstall": uninstall, "updaters": updaters, "cleanup": cleanup, "intro": intro,
+           "orb": orb}[which]()
     table = which.upper() + "_ART"
     lines = [f"# Made by tools/split_art.py from art/{which}/*.png (KIE, gpt-image-2-6 economy).",
              table + " = {"]

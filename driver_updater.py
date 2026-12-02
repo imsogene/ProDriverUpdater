@@ -10238,6 +10238,7 @@ class ScanOrb(tk.Canvas):
         self.hov, self.hover = 0.0, False
         self.spin = 0.0                          # (kept still: only the dots move when pointed at)
         self.dot_a = 0.0                         # how far the orbiting dots have travelled
+        self.sweep = 0.0                         # the Cleanup mascot's sweeping (radians)
         self.final, self.fin_t, self.note = None, 0.0, ""
         self._job = self._move = None
         self._circle, self._hits = (0, 0, 0), []
@@ -10375,6 +10376,7 @@ class ScanOrb(tk.Canvas):
         self.hov = want if not anim else self.hov + (want - self.hov) * min(1.0, dt * 12)
         if anim:                                 # the dots: still at rest, orbiting when pointed at
             self.dot_a += dt * (1.9 if self.mode in ("scan", "finish") else 0.75 * self.hov)
+            self.sweep += dt * 8.0 * self.hov    # (only while pointed at)
         if self.mode == "scan":
             self._advance(now, dt, anim)
         elif self.mode == "finish" and now - self.fin_t >= (self.FINISH_S if anim else 0.9):
@@ -10733,6 +10735,29 @@ class ScanOrb(tk.Canvas):
 class CleanerScanOrb(ScanOrb):
     """Quick clean's scan screen: the categories (tick boxes) and the space found."""
 
+    START_LABEL = "Scan now"
+
+    @staticmethod
+    def _tinted(ink, part):
+        """One part of the broom mascot recoloured to ink, as a RUNTIME_SPRITES key (made
+        once per colour), or None if it can't be made."""
+        key = f"orb_cleanup:{part}@{ink}"
+        if key not in RUNTIME_SPRITES:
+            png = None
+            try:
+                dec = png_rgba_decode(base64.b64decode(ORB_ART["orb_cleanup"][part]["png"]))
+                if dec:
+                    w, h, px = dec
+                    q = bytearray(px)
+                    rgb = bytes(int(ink[i:i + 2], 16) for i in (1, 3, 5))
+                    for i in range(0, len(q), 4):
+                        q[i:i + 3] = rgb
+                    png = base64.b64encode(png_rgba_encode(w, h, q)).decode("ascii")
+            except Exception:
+                png = None
+            RUNTIME_SPRITES[key] = png
+        return key if RUNTIME_SPRITES[key] else None
+
     def on_cover(self, covered):
         self.tab.covered = covered
         page = getattr(self.tab.app, "cleanup", None)
@@ -10788,6 +10813,40 @@ class CleanerScanOrb(ScanOrb):
 
     def finish_hint(self, total, failed):
         return "Some places couldn't be read - the results say which." if failed else "Here's what was found"
+
+    def draw_idle_center(self, cx, cy, rr, ready):
+        """The broom mascot (ORB_ART, white line art tinted to the page's text colour), or
+        if that isn't there a line-drawn broom with two sparkles; Scan now under it.
+        Pointed at, it sweeps: the body rocks on its feet, the push broom goes back and
+        forth, and a puff of dust drifts off and fades with each stroke (self.sweep)."""
+        ink = self.app.c["text"] if ready else self.app.c["muted"]
+        iy = cy - rr * 0.10
+        p = self._p_now
+        parts = ("dust", "brush", "body")
+        keys = ([self._tinted(ink, k) for k in parts]
+                if p is not None and all(k in ORB_ART.get("orb_cleanup", {}) for k in parts) else [])
+        if p is not None and keys and all(keys):
+            s = rr * 1.02
+            x0, y0 = cx - s / 2, cy - rr * 0.13 - s / 2
+            h, ph = self.hov, self.sweep
+            stroke = math.sin(ph)                          # -1 pulled back .. 1 pushed out
+            d = (ph / math.tau) % 1.0                      # how far this stroke's puff has gone
+            p.sprite((keys[0], "icon"), x0 + s * 0.09 * h * (d - 0.25), y0 - s * 0.04 * h * d, s,
+                     fade=1.0 - h + h * math.sin(math.pi * d))
+            p.sprite((keys[1], "icon"), x0 + s * 0.05 * h * stroke, y0, s)
+            p.sprite((keys[2], "icon"), x0, y0 - s * 0.012 * h * abs(stroke), s,
+                     pivot=ORB_ART["orb_cleanup"]["body"]["pivot"], angle=-3.5 * h * stroke)
+            self.create_text(cx, cy + rr * 0.56, text=self.START_LABEL, font=self._font("label", rr * 0.15),
+                             fill=ink)
+            return
+        draw_info_icon(self, "broom", cx - rr * 0.06, iy, rr * 0.74, ink)
+        for sx, sy, k in ((0.26, 0.15, 0.12), (-0.24, -0.22, 0.075)):   # four-point stars, clear of it
+            x, y, s = cx + rr * sx, iy + rr * sy, rr * k
+            q = s * 0.22                                                  # how thin the waist is
+            self.create_polygon(x, y - s, x + q, y - q, x + s, y, x + q, y + q, x, y + s, x - q, y + q,
+                                x - s, y, x - q, y - q, fill=ink, outline="")
+        self.create_text(cx, cy + rr * 0.52, text=self.START_LABEL, font=self._font("label", rr * 0.16),
+                         fill=ink)
 
 
 class DriverScanOrb(ScanOrb):
@@ -18994,7 +19053,7 @@ class App(tk.Tk):
             self.intel_manual_link.grid_remove()
 
     # ---- the shared log, folded behind 'Show details' ---------------------------
-    FOLDED_LOG_PAGES = ("Drivers",)                  # log behind 'Show details'
+    FOLDED_LOG_PAGES = ()                            # pages with the log behind "Show details" (none now)
     OPEN_LOG_PAGES = ("Shutdown Scheduler",)          # no status row for the link: log always shown
 
     def _set_log_open(self, flag):
@@ -20917,10 +20976,10 @@ class App(tk.Tk):
 # Embedded artwork (logos, icons, the Inter font, the KIE pictures): data only, in pdu_art.py
 from pdu_art import (  # noqa: E402
     LOGO_PNG, APP_ICON_PNG, EMBLEM_PNG, FONT_DATA, WELCOME_ART, UNINSTALL_ART, UPDATERS_ART,
-    CLEANUP_ART, INTRO_ART)
+    CLEANUP_ART, INTRO_ART, ORB_ART)
 
 DriverScanOrb.INFO_KEY, CleanerScanOrb.INFO_KEY, StartupScanOrb.INFO_KEY = "drivers", "cleanup", "startup"
-ART_TABLES = (WELCOME_ART, UNINSTALL_ART, UPDATERS_ART, CLEANUP_ART, INTRO_ART)
+ART_TABLES = (WELCOME_ART, UNINSTALL_ART, UPDATERS_ART, CLEANUP_ART, INTRO_ART, ORB_ART)
 RUNTIME_SPRITES = {}            # icon -> base64 PNG made while running (e.g. an installed browser's icon)
 
 
