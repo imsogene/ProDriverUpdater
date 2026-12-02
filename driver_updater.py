@@ -4762,6 +4762,8 @@ class UninstallTab(ttk.Frame):
 
     # ---- the results panel's questions (see ResultsPanel) ---------------------------------------
     RECENT_DAYS = 60
+    SIZE_BRACKETS = ((100, float("inf"), "Over 100 GB"), (50, 100, "50 to 100 GB"),
+                     (20, 50, "20 to 50 GB"), (10, 20, "10 to 20 GB"), (1, 10, "1 to 10 GB"))
 
     def _recent(self, e):
         try:
@@ -4803,11 +4805,21 @@ class UninstallTab(ttk.Frame):
                             "count": f"{len(ps)} app{'s' if len(ps) != 1 else ''}", "rows": [self._row(e) for e in ps],
                             "tick": self._gtick(ps)})
             return out
-        # By publisher: one group per publisher with two or more apps (so related apps sit
-        # together, e.g. everything from Adobe), then the rest under "Other apps".
         sk = self.sort_key
         app_key = {"size": lambda e: (-e["size_kb"], e["name"].lower()), "name": lambda e: e["name"].lower(),
                    "date": lambda e: tuple(-ord(ch) for ch in (e.get("date") or ""))}[sk]
+        if self.view == 1:                                   # Large: by size, biggest bracket first
+            gb = 1 << 20
+            for lo, hi, name in self.SIZE_BRACKETS:
+                apps = sorted((e for e in ps if lo * gb <= e["size_kb"] < hi * gb), key=app_key)
+                if apps:
+                    size = sum(e["size_kb"] for e in apps)
+                    out.append({"key": f"size:{lo}", "name": name, "icon": "disk",
+                                "count": f"{len(apps)} app{'s' if len(apps) != 1 else ''} · {fmt_kb(size)}",
+                                "rows": [self._row(e) for e in apps], "tick": self._gtick(apps)})
+            return out
+        # By publisher: one group per publisher with two or more apps (so related apps sit
+        # together, e.g. everything from Adobe), then the rest under "Other apps".
         by_pub = {}
         for e in ps:
             k = publisher_key(e.get("publisher"))
