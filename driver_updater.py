@@ -4788,6 +4788,7 @@ class UninstallTab(ttk.Frame):
     def _row(self, e):
         bits = [b for b in (e.get("publisher"), e.get("date")) if b]
         return {"key": e["id"], "title": e["name"], "sub": " \u00b7 ".join(bits),
+                "img": self.icons.get(e["id"]), "img_px": self.icon_px,       # (its own icon)
                 "right": fmt_kb(e["size_kb"]) if e["size_kb"] else "",
                 "tick": None if e["no_remove"] else ("on" if e["id"] in self.selected else "off"),
                 "dim": e["no_remove"]}
@@ -5061,20 +5062,53 @@ class UninstallTab(ttk.Frame):
         if not err:
             self.app.log(msg)
         self.app._set_busy(False, msg, ok=not err)
-        todo = [(e["id"], e.get("icon", "")) for e in progs if e["id"] not in self.icons and e.get("icon")]
+        todo = [e for e in progs if e["id"] not in self.icons]
         if todo:
             threading.Thread(target=self._icon_worker, args=(todo,), daemon=True).start()
 
     def _icon_worker(self, todo):
-        """Real program icons, read in the background; the list fills them in as they arrive."""
-        for pid, ref in todo:
+        """Real program icons, read in the background (a few at once, so one program on a
+        sleeping drive doesn't hold up the rest); the list fills them in as they arrive.
+        Icons taken from uninstallers wait to the end: one that many unrelated publishers
+        share is the installer tool's stock icon, not the program's, and is dropped. Last,
+        a program with none borrows its publisher's (e.g. a plug-in from its maker's app)."""
+        from concurrent.futures import ThreadPoolExecutor
+        size = self.icon_px
+
+        def one(e):
             try:
-                p = parse_icon_ref(ref)
-                rgba = extract_icon_rgba(p[0], p[1], self.icon_px) if p else None
+                rgba, kind = find_program_icon(e, size)
             except Exception:
-                rgba = None
+                rgba, kind = None, ""
+            if rgba and kind == "own":
+                self.app.ui(lambda pid=e["id"], rgba=rgba: self._got_icon(pid, rgba))
+            return e, rgba, kind
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            res = list(pool.map(one, todo))
+        pub = lambda e: (e.get("publisher") or "").strip().lower()   # noqa: E731
+        makers = {}
+        for e, rgba, kind in res:
+            if kind == "uninst":
+                makers.setdefault(rgba, set()).add(pub(e))
+        have, by_pub = {}, {}
+        for e, rgba, kind in res:
+            if kind == "uninst" and len(makers[rgba]) >= 3:
+                continue
             if rgba:
-                self.app.ui(lambda pid=pid, rgba=rgba: self._got_icon(pid, rgba))
+                have[e["id"]] = rgba
+                if kind == "uninst":
+                    self.app.ui(lambda pid=e["id"], rgba=rgba: self._got_icon(pid, rgba))
+                if pub(e):
+                    by_pub.setdefault(pub(e), []).append(rgba)
+        for e, _rgba, _kind in res:
+            p = pub(e)
+            if e["id"] in have or not p or p.startswith("microsoft") or p not in by_pub:
+                continue
+            icons = by_pub[p]
+            best = max(set(icons), key=icons.count)
+            if icons.count(best) >= 2 or len(set(icons)) == 1:
+                self.app.ui(lambda pid=e["id"], rgba=best: self._got_icon(pid, rgba))
 
     def _got_icon(self, pid, rgba):
         self.icons[pid] = rgba
@@ -5084,6 +5118,7 @@ class UninstallTab(ttk.Frame):
     def _icons_paint(self):
         self._icon_job = None
         self.list.redraw()
+        self.panel.list.redraw()
         if self.selected:
             self.pane.redraw()
 

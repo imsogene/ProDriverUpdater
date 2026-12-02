@@ -2656,6 +2656,117 @@ def extract_icon_rgba(path, index, size):
     return bytes(out) if any(out[3::4]) else None
 
 
+# Program icons when DisplayIcon is missing or points at a file that's gone: the MSI's own
+# product icon, then the program's main .exe in its install folder, then (marked "uninst",
+# since many share a stock icon) its uninstaller.
+_EXE_SKIP_RE = re.compile(r"(?i)(unins|uninst|setup|install|update|updater|crash|report|helper|"
+                          r"redist|vc_?redist|dxsetup|elevat|service|svc|agent|cleanup|repair|"
+                          r"register|activat|regsvr|notif|squirrel|7z|unzip)")
+_NAME_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_NAME_NOISE = {"the", "x64", "x86", "64", "32", "bit", "version", "edition", "for", "and", "inc",
+               "ltd", "llc", "corporation", "corp", "software", "audio", "app", "windows", "win",
+               "pc", "pro", "v", "de", "by"}
+
+
+def _name_tokens(s):
+    return {t for t in _NAME_TOKEN_RE.findall(s.lower()) if t not in _NAME_NOISE and not t.isdigit()}
+
+
+def _msi_product_icon(guid):
+    """ProductIcon of an MSI product ({GUID}), via its packed key under Installer\\Products."""
+    import winreg
+    g = guid.strip("{}").replace("-", "")
+    if len(g) != 32:
+        return ""
+    sw = lambda s: "".join(s[i + 1] + s[i] for i in range(0, len(s), 2))  # noqa: E731
+    packed = (g[7::-1] + g[11:7:-1] + g[15:11:-1] + sw(g[16:])).upper()
+    for root, path in ((winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes\Installer\Products" + "\\" + packed),
+                       (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Installer\Products" + "\\" + packed)):
+        try:
+            with winreg.OpenKey(root, path) as k:
+                v = winreg.QueryValueEx(k, "ProductIcon")[0]
+                if v:
+                    return str(v)
+        except OSError:
+            continue
+    return ""
+
+
+def _main_exe(folder, name, publisher):
+    """The .exe in an install folder (or one level down) that best matches the program's name."""
+    if not folder or not os.path.isdir(folder):
+        return ""
+    want = _name_tokens(name) - _name_tokens(publisher) or _name_tokens(name)
+    found = []
+    try:
+        dirs = [folder]
+        with os.scandir(folder) as it:
+            for d in it:
+                if d.is_file() and d.name.lower().endswith(".exe"):
+                    found.append(d.path)
+                elif d.is_dir() and len(dirs) < 12:
+                    dirs.append(d.path)
+        for sub in dirs[1:]:
+            with os.scandir(sub) as it:
+                found += [d.path for d in it if d.is_file() and d.name.lower().endswith(".exe")]
+            if len(found) > 200:
+                break
+    except OSError:
+        pass
+    best, best_score = "", 0.0
+    for p in found:
+        stem = os.path.splitext(os.path.basename(p))[0]
+        if _EXE_SKIP_RE.search(stem):
+            continue
+        toks = _name_tokens(stem) or {stem.lower()}
+        score = len(toks & want) + (0.5 if any(t in stem.lower() for t in want) else 0.0)
+        if os.path.dirname(p) == folder.rstrip("\\/"):
+            score += 0.1                                          # (top-level beats a subfolder)
+        if score > best_score:
+            best, best_score = p, score
+    return best if best_score >= 1.0 else ""
+
+
+def _uninstaller_exe(cmd):
+    s = os.path.expandvars(str(cmd or "").strip())
+    m = re.match(r'^"([^"]+)"', s) or re.match(r"^(.+?\.exe)\b", s, re.I)
+    p = m.group(1) if m else ""
+    if not p or "msiexec" in p.lower() or "rundll32" in p.lower() or not os.path.isfile(p):
+        return ""
+    return p
+
+
+def find_program_icon(e, size):
+    """(rgba, source) for an installed program (an entry of read_installed_programs), or
+    (None, ""). source is "own" for its real icon and "uninst" when it came from its
+    uninstaller, which callers may drop when many unrelated programs share it."""
+    tried = set()
+
+    def grab(ref, kind):
+        p = parse_icon_ref(ref)
+        if not p or p in tried:
+            return None
+        tried.add(p)
+        try:
+            rgba = extract_icon_rgba(p[0], p[1], size)
+        except Exception:
+            rgba = None
+        return (rgba, kind) if rgba else None
+
+    got = grab(e.get("icon"), "own")
+    if not got and e.get("guid"):
+        got = grab(_msi_product_icon(e["guid"]), "own")
+    if not got:
+        loc = e.get("location") or ""
+        if not loc:                                               # (no folder: the uninstaller's)
+            u = _uninstaller_exe(e.get("uninstall"))
+            loc = os.path.dirname(u) if u and not os.path.dirname(u).lower().endswith(("\\windows", "programdata")) else ""
+        got = grab(_main_exe(loc, e.get("name", ""), e.get("publisher", "")), "own")
+    if not got:
+        got = grab(_uninstaller_exe(e.get("uninstall")), "uninst")
+    return got or (None, "")
+
+
 def rgba_to_photo(master, rgba, size, bg):
     """PhotoImage of the icon blended onto a solid background colour."""
     br, bgc, bb = (int(bg[i:i + 2], 16) for i in (1, 3, 5))
