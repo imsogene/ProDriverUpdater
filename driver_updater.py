@@ -1626,16 +1626,20 @@ class GradientButton(tk.Canvas):
     _cache = {}
 
     def __init__(self, parent, text="", command=None, style="TButton", state="normal",
-                 width=None, **kw):
+                 width=None, compact=False, gradient=None, **kw):
+        """compact: a smaller pill (30 px tall, 9 pt label). gradient: an index into
+        PILL_GRADIENTS (by default buttons sharing a parent take them in turn)."""
         top = parent.winfo_toplevel()
         self.px = getattr(top, "px", lambda n: int(n))
-        super().__init__(parent, height=self.px(36), width=self.px(80),
+        self._h = 30 if compact else 36
+        super().__init__(parent, height=self.px(self._h), width=self.px(80),
                          highlightthickness=0, bd=0, takefocus=1, **kw)
         self._text, self._command, self._style = str(text), command, style
         self._state, self._chars = state, width
         self.hover = self.pressed = False
-        self.font = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
-        self.grad_index = sum(1 for b in GradientButton._live if b.master is parent)
+        self.font = tkfont.Font(root=self, family=HEAD, size=9 if compact else 10, weight="bold")
+        self.grad_index = (gradient if gradient is not None else
+                           sum(1 for b in GradientButton._live if b.master is parent))
         GradientButton._live.append(self)
         self.bind("<Destroy>", self._on_destroy)
         self.bind("<Configure>", lambda _e: self._draw())
@@ -1731,7 +1735,7 @@ class GradientButton(tk.Canvas):
 
     # ---- drawing ---------------------------------------------------------------------
     def _resize(self):
-        h = self.px(36)
+        h = self.px(self._h)
         tw = self.font.measure(self._text)
         if self._chars:
             tw = max(tw, int(self._chars) * self.font.measure("0"))
@@ -14103,6 +14107,18 @@ class BarCard(DashCard):
         for t in range(step, 5, step):                       # axis figures, no grid (as in the cards)
             y = y1 - (y1 - y0) * t / 4
             self.create_text(px(22), y, text=self.fmt(self.top * t / 4), anchor="w", fill=c["muted"], font=(FONT, 8))
+        # the square grid (as on System activity): rows at each quarter, a fainter one between,
+        # and columns the same size from the right edge leftwards
+        cell = (y1 - y0) / 8
+        if cell >= px(5):
+            major, fine = blend(c["surface"], c["text"], 0.12), blend(c["surface"], c["text"], 0.065)
+            for k in range(9):
+                y = y0 + cell * k
+                self.create_line(x0, y, x1, y, fill=major if k % 2 == 0 else fine)
+            x = x1
+            while x >= x0 - 0.5:
+                self.create_line(x, y0, x, y1, fill=fine)
+                x -= cell
         n = max(1, len(self.bars))
         slot = (x1 - x0) / n
         bw = max(px(8), min(px(16), slot * 0.4))
@@ -16155,10 +16171,11 @@ class BellButton(tk.Canvas):
     clock-timed frame loop, so a slow frame skips ahead rather than stuttering."""
 
     RING_MS, HOVER_MS, BADGE_MS = 950, 170, 340
+    SCALE = 0.8                                          # (drawn at 80 % of its first size)
 
     def __init__(self, parent, app, command):
         self.app, self.px = app, app.px
-        size = app.px(44)
+        size = app.px(44 * self.SCALE)
         super().__init__(parent, width=size + app.px(8), height=size + app.px(4), highlightthickness=0, bd=0, cursor="hand2")
         self.count = 0
         self.shown = 0                                   # the number in the badge (the old one while it shrinks away)
@@ -16255,7 +16272,7 @@ class BellButton(tk.Canvas):
         c = getattr(self.app, "c", None)
         if not c:
             return
-        px = self.px
+        px = lambda n: self.px(n * self.SCALE)          # noqa: E731
         self.delete("all")
         self.configure(bg=c["surface"])                  # it sits in the Dashboard's header card
         s = px(44)
@@ -16272,20 +16289,41 @@ class BellButton(tk.Canvas):
             dx, dy = x - piv_x, y - piv_y
             return piv_x + dx * math.cos(a) - dy * math.sin(a), piv_y + dx * math.sin(a) + dy * math.cos(a)
 
-        pts = [(cx + px(7), cy - px(1)), (cx + px(7), cy + px(4)), (cx + px(9), cy + px(6)),
-               (cx - px(9), cy + px(6)), (cx - px(7), cy + px(4)), (cx - px(7), cy - px(1))]
-        pts += [(cx - px(7) * math.cos(math.radians(a)), cy - px(1) - px(8) * math.sin(math.radians(a)))
-                for a in range(0, 181, 6)]                # dome, left to right (fine steps: no facets as it swings)
-        flat = [v for p in pts for v in rot(*p, self.angle)]
-        self.create_line(*flat, fill=col, width=max(2, px(2)), joinstyle="round", capstyle="round")
-        kx, ky = rot(cx, cy + px(9), self.clapper)
-        self.create_oval(kx - px(2.5), ky - px(2), kx + px(2.5), ky + px(2), fill=col, outline="")
+        # A real bell: a round dome easing into a skirt that flares out to a small lip, a
+        # knob on top and a curved clapper under it. Both halves come from cubic curves, so
+        # the outline is smooth at any size and as it swings.
+        u, lw = px(1), max(1.6, px(1.75))
+
+        def bez(p0, p1, p2, p3, n=16):
+            out = []
+            for k in range(n + 1):
+                t = k / n
+                m = 1 - t
+                out.append(tuple(m ** 3 * a0 + 3 * m * m * t * a1 + 3 * m * t * t * a2 + t ** 3 * a3
+                                 for a0, a1, a2, a3 in zip(p0, p1, p2, p3)))
+            return out
+        right = bez((0, -8.4), (3.8, -8.4), (6.1, -6.3), (6.1, -2.2))
+        right += bez((6.1, -2.2), (6.2, 2.0), (6.8, 3.8), (8.8, 5.0))[1:]
+        right += [(9.15, 5.55), (9.0, 6.25), (8.4, 6.5)]                  # the lip, rounded
+        shape = right + [(-x, y) for x, y in reversed(right)][:-1]        # (the top point once)
+        oy = cy - 0.4 * u
+
+        def at(x, y, deg=0.0):
+            return rot(cx + x * u, oy + y * u, deg)
+        flat = [v for pt in shape for v in at(pt[0], pt[1], self.angle)]
+        self.create_polygon(*flat, fill="", outline=col, width=lw)
+        self.create_line(*at(0, -8.4, self.angle), *at(0, -10.3, self.angle), fill=col, width=lw,
+                         capstyle="round")                              # the knob
+        swing = self.angle + self.clapper * 0.6                          # (the clapper trails behind)
+        clap = [at(2.6 * math.cos(math.radians(a2)), 7.4 + 2.2 * math.sin(math.radians(a2)), swing)
+                for a2 in range(0, 181, 12)]
+        self.create_line(*[v for pt in clap for v in pt], fill=col, width=lw, capstyle="round")
         if self.shown and self.badge > 0.02:
             bx, by, r = cx + px(12), cy - px(12), px(9) * self.badge
             self.create_oval(bx - r, by - r, bx + r, by + r, fill=c["bad"], outline=c["surface"],
                              width=max(1.0, px(2) * min(1.0, self.badge)))
             if self.badge > 0.45:
-                size = max(5, int(round(8 * min(1.15, self.badge))))
+                size = max(5, int(round(7 * min(1.15, self.badge))))
                 self.create_text(bx, by, text=str(min(self.shown, 9)), fill="#ffffff", font=(HEAD, size, "bold"))
 
 
@@ -16527,53 +16565,214 @@ class CommandPalette(tk.Frame):
         item["run"]()
 
 
-class UserChip(tk.Canvas):
-    """Who's signed in, like an account chip: a round avatar with initials, the name and the
-    PC's name. compact=True shows the avatar only (a narrow window)."""
+class HeaderChips(tk.Canvas):
+    """A row of small rounded chips under the Dashboard greeting: one per thing that needs
+    attention (a coloured dot, its name and what's up), or one green "all good" chip.
+    Click one to open its page. Drawn anti-aliased; leftover chips that don't fit are cut."""
 
-    def __init__(self, parent, app):
-        super().__init__(parent, height=app.px(44), width=app.px(180), highlightthickness=0, bd=0)
+    def __init__(self, parent, app, more=None):
+        super().__init__(parent, height=app.px(30), width=1, highlightthickness=0, bd=0)
         self.app, self.px = app, app.px
-        self.name = windows_display_name()
-        self.sub = os.environ.get("COMPUTERNAME", "") or "This PC"
-        self.compact = False
-        self.f_name = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
-        self.f_sub = tkfont.Font(root=self, family=FONT, size=8)
+        self.more = more                 # what a "+N more" chip opens (the bell's list)
+        self.items = []                  # dicts: text, kind (palette key), open
+        self.hover = None
+        self._hits = []
+        self.font = tkfont.Font(root=self, family=FONT, size=9)
         self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
 
-    def set_compact(self, flag):
-        if flag != self.compact:
-            self.compact = flag
+    def set(self, items):
+        if items != self.items:
+            self.items = items
             self.redraw()
+
+    def _at(self, x, y):
+        return next((i for i, (x0, x1) in enumerate(self._hits) if x0 <= x <= x1), None)
+
+    def _set_hover(self, i):
+        if i != self.hover:
+            self.hover = i
+            shown = getattr(self, "_shown", self.items)
+            ok = i is not None and i < len(shown) and shown[i].get("open")
+            self.configure(cursor="hand2" if ok else "")
+            self.redraw()
+
+    def _motion(self, e):
+        self._set_hover(self._at(e.x, e.y))
+
+    def _click(self, e):
+        i = self._at(e.x, e.y)
+        shown = getattr(self, "_shown", self.items)
+        if i is not None and i < len(shown) and shown[i].get("open"):
+            shown[i]["open"]()
 
     @aa_drawn
     def redraw(self):
         c = getattr(self.app, "c", None)
+        self.delete("all")
         if not c:
             return
         px = self.px
+        bg = c["surface"]
+        self.configure(bg=bg)
+        w, h = self.winfo_width(), self.winfo_height()
+        self._hits = []
+        x, cy, ch, gap = 0, h / 2, px(26), px(8)
+        items = list(self.items)
+        width = lambda it: self.font.measure(it["text"]) + px(34)   # noqa: E731
+        fit = len(items)                                 # as many as fit, then "+N more"
+        while fit and sum(width(it) + gap for it in items[:fit]) - gap + (
+                (width(dict(text=f"+{len(items) - fit} more")) + gap) if fit < len(items) else 0) > w:
+            fit -= 1
+        if fit < len(items):
+            items = items[:fit] + [dict(text=f"+{len(items) - fit} more", kind="muted", open=self.more)]
+        self._shown = items
+        for i, it in enumerate(items):
+            col = c.get(it.get("kind", "muted"), c["muted"])
+            tw = self.font.measure(it["text"])
+            cw = tw + px(34)
+            hot = i == self.hover and it.get("open")
+            round_rect(self, x, cy - ch / 2, x + cw, cy + ch / 2, ch / 2,
+                       fill=blend(bg, col, 0.2 if hot else 0.11), outline=blend(bg, col, 0.5 if hot else 0.3))
+            r = px(3.5)
+            self.create_oval(x + px(12) - r, cy - r, x + px(12) + r, cy + r, fill=col, outline="")
+            self.create_text(x + px(22), cy, text=it["text"], anchor="w", font=self.font, fill=c["text"])
+            self._hits.append((x, x + cw))
+            x += cw + gap
+
+
+class ClockFace(tk.Canvas):
+    """The Dashboard's big clock: "2:55" with a small "AM" beside it. When the minute
+    changes, the digits that change roll like an odometer (the old one slides out of the
+    top and fades, the new one rises from below, right to left a beat apart); the colon
+    breathes once a second; arriving on the page, every digit rolls in. The canvas clips
+    the rolling digits, and it only animates while something moves."""
+
+    ROLL_MS, STAGGER_MS, PULSE_MS = 460, 80, 900
+
+    def __init__(self, parent, app):
+        self.app, self.px = app, app.px
+        self.f_big = tkfont.Font(root=parent, family=HEAD, size=40, weight="bold")
+        self.f_small = tkfont.Font(root=parent, family=HEAD, size=14, weight="bold")
+        self.H = self.f_big.metrics("linespace")
+        super().__init__(parent, height=self.H, width=1, highlightthickness=0, bd=0)
+        self.text, self.ampm = "", ""
+        self._rolls = {}            # position from the right -> (old char, new char, start)
+        self._pulse = None          # start of the colon's breath
+        self._held = False
+        self._job = None
+        self.dw = max(self.f_big.measure(d) for d in "0123456789")   # every digit as wide
+        self.bind("<Configure>", lambda _e: self.redraw())
+
+    def _width(self, text):
+        return sum(self.dw if ch.isdigit() else self.f_big.measure(ch) for ch in text)
+
+    def set(self, text, ampm):
+        """Show this time; changed digits roll (unless held for the arrival)."""
+        if text == self.text and ampm == self.ampm:
+            return
+        now, old = time.perf_counter(), self.text
+        if old and not self._held and windows_animations_on():
+            for k in range(len(text)):                   # from the right
+                o = old[-1 - k] if k < len(old) else ""
+                if o != text[-1 - k]:
+                    self._rolls[k] = (o, text[-1 - k], now + len(self._rolls) * self.STAGGER_MS / 1000)
+        self.text, self.ampm = text, ampm
+        w = self._width(text) + self.px(6) + self.f_small.measure(ampm or "AM") + self.px(2)
+        if int(float(self.cget("width"))) != w:
+            self.configure(width=w)
+        self._run()
+
+    def pulse(self):
+        """The colon breathes (once a second, from the Dashboard's tick)."""
+        if windows_animations_on() and not self._held:
+            self._pulse = time.perf_counter()
+            self._run()
+
+    def hold(self):
+        """Blank until enter() (the page is on its way in)."""
+        if windows_animations_on():
+            self._held = True
+            self._rolls.clear()
+            self.redraw()
+
+    def enter(self):
+        """Every digit rolls in, left to right."""
+        if not self._held:
+            return
+        self._held = False
+        now, n = time.perf_counter(), len(self.text)
+        for k in range(n):                               # (k counts from the right)
+            self._rolls[k] = ("", self.text[-1 - k], now + (n - 1 - k) * self.STAGGER_MS / 1000)
+        self._run()
+
+    def _run(self):
+        if self._job is None:
+            self._tick()
+
+    def _tick(self):
+        self._job = None
+        now = time.perf_counter()
+        for k, (_o, _n, t0) in list(self._rolls.items()):
+            if now - t0 >= self.ROLL_MS / 1000:
+                del self._rolls[k]
+        if self._pulse is not None and now - self._pulse >= self.PULSE_MS / 1000:
+            self._pulse = None
+        try:
+            self.redraw()
+            if self._rolls or self._pulse is not None:
+                self._job = self.after(frame_delay(now, 16), self._tick)
+        except tk.TclError:
+            pass
+
+    def redraw(self):
+        c = getattr(self.app, "c", None)
         self.delete("all")
-        self.configure(bg=c["surface"])
-        r = px(20)
-        tw = 0 if self.compact else max(self.f_name.measure(self.name), self.f_sub.measure(self.sub))
-        want = int(2 * r + px(4) + (px(12) + tw if not self.compact else 0))
-        if int(float(self.cget("width"))) != want:
-            self.configure(width=want)
-        cx, cy = r + px(2), px(22)
-        for k in range(10):                                  # avatar: purple to orange, lit top-left
-            f = 1 - k / 10
-            o = r * 0.25 * (1 - f)
-            self.create_oval(cx - r * f - o, cy - r * f - o, cx + r * f - o, cy + r * f - o,
-                             fill=blend(c["accent"], c["orange"], k / 9 * 0.55), outline="")
-        initials = "".join(p[0] for p in self.name.split()[:2]).upper() or "?"
-        self.create_text(cx, cy, text=initials, fill="#ffffff", font=(HEAD, 11, "bold"))
-        d = px(5)                                            # online dot
-        self.create_oval(cx + r * 0.62 - d, cy - r * 0.78 - d, cx + r * 0.62 + d, cy - r * 0.78 + d,
-                         fill=c["good"], outline=c["surface"], width=max(1, px(1.5)))
-        if not self.compact:
-            x = 2 * r + px(16)
-            self.create_text(x, cy - px(8), text=self.name, anchor="w", fill=c["text"], font=self.f_name)
-            self.create_text(x, cy + px(10), text=self.sub, anchor="w", fill=c["muted"], font=self.f_sub)
+        if not c:
+            return
+        bg = c["surface"]
+        self.configure(bg=bg)
+        w, H, now = self.winfo_width(), self.H, time.perf_counter()
+        ink, muted = c["text"], c["muted"]
+        x = w - self.px(2)
+        asc = self.f_big.metrics("ascent")
+        if self.ampm and not self._held:                 # the small AM / PM, on the baseline
+            self.create_text(x, asc + self.f_small.metrics("descent"), text=self.ampm, anchor="se",
+                             font=self.f_small, fill=muted)
+        x -= self.f_small.measure(self.ampm or "AM") + self.px(6)
+        if self._held:
+            return
+        for k in range(len(self.text)):                  # right to left
+            ch = self.text[-1 - k]
+            cw = self.dw if ch.isdigit() else self.f_big.measure(ch)
+            cx = x - cw / 2
+            x -= cw
+            roll = self._rolls.get(k)
+            if roll is not None:
+                old, new, t0 = roll
+                q = max(0.0, min(1.0, (now - t0) * 1000 / self.ROLL_MS))
+                e = 1 + 2.2 * (q - 1) ** 3 + 1.2 * (q - 1) ** 2       # a touch past, then settles
+                if old and q < 1:
+                    self.create_text(cx, -e * H * 0.9, text=old, anchor="n", font=self.f_big,
+                                     fill=blend(bg, ink, max(0.0, 1 - q * 1.6)))
+                self.create_text(cx, (1 - e) * H, text=new, anchor="n", font=self.f_big,
+                                 fill=blend(bg, ink, min(1.0, 0.25 + q * 1.2)))
+                continue
+            col = ink
+            if ch == ":" and self._pulse is not None:     # the colon breathes
+                q = min(1.0, (now - self._pulse) * 1000 / self.PULSE_MS)
+                col = blend(ink, bg, 0.55 * math.sin(math.pi * q))
+            self.create_text(cx, 0, text=ch, anchor="n", font=self.f_big, fill=col)
+
+
+def day_greeting(name, hour=None):
+    """'Good morning, Mich' (and so on) for the time of day."""
+    hour = time.localtime().tm_hour if hour is None else hour
+    part = ("Up late" if hour < 5 else "Good morning" if hour < 12 else
+            "Good afternoon" if hour < 18 else "Good evening")
+    return f"{part}, {name}" if name else part
 
 
 class DashboardTab(ttk.Frame):
@@ -16600,21 +16799,28 @@ class DashboardTab(ttk.Frame):
         hin = ttk.Frame(head, style="Card.TFrame", padding=(px(26), px(14), px(18), px(14)))
         hin.pack(fill="x")
         self._hin = hin
-        # The controls are packed first so they keep their room; on a narrow page the
-        # greeting's second line wraps instead (see _fit_header).
+        # Left to right: the health ring; the day, a greeting for the time of day, how the
+        # PC is doing, a chip for each thing that needs attention, and a few links; then
+        # Check everything and the bell. (The controls are packed first so they keep their
+        # room; on a narrow page the status line wraps instead, see _fit_header.)
         right = ttk.Frame(hin, style="Card.TFrame")
-        right.pack(side="right")
+        right.pack(side="right", anchor="n")                # (level with the date and time)
         self._head_right = right
         self.ring = HealthRing(hin, app, self._health_menu)
-        self.ring.pack(side="left", padx=(0, px(16)))
+        self.ring.pack(side="left", padx=(0, px(18)))
         left = ttk.Frame(hin, style="Card.TFrame")
         left.pack(side="left", fill="x", expand=True)
-        self.hello = ttk.Label(left, text=f"Hello {windows_display_name()}", style="DashHello.TLabel")
+        self._name = windows_display_name()
+        self.day_lbl = ttk.Label(left, text="", style="CardMuted.TLabel", font=(FONT, 9))
+        self.day_lbl.pack(anchor="w")
+        self.hello = ttk.Label(left, text=day_greeting(self._name), style="DashHello.TLabel")
         self.hello.pack(anchor="w")
         self.last_lbl = ttk.Label(left, text="", style="CardMuted.TLabel", justify="left")
-        self.last_lbl.pack(anchor="w", pady=(px(1), 0))
+        self.last_lbl.pack(anchor="w", pady=(px(2), 0))
+        self.chips = HeaderChips(left, app, more=self.toggle_notifications)
+        self.chips.pack(fill="x", pady=(px(8), 0))
         links = ttk.Frame(left, style="Card.TFrame")
-        links.pack(anchor="w", pady=(px(1), 0))
+        links.pack(anchor="w", pady=(px(8), 0))
         self.sched_lbl = ttk.Label(links, text="", style="CardLink.TLabel", cursor="hand2")
         self.sched_lbl.pack(side="left")
         self.sched_lbl.bind("<Button-1>", self._schedule_menu)
@@ -16622,34 +16828,22 @@ class DashboardTab(ttk.Frame):
         hist = ttk.Label(links, text="Activity history", style="CardLink.TLabel", cursor="hand2")
         hist.pack(side="left")
         hist.bind("<Button-1>", lambda _e: app.show_history())
+        ttk.Label(links, text="·", style="CardMuted.TLabel").pack(side="left", padx=px(8))
+        find = ttk.Label(links, text="Find anything  Ctrl+K", style="CardLink.TLabel", cursor="hand2")
+        find.pack(side="left")
+        find.bind("<Button-1>", lambda _e: app.palette.open())
         self.plan = app.settings.get("check_plan")         # shown at once; confirmed from the task below
         self.after(1500, self._read_plan)
-        self.user = UserChip(right, app)
-        self.user.pack(side="right")
-        self.bell_btn = BellButton(right, app, self.toggle_notifications)
-        self.bell_btn.pack(side="right", padx=(0, px(12)))
-        self.btn_check = GradientButton(right, text="Check everything", style="Accent.TButton", command=self.check_all)
+        actions = ttk.Frame(right, style="Card.TFrame")    # Check everything and the bell
+        actions.pack(anchor="e")
+        self.bell_btn = BellButton(actions, app, self.toggle_notifications)
+        self.bell_btn.pack(side="right")
+        # the time, big, in the room under them ("2:53" with a small "AM"); see ClockFace
+        self.clockface = ClockFace(right, app)
+        self.clockface.pack(anchor="e", pady=(px(12), 0), padx=(0, px(4)))
+        self.btn_check = GradientButton(actions, text="Check everything", style="Accent.TButton", command=self.check_all,
+                                        compact=True, gradient=2)          # (the purple one)
         self.btn_check.pack(side="right", padx=(0, px(14)))
-        self.search_cv = tk.Canvas(right, width=px(250), height=px(42), highlightthickness=0, bd=0, cursor="xterm")
-        self.search_cv.pack(side="right", padx=(0, px(14)))
-        self.search_var = tk.StringVar()
-        self.search_entry = tk.Entry(self.search_cv, textvariable=self.search_var, relief="flat", bd=0,
-                                     highlightthickness=0, font=(FONT, 10))
-        self.search_hint = tk.Label(self.search_cv, text="Search pages", bd=0, font=(FONT, 10), cursor="xterm")
-        self._search_win = self.search_cv.create_window(px(42), px(21), window=self.search_entry, anchor="w",
-                                                        width=px(196))
-        self.search_cv.bind("<Configure>", lambda _e: self._draw_search())
-        self.search_cv.bind("<Button-1>", lambda _e: self.search_entry.focus_set())
-        self.search_hint.bind("<Button-1>", lambda _e: self.search_entry.focus_set())
-        self.search_var.trace_add("write", lambda *_: self._search_changed())
-        e = self.search_entry
-        e.bind("<FocusIn>", lambda _e: (self._draw_search(), self._search_changed()))
-        e.bind("<FocusOut>", lambda _e: (self._draw_search(), self.after(180, self._search_focus_lost)))
-        e.bind("<Down>", lambda _e: self.results.move(1) or "break")
-        e.bind("<Up>", lambda _e: self.results.move(-1) or "break")
-        e.bind("<Return>", lambda _e: self.results.pick() or "break")
-        e.bind("<Escape>", lambda _e: (self.search_var.set(""), self.focus_set()))
-        self.results = SearchResults(self, app, self._open_result)
         hin.bind("<Configure>", lambda _e: self._fit_header(), add="+")
 
         # ---- cards: three, each saying one thing (updates, storage, what the PC is doing) ----
@@ -16681,94 +16875,14 @@ class DashboardTab(ttk.Frame):
             self.after(25, lambda: self._bars_in(tries + 1))
             return
         if self._visible:
-            for card in (self.bar_upd, self.bar_drv):
+            for card in (self.bar_upd, self.bar_drv, self.clockface):
                 card.enter()
 
-    def _search_focused(self):
-        try:                       # focus_get() fails while focus is in a drop-down's popup list
-            return self.focus_get() is self.search_entry
-        except (KeyError, tk.TclError):
-            return False
-
-    def _draw_search(self):
-        c = getattr(self.app, "c", None)
-        if not c:
-            return
-        cv, px = self.search_cv, self.px
-        w, h = cv.winfo_width(), cv.winfo_height()
-        cv.delete("bg")
-        cv.configure(bg=c["surface"])
-        field = blend(c["surface"], c["text"], 0.05)
-        focused = self._search_focused()
-        round_rect(cv, 1, 1, w - 1, h - 1, (h - 2) / 2, fill=field,
-                   outline=c["accent"] if focused else field, width=max(1, px(1.5)), tags=("bg",))
-        draw_status_glyph(cv, "search", px(22), h / 2, c["muted"], lambda n: px(n) * 0.75)
-        for item in cv.find_all():                           # the glyph belongs to the background
-            if item != self._search_win and "bg" not in cv.gettags(item):
-                cv.addtag_withtag("bg", item)
-        cv.tag_lower("bg")
-        cv.coords(self._search_win, px(40), h / 2)
-        cv.itemconfigure(self._search_win, width=max(px(60), w - px(56)))
-        self.search_entry.configure(bg=field, fg=c["text"], insertbackground=c["text"])
-        self.search_hint.configure(bg=field, fg=c["muted"])
-        if not self.search_var.get():
-            self.search_hint.place(in_=self.search_entry, x=0, rely=0.5, anchor="w")
-        else:
-            self.search_hint.place_forget()
-
-    def _search_items(self, q):
-        """Pages (and Cleanup's two sections) matching every word of q."""
-        app = self.app
-        found = []
-        for t in app.top_nb.tabs():
-            label = app.top_nb.tab(t, "text")
-            found.append(dict(label=label, sub="Page", icon=label, widget=app.nametowidget(t),
-                              words=f"{label} {PAGE_KEYWORDS.get(label, '')}".lower()))
-        found += [dict(label="Quick clean", sub="Cleanup · clear temp files and caches", icon="Cleanup",
-                       widget=app.cleaner, words="quick clean temp cache cookies recycle bin cleaner"),
-                  dict(label="Deep scan", sub="Cleanup · find clutter on your drives", icon="Junk",
-                       widget=app.junk, words="deep scan junk duplicates installers leftovers large files")]
-        words = q.lower().split()
-        hits = [f for f in found if all(wd in f["words"] for wd in words)]
-        hits.sort(key=lambda f: (not f["label"].lower().startswith(q.lower()), f["label"]))
-        return hits[:6]
-
-    def _search_changed(self):
-        self._draw_search()
-        q = self.search_var.get().strip()
-        if not q or not self._search_focused():
-            self.results.place_forget()
-            return
-        items = self._search_items(q)
-        cv = self.search_cv
-        x = cv.winfo_rootx() - self.winfo_rootx()
-        y = cv.winfo_rooty() - self.winfo_rooty() + cv.winfo_height() + self.px(6)
-        w = max(cv.winfo_width(), self.px(280))
-        self.results.place(x=min(x, self.winfo_width() - w - self.px(4)), y=y, width=w,
-                           height=self.results.height_for(len(items)))
-        tk.Misc.lift(self.results)
-        self.results.update_idletasks()
-        self.results.show(items)
-
-    def _search_focus_lost(self):
-        if not self._search_focused():
-            self.results.place_forget()
-
-    def _open_result(self, item):
-        self.search_var.set("")
-        self.results.place_forget()
-        self.focus_set()
-        self.app.show_page(item["widget"])
-
     def _fit_header(self):
-        """On a narrow page the account chip shows just its avatar, then the search narrows."""
+        """The status line wraps rather than pushing the buttons off a narrow page."""
         w, px = self._hin.winfo_width(), self.px
         if w < 40:
             return
-        self.user.set_compact(w < px(1020))
-        sw = px(250) if w >= px(900) else px(190)
-        if int(float(self.search_cv.cget("width"))) != sw:
-            self.search_cv.configure(width=sw)
         room = w - self._head_right.winfo_reqwidth() - self.ring.winfo_reqwidth() - px(56)
         self.last_lbl.configure(wraplength=max(px(140), room))
 
@@ -16953,18 +17067,30 @@ class DashboardTab(ttk.Frame):
         app.set_nav_badge(self, str(n_att) if n_att else ("✓" if last else None),
                           "warn" if n_att else "good")
 
-        # header line under the greeting
+        # the header: the day, a greeting for the time of day, and how the PC is doing
+        self._clock()
         if self._step_i >= 0:
             name = self._steps[self._step_i][0] if self._step_i < len(self._steps) else ""
             line = f"Checking your PC… {name} ({self._step_i + 1} of {len(self._steps)})"
         elif not last:
-            line = "Press Check everything to look over your drivers, programs and more."
+            line = "Welcome! One click on Check everything looks over your drivers, programs and more."
         elif n_att:
-            line = (f"{n_att} thing{'s' if n_att != 1 else ''} need{'s' if n_att == 1 else ''} your attention"
-                    f"  ·  last check {dash_ago(last)}")
+            line = (f"{n_att} thing{'s' if n_att != 1 else ''} could use a look  ·  "
+                    f"last check {dash_ago(last)}")
         else:
-            line = f"Everything checked is up to date  ·  last check {dash_ago(last)}"
+            line = f"Your PC is in good shape  ·  last check {dash_ago(last)}"
         self.last_lbl.configure(text=line)
+        short = {"Python, .NET & Visual C++": "Runtimes", "Startup apps": "Startup"}
+        chips: "list[dict[str, typing.Any]]" = [
+            dict(text=f"{short.get(r['title'], r['title'])}  ·  {r['sub'].replace(' available', '')}",
+                 kind="good" if r["kind"] == "warn" else r["kind"], open=r["open"])   # (green chips)
+            for r in attention]
+        if full:
+            chips.append(dict(text=f"{full[0]['letter']} almost full  ·  {full[0]['pct']:.0f}% used", kind="bad",
+                              open=lambda: self._open(app.cleaner)))
+        if not chips and last and self._step_i < 0:
+            chips = [dict(text="Everything checked is up to date", kind="good", open=None)]
+        self.chips.set(chips)
         self.btn_check.configure(state="disabled" if (app.busy or self._step_i >= 0) else "normal",
                                  text="Checking…" if self._step_i >= 0 else "Check everything")
 
@@ -17179,7 +17305,7 @@ class DashboardTab(ttk.Frame):
     # ---- live chart ----------------------------------------------------------------
     def _on_visible(self, shown):
         if shown and not self._visible:
-            for card in (self.bar_upd, self.bar_drv):
+            for card in (self.bar_upd, self.bar_drv, self.clockface):
                 card.hold()                              # (down while the page slides in)
             self._visible = True
             self.refresh()
@@ -17189,15 +17315,26 @@ class DashboardTab(ttk.Frame):
         elif not shown and self._visible:
             self._visible = False
             self.close_notifications()
-            self.results.place_forget()
             if self._job:
                 self.after_cancel(self._job)
                 self._job = None
+
+    def _clock(self):
+        """The day over the greeting, the time (big, under Check everything), and the
+        greeting itself (morning, evening...)."""
+        t = time.localtime()
+        clock = time.strftime("%I:%M", t).lstrip("0")
+        if self.clockface.text != clock:
+            self.clockface.set(clock, time.strftime("%p", t))
+            self.day_lbl.configure(text=time.strftime("%A, %d %B", t).replace(" 0", " "))
+            self.hello.configure(text=day_greeting(self._name, t.tm_hour))
 
     def _tick(self):
         self._job = None
         if not self._visible:
             return
+        self._clock()                                    # (changes once a minute)
+        self.clockface.pulse()
         try:
             cur = cpu_times()
             if self._prev_cpu is not None:
@@ -17209,12 +17346,11 @@ class DashboardTab(ttk.Frame):
 
     def apply_colors(self, c):
         self.close_notifications()
-        self.results.place_forget()
         for card in self.cards:
             card.redraw()
         self.bell_btn.redraw()
-        self.user.redraw()
-        self._draw_search()
+        self.chips.redraw()
+        self.clockface.redraw()
 
 
 # --------------------------------------------------------------------------
