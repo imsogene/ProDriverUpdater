@@ -18190,38 +18190,47 @@ class WelcomePage(tk.Canvas):
                 if a1 > 0.5:
                     self._arrows.append((ax - px(16), ccy - px(20), ax + px(16), ccy + px(20), d))
 
+        # The text and the Start button are laid out on the card as it stands without the
+        # hover (no lift, no grow), so they stay still while the card rises round them.
+        s0 = s - 0.035 * hr
+        cy0 = by + (lift + px(10) * hr) + (1 - e) * px(64)
+        W0, H0 = cw * s0, ch * s0
+        t_y0, t_y1 = cy0 - H0 / 2, cy0 + H0 / 2
+        t_cut = min(W0 * 0.17, H0 * 0.125) + px(6) * s0
+        t_ccy = t_y0 + H0 * 0.36 * 0.8 - px(3) * max(0.0, a)
+
         # Start button outline (fades out when chosen); its label is text, added below
-        bh = max(px(26) * s, min(px(40) * s, Hc * 0.085))
-        by1 = y1 - Hc * 0.075
+        bh = max(px(26) * s0, min(px(40) * s0, H0 * 0.085))
+        by1 = t_y1 - H0 * 0.075
         by0 = by1 - bh
-        bw = W * 0.38
+        bw = W0 * 0.38
         vis = 1 - a1
         if vis > 0.02:
             bhov = max(0.0, min(1.0, self.btn_hov[i].x))
             body_b = blend(b_top, b_bot, (by0 - y0) / Hc)
             fill = blend(body_b, c["accent"], bhov)
             line = blend(c["muted"], c["accent"], max(bhov, 0.6 * h))
-            p.rrect(mx - bw / 2, by0, mx + bw / 2, by1, px(9) * s,
+            p.rrect(mx - bw / 2, by0, mx + bw / 2, by1, px(9) * s0,
                     fill=col(blend(body_b, fill, vis)), outline=col(blend(body_b, line, vis)),
                     width=max(1.0, px(1.5)))
 
         # title and description
         tcol = col(blend(c["text"], "#ffffff", a1))
-        ty = ccy + cut + Hc * 0.07
-        self.create_text(mx, ty, text=spec["title"], font=self._font(f"t{i}", W * 0.064, True), fill=tcol)
-        dtop = ty + Hc * 0.05
-        key = (i, int(W), int(by0 - dtop))
+        ty = t_ccy + t_cut + H0 * 0.07
+        self.create_text(mx, ty, text=spec["title"], font=self._font(f"t{i}", W0 * 0.064, True), fill=tcol)
+        dtop = ty + H0 * 0.05
+        key = (i, int(W0), int(by0 - dtop))
         size = self._fit.get(key)
         dcol = col(blend(c["muted"], "#ede9fe", a1))
-        wrap = W * 0.8
+        wrap = W0 * 0.8
         if size is None:                     # largest size whose lines fit above the button
-            size = max(px(10.5), W * 0.044)
+            size = max(px(10.5), W0 * 0.044)
             while size > px(9):
                 item = self.create_text(mx, dtop, text=spec["text"], width=wrap, justify="center", anchor="n",
                                         font=self._font(f"d{i}", size))
                 bb = self.bbox(item)
                 self.delete(item)
-                if not bb or bb[3] <= by0 - px(8) * s:
+                if not bb or bb[3] <= by0 - px(8) * s0:
                     break
                 size -= max(1.0, px(1))
             if len(self._fit) > 400:
@@ -18235,7 +18244,7 @@ class WelcomePage(tk.Canvas):
             bhov = max(0.0, min(1.0, self.btn_hov[i].x))
             body_b = blend(b_top, b_bot, (by0 - y0) / Hc)
             txt = blend(c["text"], "#ffffff", bhov)
-            self.create_text(mx, (by0 + by1) / 2, text="Start", font=self._font(f"b{i}", W * 0.046, True),
+            self.create_text(mx, (by0 + by1) / 2, text="Start", font=self._font(f"b{i}", W0 * 0.046, True),
                              fill=col(blend(body_b, txt, vis)))
             if vis > 0.5:
                 self._btns[i] = (mx - bw / 2, by0, mx + bw / 2, by1)
@@ -18243,9 +18252,9 @@ class WelcomePage(tk.Canvas):
             gv = max(0.0, min(1.0, self.go.x)) * a1
             if gv > 0.02:
                 body_b = blend(b_top, b_bot, (by0 - y0) / Hc)
-                cap_y = min((by0 + by1) / 2 - px(4) * s, y1 - px(70) * s)   # clear of the button's ripples
+                cap_y = min((by0 + by1) / 2 - px(4) * s0, t_y1 - px(70) * s0)   # clear of the button's ripples
                 self.create_text(mx, cap_y, text=spec["go"],
-                                 font=self._font(f"g{i}", W * 0.042, True), fill=blend(body_b, "#ffffff", gv))
+                                 font=self._font(f"g{i}", W0 * 0.042, True), fill=blend(body_b, "#ffffff", gv))
 
 
 class GlassCatcher:
