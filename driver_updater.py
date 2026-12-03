@@ -4620,7 +4620,7 @@ class UninstallTab(ttk.Frame):
         self.scanned = self.scanning = False
         self.progs, self.selected = {}, set()
         self.icons = {}                                  # program id -> RGBA bytes
-        self.icon_px = px(30)
+        self.icon_px = px(26)
         self.sort_key = "size"
         self.collapsed, self.folded = set(), set()      # closed size sections / publisher groups
         self._auto_done = False
@@ -4630,7 +4630,8 @@ class UninstallTab(ttk.Frame):
         # The results panel (as in the mockup). The older list and review pane below are
         # still built (the tab's code keeps them current) but not shown.
         self.view, self.sel_key = 0, None                  # tab: 0 all, 1 large, 2 recently installed
-        self.panel = ResultsPanel(self, app, self, "Installed programs", self._tabs(), placeholder="Search apps")
+        self.panel = ResultsPanel(self, app, self, "Installed programs", self._tabs(), placeholder="Search apps",
+                                  split=(3, 2), dense=True)          # (more of the list in view)
         self.panel.pack(fill="both", expand=True)
         card = tk.Frame(self, highlightthickness=1, bd=0)
         card.rowconfigure(0, weight=1)
@@ -8234,7 +8235,9 @@ class ResultsList(EnterAnim, DragScrollbar, tk.Canvas):
 
     The page supplies everything through `src` (see ResultsPanel)."""
 
-    ALL_H, GROUP_H, ROW_H = 56, 50, 60
+    ALL_H: int = 56
+    GROUP_H: int = 50
+    ROW_H: int = 60
 
     def __init__(self, parent, panel):
         super().__init__(parent, highlightthickness=0, bd=0)
@@ -8686,15 +8689,17 @@ class ResultsDetail(tk.Canvas):
         if W < 80:
             return
         hi = c.get("side_hi", c["accent"])
-        L, R = px(34), W - px(34)
+        dense = getattr(self.panel, "dense", False)
+        L, R = (px(24), W - px(24)) if dense else (px(34), W - px(34))
         self._btns = []
         d = src.rp_detail()
         if d is None:                                   # the intro, centred
             icon, head, p1, p2 = src.rp_intro()
+            ic_h, ic_s = (px(50), px(32)) if dense else (px(70), px(46))   # (a smaller picture when dense)
             parts = []
             y = 0
             parts.append(("icon", y))
-            y += px(70)
+            y += ic_h
             parts.append(("head", y))
             y += px(40)
             ids = []
@@ -8709,12 +8714,12 @@ class ResultsDetail(tk.Canvas):
             off = max(px(20), (H - total) / 2)
             for t in ids:
                 self.move(t, 0, off)
-            draw_info_icon(self, icon, W / 2, off + px(26), px(46), hi)
+            draw_info_icon(self, icon, W / 2, off + ic_s * 0.57, ic_s, hi)
             f_head = self.f_h
             if f_head.measure(head) > R - L:            # a narrow pane: a size smaller, on one line
                 f_head = self.__dict__.get("_f_h_small") or tkfont.Font(root=self, family=FONT, size=11, weight="bold")
                 self._f_h_small = f_head
-            self.create_text(W / 2, off + px(70) + px(14), text=fit_text(head, f_head, R - L), font=f_head,
+            self.create_text(W / 2, off + ic_h + px(14), text=fit_text(head, f_head, R - L), font=f_head,
                              fill=c["text"])
             btns = src.rp_intro_buttons() if hasattr(src, "rp_intro_buttons") else []
             if btns:                                    # centred under the paragraphs
@@ -8758,7 +8763,7 @@ class ResultsDetail(tk.Canvas):
         if d.get("sub"):
             self.create_text(tx, cy + px(12), anchor="w", text=fit_text(d["sub"], self.f_s, room), font=self.f_s,
                              fill=c["muted"])
-        y = cy + r + px(20)
+        y = cy + r + (px(12) if dense else px(20))
         if d.get("text"):
             t = self.create_text(L, y, anchor="nw", text=d["text"], font=self.f_p, width=R - L, fill=c["muted"])
             b = self.bbox(t)
@@ -8767,9 +8772,9 @@ class ResultsDetail(tk.Canvas):
             self.create_text(L, y + px(14), anchor="w", text=k, font=self.f_k, fill=c["muted"])
             vt = fit_text(str(v), self.f_v, (R - L) * 0.62)
             self.create_text(R, y + px(14), anchor="e", text=vt, font=self.f_v, fill=c["text"])
-            y += px(30)
+            y += px(26) if dense else px(30)
         if d.get("buttons"):
-            y += px(14)
+            y += px(8) if dense else px(14)
             x = L
             bh = px(38)
             for label, icon, cmd in d["buttons"]:
@@ -9041,24 +9046,31 @@ class ResultsPanel(tk.Frame):
         rp_footer() -> (note, count, (secondary label, enabled), (main label, enabled))
         rp_secondary(), rp_primary(), rp_tab(index); optional rp_menu(key, x, y)"""
 
-    def __init__(self, parent, app, src, title, tabs, placeholder="Search", search=True, cols=None):
+    def __init__(self, parent, app, src, title, tabs, placeholder="Search", search=True, cols=None,
+                 split=None, dense=False):
         """cols: the list as a table (wider, beside a narrower detail pane): [(title, key, width)]
         with the widths in px at 100 %, laid out from the right (the name gets the rest); each
-        row gives its values in row["cols"][key] (a str, or ("dots", n, word) for importance)."""
+        row gives its values in row["cols"][key] (a str, or ("dots", n, word) for importance).
+        split: (list, detail) widths in place of the usual share. dense: shorter rows (more of
+        them in view) and a smaller intro picture."""
         super().__init__(parent, highlightthickness=1, bd=0)
         self.app, self.src = app, src
         self.cols: "list[tuple[str, str, int]] | None" = cols
         px = app.px
         app._cards.append(self)
         self.query = ""
+        self.dense = dense
         self.rowconfigure(1, weight=1)
         # a table needs the room for its columns: it takes about two thirds, the intro the rest
-        self.columnconfigure(0, weight=7 if cols else 5, uniform="rp")
-        self.columnconfigure(2, weight=3 if cols else 7, uniform="rp")
+        wl, wd = split or ((7, 3) if cols else (5, 7))
+        self.columnconfigure(0, weight=wl, uniform="rp")
+        self.columnconfigure(2, weight=wd, uniform="rp")
         self.head = ResultsHeader(self, app, title, tabs, on_tab=self._tab,
                                   on_search=self._search if search else None, placeholder=placeholder)
         self.head.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(px(4), 0))
         self.list = ResultsList(self, self)
+        if dense:
+            self.list.GROUP_H, self.list.ROW_H = 42, 46
         self.list.grid(row=1, column=0, sticky="nsew")
         self.divider = tk.Frame(self, width=1, bd=0, highlightthickness=0)
         self.divider.grid(row=1, column=1, sticky="ns")
