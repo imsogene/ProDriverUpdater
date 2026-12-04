@@ -22,6 +22,7 @@ import traceback
 import faulthandler
 import json
 import math
+import random
 import glob
 import bisect
 import ctypes
@@ -280,6 +281,8 @@ def install_update(new_exe, wait_pid=None):
     except OSError as e:
         raise UpdateError("fail", f"Couldn't start the installer ({e}).")
 HEAD = "Segoe UI"       # headings, menu, buttons -> Inter when available
+MONO = "Consolas"       # design three's tab bar -> JetBrains Mono when available
+SERIF = "Georgia"       # design three's quiet lines -> Source Serif 4 when available
 
 
 def load_embedded_fonts():
@@ -308,13 +311,17 @@ def load_embedded_fonts():
 
 def setup_fonts(root):
     """Pick Inter if Tk can see it, otherwise keep Segoe UI."""
-    global FONT, HEAD
+    global FONT, HEAD, MONO, SERIF
     try:
         have = {f.lower() for f in tkfont.families(root)}
     except Exception:
         have = set()
     if "inter" in have:
         FONT = HEAD = "Inter"
+    if "jetbrains mono" in have:
+        MONO = "JetBrains Mono"
+    if "source serif 4" in have:
+        SERIF = "Source Serif 4"
 
 
 # Dark card-dashboard look (mockups/app-redesign.html): a near-black page, cards a shade
@@ -10291,6 +10298,46 @@ class ResultsFooter(tk.Canvas):
         self.create_text(px(22), cy, anchor="w", text=note, font=self.f_note, fill=c["muted"])
 
 
+_PLANET_PHOTOS = {}             # (name, size) -> tk.PhotoImage with real see-through edges
+
+
+def planet_photo(master, name, size):
+    """Planet `name` (PLANET_ART) as a Tk picture `size` px square, with its alpha kept, so
+    it can be moved over anything (stars, rings) at no drawing cost. Made once per size:
+    scaled by GDI+ (bicubic), then written as a PNG Tk can read. None if it can't be made."""
+    size = max(8, int(size))
+    key = (name, size)
+    if key in _PLANET_PHOTOS:
+        return _PLANET_PHOTOS[key]
+    photo = None
+    try:
+        gp = _Gdip.api()
+        levels = AAPainter.sprite_bitmap(gp, ("planet_" + name, "art"))
+        if levels:
+            src = next((lv for lv in reversed(levels) if lv[2] >= size), levels[0])
+            buf = (ctypes.c_ubyte * (size * size * 4))()
+            bmp, g = ctypes.c_void_p(), ctypes.c_void_p()
+            if gp.CreateBitmapFromScan0(size, size, size * 4, 0x000E200B, buf, ctypes.byref(bmp)) == 0:
+                gp.GetImageGraphicsContext(bmp, ctypes.byref(g))
+                gp.SetInterpolationMode(g, 7)
+                gp.SetPixelOffsetMode(g, 4)
+                gp.DrawImageRectRect(g, src[0], 0, 0, size, size, 0, 0, src[2], src[3], 2, None, None, None)
+                gp.DeleteGraphics(g)
+                gp.DisposeImage(bmp)
+                px = bytearray(buf)                      # premultiplied, red first: undo the premultiply
+                for i in range(3, len(px), 4):
+                    a = px[i]
+                    if 0 < a < 255:
+                        px[i - 3] = min(255, px[i - 3] * 255 // a)
+                        px[i - 2] = min(255, px[i - 2] * 255 // a)
+                        px[i - 1] = min(255, px[i - 1] * 255 // a)
+                photo = tk.PhotoImage(master=master, data=base64.b64encode(png_rgba_encode(size, size, px)))
+    except Exception:
+        photo = None
+    _PLANET_PHOTOS[key] = photo
+    return photo
+
+
 class ScanOrb(tk.Canvas):
     """A page's start screen and scan animation, laid over its results.
       idle:   a big glowing button that breathes, with dots orbiting it, and the scan's
@@ -10598,6 +10645,9 @@ class ScanOrb(tk.Canvas):
             return
         px, bg = self.px, c["bg"]
         self.configure(bg=bg)
+        if DESIGN_THREE:
+            self._draw_three(c, w, h)
+            return
         anim = windows_animations_on()
         r, cy, hint_y, chips_y, cols, chip_h, gap, btn_y = self._layout(w, h)
         cx = w / 2
@@ -10632,6 +10682,142 @@ class ScanOrb(tk.Canvas):
             self._chips(c, w, chips_y, cols, chip_h, gap)
         if self._info and not status:                    # (while it works, Abort Scan has this room)
             self._draw_info(c, w, *self._info)
+
+    # ---- design three: a planet, a big line under it and one white pill button ----------
+    PLANET: str = "ocean"          # this page's planet in PLANET_ART (planet_<name>)
+    HERO: str = "Ready when you are"   # the big line under the planet before a scan
+
+    def _layout_three(self, w, h):
+        px = self.px
+        n = max(1, len(self.steps()))
+        cols = min(n, 2) if w <= px(700) else (5 if n == 5 and w > px(1000) else (3 if n == 5 else min(n, 4)))
+        rows = math.ceil(n / cols)
+        chip_h, gap = px(42), px(10)
+        chips_h = rows * chip_h + (rows - 1) * gap
+        R = max(px(56), min(px(124), w * 0.12, (h - chips_h - px(212)) / 2.44))
+        reach = R * 1.22
+        total = 2 * reach + px(20) + px(40) + px(6) + px(40) + px(14) + px(46) + px(30) + chips_h
+        top = max(px(6), (h - total) / 2)
+        cy = top + reach
+        big_y = cy + reach + px(20) + px(40)          # the big line's baseline side (anchored below)
+        meta_y = big_y + px(6)                        # the small lines hang under it
+        cta_y = meta_y + px(40) + px(14)
+        return R, cy, big_y, meta_y, cta_y, cta_y + px(46) + px(30), cols, chip_h, gap
+
+    def _draw_three(self, c, w, h):
+        px, bg = self.px, c["bg"]
+        dark = self.app.theme == "dark"
+        anim = windows_animations_on()
+        now = time.perf_counter()
+        R, cy, big_y, meta_y, cta_y, chips_y, cols, chip_h, gap = self._layout_three(w, h)
+        cx = w / 2
+        busy = self.mode in ("scan", "finish")
+        t = self.t if anim else 0.0
+        # ---- the sky: faint stars twinkling (dark theme), placed once per size --------------
+        if dark:
+            if getattr(self, "_stars_for", None) != (w, h, R):
+                rnd = random.Random(self.PLANET)
+                stars = []
+                for _ in range(400):
+                    sx, sy = rnd.uniform(px(20), w - px(20)), rnd.uniform(px(10), cy + R * 1.9)
+                    if (sx - cx) ** 2 + (sy - cy) ** 2 < (R * 1.75) ** 2:
+                        continue
+                    stars.append((sx, sy, rnd.uniform(0.6, 1.6), rnd.uniform(0, 6.3), rnd.uniform(0.4, 1.3)))
+                    if len(stars) >= 46:
+                        break
+                self._stars, self._stars_for = stars, (w, h, R)
+            for sx, sy, sz, ph, sp in self._stars:
+                tw = 0.5 + 0.5 * math.sin(t * sp * 1.6 + ph)
+                k = (0.10 + 0.30 * tw) * (1 + 0.6 * self.hov)
+                d = px(sz)
+                self.create_oval(sx - d, sy - d, sx + d, sy + d, fill=blend(bg, "#dfe8ff", min(1.0, k)), outline="")
+        # ---- the planet: drifts gently up and down ---------------------------------------
+        bob = math.sin(t * 2 * math.pi / 7.0) * px(5)
+        pc = cy + bob
+        size = int(2 * R / 0.84)
+        photo = planet_photo(self, self.PLANET, size)
+        # the moon's orbit: a tilted ellipse round the planet, behind it on the far half
+        speed = 1.0 + 2.2 * self.hov + (1.5 if busy else 0.0)
+        self.orbit = getattr(self, "orbit", 0.0) + (speed * (now - getattr(self, "_orbit_t", now)) if anim else 0.0)
+        self._orbit_t = now
+        ang = self.orbit * 2 * math.pi / 16.0 + 0.9
+        mx, my = cx + R * 1.62 * math.cos(ang), pc + R * 0.38 * math.sin(ang) - R * 0.22 * math.cos(ang)
+        front = math.sin(ang) > 0
+        moon_name = "rock" if self.PLANET == "moon" else "moon"
+        moon = planet_photo(self, moon_name, max(12, int(size * 0.22)))
+        with AALayer(self, self._aa_orb, bg) as p:
+            if busy:                                    # the scan's progress: a ring round it
+                Rr, wd = R * 1.14, max(2.0, px(3))
+                p.arc(cx - Rr, pc - Rr, cx + Rr, pc + Rr, 0, 359.99, blend(bg, c["text"], 0.12), wd)
+                ext = 359.99 * self.disp
+                if ext > 0.5:
+                    p.arc(cx - Rr, pc - Rr, cx + Rr, pc + Rr, 90, -ext, c["text"], wd)
+                    a = math.radians(90 - ext)
+                    hx, hy, hd = cx + Rr * math.cos(a), pc - Rr * math.sin(a), wd * 1.3
+                    p.oval(hx - hd, hy - hd, hx + hd, hy + hd, fill=c["text"])
+            elif photo is None:                         # (no picture: the painted sprite instead)
+                p.sprite(("planet_" + self.PLANET, "art"), cx - size / 2, pc - size / 2, size)
+        if moon is not None and not front:
+            self.create_image(mx, my, image=moon)
+        if photo is not None:
+            self.create_image(cx, pc, image=photo)
+        if moon is not None and front:
+            self.create_image(mx, my, image=moon)
+        self._circle = (cx, pc, R)
+        f_big = self._font("d3big", px(30))
+        f_meta = self._font("d3meta", px(13), bold=False)
+        rev, steps = self._revealed(), self.steps()
+        cta = None
+        if self.mode == "idle":
+            big = self.HERO
+            if self.busy_here():
+                meta = "Stopping the scan..."
+            elif self.app.busy and not self._can_scan():
+                meta = "Another task is running. You can scan when it finishes."
+            elif self.note:
+                meta = f"{self.note}."
+            else:
+                meta = self.idle_hint()
+            cta = ("solid", self.START_LABEL, self._can_scan())
+        elif self.mode == "scan":
+            big = f"{int(self.disp * 100)}%"
+            meta = (steps[rev][1] if rev < len(steps) else "Finishing up") + \
+                (f"  ·  {self.note}" if self.note else "")
+            cta = ("outline", "Stop scan", True)
+        else:
+            total, failed = self.final or (0, False)
+            b, small = self.finish_lines(total, failed)
+            s = _ease_out_back(min(1.0, (now - self.fin_t) / 0.45)) if anim else 1.0
+            big = f"{b} {small}".strip()
+            f_big = self._font("d3fin", max(8, px(30) * s))
+            meta = self.finish_hint(total, failed)
+        self.create_text(cx, big_y, text=big, font=f_big, fill=c["text"], anchor="s")
+        self.create_text(cx, meta_y, text=meta, font=f_meta, fill=c["muted"], justify="center", anchor="n",
+                         width=min(w - px(80), px(560)))
+        self._abort = self._cta = None
+        if cta:
+            kind, label, ok = cta
+            f_cta = self._font("d3cta", px(15))
+            bw, bh = max(px(220), f_cta.measure(label) + px(80)), px(46)
+            x0, y0 = cx - bw / 2, cta_y
+            hv = pill_hover(self, "cta", self.abort_hover, self._draw)
+            g = px(3) * hv
+            with AALayer(self, self._aa_abort, bg) as p:
+                if kind == "solid":
+                    fill = ("#ffffff" if dark else "#1c1b22") if ok else blend(bg, c["text"], 0.25)
+                    if ok and hv > 0:                   # pointed at: a soft halo round it
+                        p.line((x0 + bh / 2 - g, y0 + bh / 2, x0 + bw - bh / 2 + g, y0 + bh / 2),
+                               blend(bg, fill, 0.18 * hv), bh + 2 * g + px(10))
+                    p.line((x0 + bh / 2 - g, y0 + bh / 2, x0 + bw - bh / 2 + g, y0 + bh / 2), fill, bh + 2 * g)
+                    ink = ("#141414" if dark else "#ffffff") if ok else blend(bg, c["text"], 0.55)
+                else:
+                    ink = draw_hollow_pill(p, x0, y0, x0 + bw, y0 + bh, c, bg, hover=hv, tint=c["bad"])
+            self.create_text(cx, y0 + bh / 2, text=label, font=f_cta, fill=ink)
+            self._cta = (x0, y0, x0 + bw, y0 + bh)
+            if self.mode == "scan":
+                self._abort = self._cta
+        with AALayer(self, self._aa_chips, bg):
+            self._chips(c, w, chips_y, cols, chip_h, gap)
 
     def _draw_info(self, c, w, y0, hh):
         """What a scan does: a headline and three short notes on the left, a picture on the right."""
@@ -10830,6 +11016,9 @@ class ScanOrb(tk.Canvas):
     # ---- input ------------------------------------------------------------------------
     def _in_orb(self, x, y):
         cx, cy, rr = self._circle
+        b = getattr(self, "_cta", None) if self.mode == "idle" else None
+        if b is not None and b[0] <= x <= b[2] and b[1] <= y <= b[3]:
+            return True
         return rr > 0 and (x - cx) ** 2 + (y - cy) ** 2 <= rr * rr
 
     def _set_hover(self, on):
@@ -10844,6 +11033,9 @@ class ScanOrb(tk.Canvas):
     def _on_motion(self, e):
         on = self._in_orb(e.x, e.y)
         over_abort = self._in_abort(e.x, e.y)
+        if DESIGN_THREE:                       # the white button lights up under the pointer
+            b = getattr(self, "_cta", None)
+            over_abort = b is not None and b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]
         chip = self.mode == "idle" and self.page_enabled() and any(
             x0 <= e.x <= x1 and y0 <= e.y <= y1 for x0, y0, x1, y1, _t in self._hits)
         self.configure(cursor="hand2" if (on and self._can_scan()) or chip or over_abort else "")
@@ -18565,7 +18757,7 @@ class WelcomePage(tk.Canvas):
             try:
                 gp = _Gdip.api()
                 cls._art_ok = all(AAPainter.sprite_bitmap(gp, (icon, part)) is not None
-                                  for table in ART_TABLES
+                                  for table in ART_TABLES if table is not PLANET_ART
                                   for icon, parts in table.items() for part in parts)
             except Exception:
                 cls._art_ok = False
@@ -18978,6 +19170,328 @@ class WelcomePage(tk.Canvas):
                                  font=self._font(f"g{i}", W0 * 0.042, True), fill=blend(body_b, "#ffffff", gv))
 
 
+# ---- design three: Mole-style top tabs, a colour per section, planets ------------------------
+# The sidebar is hidden: a pill tab bar across the top picks one of five sections, a row of
+# segments under it picks the page inside a section that has several, and each section
+# tints the whole window its own colour. The logo chip opens Welcome, the gear Settings.
+DESIGN_THREE = True
+SECTIONS = (    # section, its pages (the page notebook's tab names) in segment order
+    ("Clean", ("Cleanup",)),
+    ("Apps", ("Uninstaller", "Programs", "Python", ".NET", "VC++")),
+    ("Drivers", ("Drivers",)),
+    ("Optimize", ("Startup Apps", "Shutdown Scheduler")),
+    ("Status", ("Dashboard", "Monitor")),
+)
+SECTION_OF = {page: name for name, pages in SECTIONS for page in pages}
+SUB_LABELS = {"Uninstaller": "Uninstall", "Startup Apps": "Startup", "Shutdown Scheduler": "Shutdown"}
+SECTION_TINTS = {   # section (None: Welcome, Settings): (dark, light) page colour
+    "Clean": ("#1b2338", "#e8edf7"), "Apps": ("#2a1b1b", "#f6ecea"), "Drivers": ("#112a2c", "#e4f1f1"),
+    "Optimize": ("#222121", "#efeeec"), "Status": ("#2b2619", "#f4efe1"), None: ("#16151b", "#f3f2f7"),
+}
+
+
+def section_palette(theme, section):
+    """The theme's colours, re-tinted for a section: the page, cards and lines all take the
+    section's hue (cards a few shades lighter in the dark theme, white in the light one)."""
+    c = dict(PALETTES[theme])
+    dark = theme == "dark"
+    t = SECTION_TINTS.get(section, SECTION_TINTS[None])[0 if dark else 1]
+    if dark:
+        up = lambda k: blend(t, "#ffffff", k)          # noqa: E731
+        c.update(bg=t, surface=up(0.045), surface2=up(0.085), border=up(0.11), stripe=up(0.02),
+                 select=up(0.12), checked=blend(up(0.06), c["accent"], 0.22), muted=up(0.58),
+                 text="#f3f1ec")
+    else:
+        down = lambda k: blend(t, "#000000", k)        # noqa: E731
+        c.update(bg=t, surface="#ffffff", surface2=down(0.04), border=down(0.09),
+                 stripe=blend(t, "#ffffff", 0.5), select=blend("#ffffff", c["accent"], 0.12),
+                 checked=blend("#ffffff", c["accent"], 0.10), muted=blend(down(0.55), "#000000", 0.05))
+    c.update(sidebar=t, side=t, side2=t)
+    return c
+
+
+def draw_chip_glyph(cv, cx, cy, s, col, width):
+    """The app's mark in the tab bar: a chip (a rounded square with pins)."""
+    h = s * 0.30
+    round_rect(cv, cx - h, cy - h, cx + h, cy + h, s * 0.08, fill="", outline=col, width=width)
+    cv.create_oval(cx - s * 0.10, cy - s * 0.10, cx + s * 0.10, cy + s * 0.10, fill="", outline=col, width=width)
+    for k in (-1, 0, 1):
+        o = k * s * 0.15
+        for x0, y0, x1, y1 in ((cx + o, cy - h, cx + o, cy - s * 0.46), (cx + o, cy + h, cx + o, cy + s * 0.46),
+                               (cx - h, cy + o, cx - s * 0.46, cy + o), (cx + h, cy + o, cx + s * 0.46, cy + o)):
+            cv.create_line(x0, y0, x1, y1, fill=col, width=width, capstyle="round")
+
+
+def draw_gear_glyph(cv, cx, cy, s, col, width):
+    """A gear outline: eight squared teeth round a ring, a hole in the middle."""
+    r_in, r_out, n = s * 0.31, s * 0.44, 8
+    pts = []
+    for k in range(n):
+        a = 2 * math.pi * k / n
+        for da, r in ((-0.30, r_in), (-0.20, r_out), (0.20, r_out), (0.30, r_in)):
+            pts += [cx + r * math.cos(a + da), cy + r * math.sin(a + da)]
+    cv.create_polygon(*pts, fill="", outline=col, width=width)
+    cv.create_oval(cx - s * 0.12, cy - s * 0.12, cx + s * 0.12, cy + s * 0.12, fill="", outline=col, width=width)
+
+
+class SectionBar(tk.Canvas):
+    """The pill tab bar across the top: the logo chip (Welcome), the five sections, and a
+    gear (Settings). The open one is a solid white pill with dark text. When the section
+    changes the pill glides across (its front edge leading, the back catching up, so it
+    stretches a little on the way) and the bar fades into the new section's colour."""
+
+    GLIDE_S = 0.42
+
+    def __init__(self, parent, app):
+        self.app, self.px = app, app.px
+        super().__init__(parent, height=app.px(62), highlightthickness=0, bd=0)
+        self.f_tab = tkfont.Font(root=self, family=MONO, size=10, weight="bold")
+        self.items, self.hover, self.c = [], None, None    # [(key, x0, y0, x1, y1)]
+        self.hov = {}                                        # key -> hover glow 0..1 (eased)
+        self._pill = None                                    # (x0, x1) as last drawn
+        self._glide = None                                   # (t0, (x0, x1) from, key to)
+        self._fade = None                                    # (t0, bg from, bg to)
+        self._shown_key, self._job = None, None
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+
+    def set_colors(self, c):
+        old = self.c["bg"] if self.c else None
+        self.c = c
+        if old and old != c["bg"] and windows_animations_on() and self.winfo_viewable():
+            self._fade = (time.perf_counter(), old, c["bg"])
+            self._kick()
+        else:
+            self.configure(bg=c["bg"])
+        self._draw()
+
+    def _kick(self):
+        if self._job is None:
+            self._job = self.after(16, self._tick)
+
+    def _tick(self):
+        self._job = None
+        now = time.perf_counter()
+        for k in list(self.hov):                          # hover glows ease in and out
+            want = 1.0 if k == self.hover else 0.0
+            self.hov[k] += (want - self.hov[k]) * 0.28
+            if abs(self.hov[k] - want) < 0.02:
+                self.hov[k] = want
+                if want == 0.0:
+                    del self.hov[k]
+        if self._glide and now - self._glide[0] >= self.GLIDE_S:
+            self._glide = None
+        if self._fade and now - self._fade[0] >= self.GLIDE_S:
+            self._fade = None
+            if self.app.frameless and self.c:
+                self.app.win_controls.set_colors(self.c)
+        self._draw()
+        if self._glide or self._fade or any(0 < v < 1 for v in self.hov.values()):
+            self._job = self.after(frame_delay(now, 16), self._tick)
+
+    def _hit(self, x, y):
+        for key, x0, y0, x1, y1 in self.items:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return key
+        return None
+
+    def _motion(self, e):
+        k = self._hit(e.x, e.y)
+        self.configure(cursor="hand2" if k else "")
+        self._set_hover(k)
+
+    def _set_hover(self, k):
+        if k != self.hover:
+            self.hover = k
+            if k is not None:
+                self.hov.setdefault(k, 0.0)
+            if windows_animations_on():
+                self._kick()
+            else:
+                self.hov = {k: 1.0} if k else {}
+                self._draw()
+
+    def _click(self, e):
+        k = self._hit(e.x, e.y)
+        if k is None:
+            return None                       # the window drag (bound after this) takes it
+        self.app.open_section(k)
+        return "break"
+
+    @staticmethod
+    def _ease(t):
+        return 1 - (1 - t) ** 3
+
+    @aa_drawn
+    def _draw(self):
+        self.delete("all")
+        c = self.c
+        w, h = self.winfo_width(), self.winfo_height()
+        if not c or w < 50:
+            return
+        px = self.px
+        now = time.perf_counter()
+        bg = c["bg"]
+        if self._fade:
+            bg = blend(self._fade[1], self._fade[2], self._ease(min(1.0, (now - self._fade[0]) / self.GLIDE_S)))
+        self.configure(bg=bg)
+        if self.app.frameless and self._fade:
+            self.app.win_controls.set_colors(dict(c, bg=bg))
+        dark = self.app.theme == "dark"
+        on = self.app.current_section()
+        names = [n for n, _p in SECTIONS]
+        pad, gap, ph = px(18), px(2), px(36)
+        ws = [self.f_tab.measure(n) + 2 * pad for n in names]
+        chip = px(36)
+        inner = chip + px(6) + sum(ws) + gap * (len(ws) - 1) + px(6) + chip
+        x0 = (w - inner - px(8)) / 2
+        cy = h / 2
+        y0, y1 = cy - (ph + px(8)) / 2, cy + (ph + px(8)) / 2
+        lift = "#ffffff" if dark else "#000000"
+        track = blend(bg, lift, 0.07 if dark else 0.05)
+        round_rect(self, x0, y0, x0 + inner + px(8), y1, (y1 - y0) / 2, fill=track,
+                   outline=blend(bg, lift, 0.10 if dark else 0.08))
+        # where every item sits
+        slots, x = [], x0 + px(4)
+        slots.append(("Welcome", x, x + chip, "disc"))
+        x += chip + px(6)
+        for n, tw in zip(names, ws):
+            slots.append((n, x, x + tw, "tab"))
+            x += tw + gap
+        x += px(6) - gap
+        slots.append(("Settings", x, x + chip, "disc"))
+        self.items = [(k, a, cy - ph / 2, b, cy + ph / 2) for k, a, b, _kind in slots]
+        # the white pill: glides from where it was to the open item
+        target = next(((a, b) for k, a, b, _kind in slots if k == on), None)
+        if on != self._shown_key and self._pill is not None and target and windows_animations_on():
+            self._glide = (now, self._pill, on)
+            self._kick()
+        self._shown_key = on
+        pill = target
+        if self._glide and target:
+            t = min(1.0, (now - self._glide[0]) / self.GLIDE_S)
+            (fa, fb), right = self._glide[1], target[0] > self._glide[1][0]
+            lead, tail = self._ease(min(1.0, t * 1.35)), self._ease(t)    # the front edge leads
+            ka, kb = (tail, lead) if right else (lead, tail)
+            pill = (fa + (target[0] - fa) * ka, fb + (target[1] - fb) * kb)
+        self._pill = pill
+        pill_on, ink_on = ("#ffffff", "#141414") if dark else ("#1c1b22", "#ffffff")
+        ink, ink_hi = blend(bg, c["text"], 0.70), c["text"]
+        for k, a, b, _kind in slots:                      # hover glow under the others
+            hv = self.hov.get(k, 0.0)
+            if hv > 0 and k != on:
+                round_rect(self, a, cy - ph / 2, b, cy + ph / 2, ph / 2,
+                           fill=blend(track, c["text"], 0.08 * hv), outline="")
+        if pill:
+            round_rect(self, pill[0], cy - ph / 2, pill[1], cy + ph / 2, ph / 2, fill=pill_on, outline="")
+        for k, a, b, kind in slots:
+            # under the pill (even partly, mid-glide) the label turns dark
+            cover = 0.0
+            if pill:
+                cover = max(0.0, min(b, pill[1]) - max(a, pill[0])) / max(1.0, b - a)
+            col = blend(blend(ink, ink_hi, self.hov.get(k, 0.0)), ink_on, cover)
+            if kind == "disc":
+                (draw_chip_glyph if k == "Welcome" else draw_gear_glyph)(
+                    self, (a + b) / 2, cy, chip * 0.62, col, max(1.0, px(1.5)))
+            else:
+                self.create_text((a + b) / 2, cy, text=k, font=self.f_tab, fill=col)
+
+
+class SubTabs(tk.Canvas):
+    """The segments under the tab bar for a section with several pages (Apps: Uninstall,
+    Programs, Python...). Hidden for a section with one page. The highlight glides."""
+
+    GLIDE_S = 0.32
+
+    def __init__(self, parent, app):
+        self.app, self.px = app, app.px
+        super().__init__(parent, height=app.px(40), highlightthickness=0, bd=0)
+        self.f = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
+        self.pages, self.on, self.items, self.hover, self.c = (), None, [], None, None
+        self._hl, self._glide, self._job = None, None, None
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+
+    def show(self, pages, on):
+        same = tuple(pages) == self.pages
+        self.pages, prev, self.on = tuple(pages), self.on, on
+        if same and prev != on and self._hl and windows_animations_on():
+            self._glide = (time.perf_counter(), self._hl)
+            if self._job is None:
+                self._job = self.after(16, self._tick)
+        elif not same:
+            self._hl = None
+        self._draw()
+
+    def _tick(self):
+        self._job = None
+        self._draw()
+        if self._glide and time.perf_counter() - self._glide[0] < self.GLIDE_S:
+            self._job = self.after(16, self._tick)
+        else:
+            self._glide = None
+            self._draw()
+
+    def set_colors(self, c):
+        self.c = c
+        self.configure(bg=c["bg"])
+        self._draw()
+
+    def _motion(self, e):
+        k = next((p for p, x0, x1 in self.items if x0 <= e.x <= x1), None)
+        self.configure(cursor="hand2" if k else "")
+        self._set_hover(k)
+
+    def _set_hover(self, k):
+        if k != self.hover:
+            self.hover = k
+            self._draw()
+
+    def _click(self, e):
+        k = next((p for p, x0, x1 in self.items if x0 <= e.x <= x1), None)
+        if k:
+            self.app.open_page_named(k)
+
+    @aa_drawn
+    def _draw(self):
+        self.delete("all")
+        c = self.c
+        if not c or not self.pages:
+            return
+        px, bg = self.px, c["bg"]
+        h = self.winfo_height()
+        cy, ph, pad = h / 2, px(32), px(14)
+        x, slots = 0, []
+        for p in self.pages:
+            label = SUB_LABELS.get(p) or p
+            tw = self.f.measure(label) + 2 * pad
+            slots.append((p, label, x, x + tw))
+            x += tw + px(4)
+        self.items = [(p, a, b) for p, _l, a, b in slots]
+        target = next(((a, b) for p, _l, a, b in slots if p == self.on), None)
+        hl = target
+        if self._glide and target:
+            t = min(1.0, (time.perf_counter() - self._glide[0]) / self.GLIDE_S)
+            e = 1 - (1 - t) ** 3
+            fa, fb = self._glide[1]
+            hl = (fa + (target[0] - fa) * e, fb + (target[1] - fb) * e)
+        self._hl = hl
+        for p, _l, a, b in slots:
+            if p == self.hover and p != self.on:
+                round_rect(self, a, cy - ph / 2, b, cy + ph / 2, px(9), fill=blend(bg, c["text"], 0.06), outline="")
+        if hl:
+            round_rect(self, hl[0], cy - ph / 2, hl[1], cy + ph / 2, px(9), fill=blend(bg, c["text"], 0.12), outline="")
+        for p, label, a, b in slots:
+            cover = max(0.0, min(b, hl[1]) - max(a, hl[0])) / max(1.0, b - a) if hl else 0.0
+            dim = blend(bg, c["text"], 0.68)
+            self.create_text((a + b) / 2, cy, text=label, font=self.f,
+                             fill=blend(c["text"] if p == self.hover else dim, c["text"], cover))
+
+
 class GlassCatcher:
     """Frosted-glass helper. In glass mode every background-coloured pixel is see-through,
     and Windows also lets the mouse fall *through* those pixels to whatever is behind the
@@ -19316,7 +19830,8 @@ class App(tk.Tk):
         # everything in the sidebar lives in that panel.
         side = ttk.Frame(shell, style="SideOuter.TFrame", width=px(252))
         self.side = side
-        side.pack(side="left", fill="y")
+        if not DESIGN_THREE:                           # (design three: the top tab bar instead)
+            side.pack(side="left", fill="y")
         side.pack_propagate(False)
         side.bind("<Configure>", lambda e: self._fit_tagline() if hasattr(self, "tagline") else None, add="+")
         m = px(self.SIDE_MARGIN)
@@ -19325,7 +19840,8 @@ class App(tk.Tk):
         self.side_panel = panel
         self._shell = shell
         self._divider = ttk.Frame(shell, style="App.TFrame", width=1)    # invisible spacer, kept as a layout anchor
-        self._divider.pack(side="left", fill="y")
+        if not DESIGN_THREE:
+            self._divider.pack(side="left", fill="y")
         self._rail = ttk.Frame(shell, style="SideOuter.TFrame", width=px(72))   # holds the rail's space while the sidebar floats
         self._edge = ttk.Frame(panel, style="Divider.TFrame")
         if not self.SIDE_RADIUS:                       # flush panel: a hairline divides it from the page
@@ -19356,11 +19872,20 @@ class App(tk.Tk):
         # (The Administrator status is shown in Settings > About, not in the sidebar.)
 
         # ---- main area ----
-        main = ttk.Frame(shell, style="App.TFrame", padding=(px(26), px(22), px(26), px(12)))
+        main = ttk.Frame(shell, style="App.TFrame",
+                         padding=(px(26), px(4) if DESIGN_THREE else px(22), px(26), px(12)))
         # Placed (not packed) right of the sidebar, so the sidebar slide can *move* the page
         # instead of resizing it every frame (a full relayout of the page, 15-40 ms a frame).
         self._main = main
-        main.place(x=px(252) + 1, y=0, relheight=1, relwidth=1, width=-(px(252) + 1))
+        self.section, self._section_last = None, {}
+        if DESIGN_THREE:                    # the tab bar on top, the page under it, full width
+            self.section_bar = SectionBar(shell, self)
+            bar_h = self.section_bar.winfo_reqheight()
+            self.section_bar.place(x=0, y=0, relwidth=1, height=bar_h)
+            main.place(x=0, y=bar_h, relheight=1, height=-bar_h, relwidth=1)
+            self.sub_tabs = SubTabs(main, self)
+        else:
+            main.place(x=px(252) + 1, y=0, relheight=1, relwidth=1, width=-(px(252) + 1))
         title_row = ttk.Frame(main, style="App.TFrame")
         self.title_row = title_row
         self.title_icon = IconCanvas(title_row, px)     # (kept for its pictures; not shown in the header)
@@ -19615,13 +20140,17 @@ class App(tk.Tk):
         self.log_box.pack(side="left", fill="both", expand=True)
 
         self.apply_theme(self.theme)
-        if self.settings.get("sidebar_compact"):
+        if self.settings.get("sidebar_compact") and not DESIGN_THREE:
             self.set_sidebar(True, animate=False)
         self.after(300, self._hover_tick)
         self.after(3000, self._prewarm_other_theme)  # so the first theme switch is instant too
         self.after(4500, self._prepare_dim_logos)    # greyed sidebar logo, ready before it is needed
+        if DESIGN_THREE:                             # the planets, decoded before a page needs one
+            self.after(5500, self._prewarm_planets)
         self._drag_widgets = (self.side, side, brand, self.logo_lbl, self.tagline, main, title_row,
                               self.title_icon, self.page_title, self.page_sub)
+        if DESIGN_THREE:
+            self._drag_widgets += (self.section_bar, self.sub_tabs)
         if sys.platform == "win32":
             self.after(60, self.go_borderless)
         self._place_log()
@@ -19841,6 +20370,12 @@ class App(tk.Tk):
             return None
         if old == new or not fade.cover(self._main, keep_clear=self.side, pin=self.win_controls):
             return None
+        if DESIGN_THREE:                                  # left to right along the tab bar
+            order = ["Welcome"] + [p for _n, ps in SECTIONS for p in ps] + ["Settings"]
+            try:
+                old, new = (order.index(self.top_nb.tab(t, "text")) for t in (cur, tab_id))
+            except (ValueError, tk.TclError):
+                pass
         seen = self._nav_changes
 
         return lambda: fade.slide(1 if new > old else -1, self.PAGE_PUSH_S,
@@ -19865,6 +20400,8 @@ class App(tk.Tk):
         self._update_title_icon()
         self._show_page_progress()
         self._place_log()                       # does nothing until the log is built
+        if DESIGN_THREE:
+            self._section_follow(title)
         sub = {"Drivers": "Scan, review and update drivers. You choose what gets installed.",
                "Cleanup": "Free up disk space: clean temp files and caches now, or scan deeper for clutter.",
                "Uninstaller": "Remove programs you no longer need.",
@@ -19878,7 +20415,7 @@ class App(tk.Tk):
                "Dashboard": "Here's how your PC is doing.",
                "Settings": "Appearance, PC alerts and app updates."
                }.get(title, "")
-        if title in ("Dashboard", "Welcome"):   # their own headings carry the greeting instead
+        if DESIGN_THREE or title in ("Dashboard", "Welcome"):   # (design three: no page titles)
             self.title_row.pack_forget()
             self.page_sub.pack_forget()
         else:                                   # the grey line first, the bold title under it
@@ -19897,6 +20434,65 @@ class App(tk.Tk):
                 welcome.on_show()
             elif welcome.shown:
                 welcome.on_hide()
+
+    # ---- design three: sections ------------------------------------------------------------
+    def current_section(self):
+        """The open section, or "Welcome" / "Settings" for those two pages."""
+        try:
+            title = self.top_nb.tab(self.top_nb.select(), "text")
+        except tk.TclError:
+            return None
+        return SECTION_OF.get(title, title)
+
+    def page_widget(self, title):
+        for t in self.top_nb.tabs():
+            if self.top_nb.tab(t, "text") == title:
+                return self.nametowidget(t)
+        return None
+
+    def open_page_named(self, title):
+        w = self.page_widget(title)
+        if w is not None and str(w) != self.top_nb.select():
+            self.top_nb.select(w)
+
+    def _prewarm_planets(self, names=None):
+        """Decode one planet picture per idle moment (each takes ~0.1 s the first time)."""
+        names = list(PLANET_ART) if names is None else names
+        if not names:
+            return
+        try:
+            AAPainter.sprite_bitmap(_Gdip.api(), (names[0], "art"))
+        except Exception:
+            pass
+        self.after(400, lambda: self._prewarm_planets(names[1:]))
+
+    def open_section(self, key):
+        """A tab bar click: a section opens on the page last used in it."""
+        pages = dict(SECTIONS).get(key)
+        if pages is None:                          # Welcome or Settings
+            self.open_page_named(key)
+            return
+        self.open_page_named(self._section_last.get(key, pages[0]))
+
+    def _section_follow(self, title):
+        """After a page switch: the tab bar, the segments and (for a new section) the colours."""
+        sec = SECTION_OF.get(title)
+        if sec:
+            self._section_last[sec] = title
+        pages = dict(SECTIONS).get(sec or "", ())
+        sub = self.sub_tabs
+        if len(pages) > 1:
+            sub.show(pages, title)
+            if not sub.winfo_manager():
+                sub.pack(anchor="w", fill="x", pady=(0, self.px(10)), before=self.top_nb)
+        elif sub.winfo_manager():
+            sub.pack_forget()
+        if sec != self.section:
+            self.section = sec
+            if getattr(self, "c", None):
+                self.apply_theme(self.theme)       # the whole window takes the section's tint
+        elif getattr(self, "c", None):
+            self.section_bar._draw()
 
     # ---- sidebar greyed out while a Welcome card is chosen ------------------------------
     SIDE_DIM_TO = {"dark": "#15141b", "light": "#dedbe8"}
@@ -20024,6 +20620,11 @@ class App(tk.Tk):
     def _place_drag_strips(self):
         """Strip 1: the very top edge. Strip 2: the empty space right of the page title."""
         if not self._drag_strips:
+            return
+        if DESIGN_THREE:                         # the tab bar's empty space drags the window
+            for st in self._drag_strips:
+                st.place_forget()
+            tk.Misc.lift(self.win_controls)
             return
         px = self.px
         W = self._shell.winfo_width()
@@ -20406,6 +21007,8 @@ class App(tk.Tk):
 
     def set_sidebar(self, compact, animate=True):
         """Pin the sidebar: icons-only rail (compact=True) or the full sidebar."""
+        if DESIGN_THREE:
+            return
         if self._hover_open:
             self._end_overlay(keep_expanded=not compact)
             if not compact:
@@ -20445,7 +21048,7 @@ class App(tk.Tk):
         it reacts at once), otherwise every 40 ms. Times are measured, not counted in ticks."""
         now = time.perf_counter()
         try:
-            inside = self._pointer_in_sidebar()
+            inside = False if DESIGN_THREE else self._pointer_in_sidebar()
             if getattr(self, "_hover_blocked", False) and not inside:
                 self._hover_blocked = False         # pointer left after a menu-button collapse
             if self.sidebar_compact and not self._hover_open:
@@ -20699,7 +21302,7 @@ class App(tk.Tk):
 
     def apply_theme(self, name):
         self.theme = name
-        c = self.c = dict(PALETTES[name])
+        c = self.c = section_palette(name, self.section) if DESIGN_THREE else dict(PALETTES[name])
         c["sidebar"] = c["side"]                # the purple sidebar panel (SideOuter = its margin)
         c["sidebar2"] = c["side2"]              # ...fading to neon pink at its bottom
         c["side_hi"] = c["side_hi"]             # the open page's name (dimmed by _paint_sidebar)
@@ -20817,6 +21420,9 @@ class App(tk.Tk):
         self.side_who.set_colors(c)
         self.hamburger.set_colors(c)
         self.win_controls.set_colors(c)
+        if DESIGN_THREE:
+            self.section_bar.set_colors(c)
+            self.sub_tabs.set_colors(c)
         self._tint_drag_strips()
 
         # Tables
@@ -21719,10 +22325,15 @@ class App(tk.Tk):
 # Embedded artwork (logos, icons, the Inter font, the KIE pictures): data only, in pdu_art.py
 from pdu_art import (  # noqa: E402
     LOGO_PNG, APP_ICON_PNG, EMBLEM_PNG, FONT_DATA, WELCOME_ART, UNINSTALL_ART, UPDATERS_ART,
-    CLEANUP_ART, INTRO_ART, ORB_ART)
+    CLEANUP_ART, INTRO_ART, ORB_ART, PLANET_ART)
 
 DriverScanOrb.INFO_KEY, CleanerScanOrb.INFO_KEY, StartupScanOrb.INFO_KEY = "drivers", "cleanup", "startup"
-ART_TABLES = (WELCOME_ART, UNINSTALL_ART, UPDATERS_ART, CLEANUP_ART, INTRO_ART, ORB_ART)
+# design three: each scan screen's planet and its line before a scan
+for _orb, _planet, _hero in ((CleanerScanOrb, "ocean", "Make some room"), (DriverScanOrb, "ice", "Check your drivers"),
+                             (UninstallScanOrb, "rust", "Your programs"), (PackageScanOrb, "rock", "Keep it up to date"),
+                             (StartupScanOrb, "moon", "A quicker start")):
+    _orb.PLANET, _orb.HERO = _planet, _hero
+ART_TABLES = (WELCOME_ART, UNINSTALL_ART, UPDATERS_ART, CLEANUP_ART, INTRO_ART, ORB_ART, PLANET_ART)
 RUNTIME_SPRITES = {}            # icon -> base64 PNG made while running (e.g. an installed browser's icon)
 
 

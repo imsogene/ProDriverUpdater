@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Design three (GPU test)</title>
+<style>
+/* Fonts: the app's own, loaded from the embedded copies app.py writes next to this page. */
+@font-face { font-family: "Inter"; src: url("fonts/Inter-Regular.ttf"); font-weight: 400; }
+@font-face { font-family: "Inter"; src: url("fonts/Inter-Bold.ttf"); font-weight: 700; }
+@font-face { font-family: "JetBrains Mono"; src: url("fonts/JetBrainsMono-Bold.ttf"); font-weight: 700; }
+@font-face { font-family: "Source Serif 4"; src: url("fonts/SourceSerif4-Regular.ttf"); font-weight: 400; }
+
+:root {
+  --bg: #1b2338; --ink: #f3f1ec; --mute: #a9a6a0; --track: #ffffff12; --line: #ffffff1c;
+  --ease: cubic-bezier(.2, .8, .2, 1);           /* quick out, soft landing */
+  --spring: cubic-bezier(.34, 1.36, .64, 1);     /* a little overshoot */
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 15px/1.5 Inter, "Segoe UI", sans-serif;
+  transition: background-color .7s var(--ease);
+  user-select: none;
+}
+/* ---- tab bar -------------------------------------------------------------- */
+.bar { position: relative; z-index: 5; display: flex; justify-content: center; padding-top: 14px; }
+.tabs {
+  position: relative; display: flex; align-items: center; gap: 2px; padding: 4px;
+  border-radius: 999px; background: var(--track); border: 1px solid var(--line);
+  backdrop-filter: blur(12px);
+}
+.tabs button {
+  position: relative; z-index: 1; border: 0; background: none; cursor: pointer;
+  font: 700 13.5px "JetBrains Mono", Consolas, monospace; color: #ffffffb0;
+  height: 36px; padding: 0 18px; border-radius: 999px;
+  transition: color .35s var(--ease), background-color .25s;
+}
+.tabs button:hover { color: #fff; background: #ffffff10; }
+.tabs button.on { color: #141414; background: none; }
+.tabs .chip { width: 36px; padding: 0; display: grid; place-items: center; }
+.pill {
+  position: absolute; z-index: 0; top: 4px; height: 36px; border-radius: 999px; background: #fff;
+  box-shadow: 0 4px 18px #0005;
+  transition: left .5s var(--spring), width .5s var(--spring);
+}
+.fps { position: fixed; right: 14px; top: 16px; font: 600 12px "JetBrains Mono", monospace; color: #ffffff80;
+       background: #0003; padding: 4px 8px; border-radius: 8px; z-index: 6; }
+
+/* ---- pages ------------------------------------------------------------------ */
+main { position: absolute; inset: 66px 0 0 0; }
+.page {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+  opacity: 0; pointer-events: none; transform: translateX(40px); filter: blur(6px);
+  transition: opacity .45s var(--ease), transform .55s var(--ease), filter .45s var(--ease);
+}
+.page.on { opacity: 1; pointer-events: auto; transform: none; filter: none; }
+.page.left { transform: translateX(-40px); }
+.hero { margin-top: min(46vh, 440px); display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; }
+.big { font-size: 34px; font-weight: 700; margin: 0; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.meta { color: var(--mute); margin: 0; font-size: 14px; max-width: 560px; }
+.meta a { color: #8fb4ff; font-weight: 700; cursor: pointer; text-decoration: none; }
+.poem { font: 17px/1.55 "Source Serif 4", Georgia, serif; color: #e6e1d8; margin: 0; letter-spacing: .01em; }
+.cta {
+  margin-top: 18px; width: 250px; height: 48px; border-radius: 999px; border: 0; cursor: pointer;
+  background: #fff; color: #141414; font: 700 15.5px Inter, sans-serif;
+  box-shadow: 0 10px 30px #0006; transition: transform .25s var(--spring), box-shadow .25s;
+}
+.cta:hover { transform: scale(1.04); box-shadow: 0 14px 40px #0008, 0 0 0 6px #ffffff14; }
+.cta:active { transform: scale(.97); }
+.cta.busy { background: transparent; color: #fff; box-shadow: inset 0 0 0 1.5px #ff8a8a; }
+
+/* ---- status cards ------------------------------------------------------------- */
+.grid { margin-top: min(36vh, 300px); width: min(1100px, 92vw); display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.card {
+  background: #ffffff0d; border: 1px solid #ffffff14; border-radius: 18px; padding: 16px 18px; min-height: 150px;
+  display: flex; flex-direction: column; gap: 6px;
+  opacity: 0; transform: translateY(14px);
+}
+.page.on .card { animation: rise .6s var(--ease) forwards; }
+.page.on .card:nth-child(2) { animation-delay: .06s; } .page.on .card:nth-child(3) { animation-delay: .12s; }
+.page.on .card:nth-child(4) { animation-delay: .18s; } .page.on .card:nth-child(5) { animation-delay: .24s; }
+@keyframes rise { to { opacity: 1; transform: none; } }
+.card h3 { margin: 0; font: 700 12px Inter; letter-spacing: .07em; color: #e9e4da; }
+.card .num { font-size: 32px; font-weight: 700; }
+.card .num small { font-size: 14px; color: var(--mute); font-weight: 400; margin-left: 4px; }
+.card.w2 { grid-column: span 2; }
+.drv { display: grid; grid-template-columns: 28px minmax(0, 1fr) 90px; gap: 10px; align-items: center;
+       font: 12.5px "JetBrains Mono", monospace; color: #ddd; }
+.track { height: 6px; border-radius: 4px; background: #ffffff14; overflow: hidden; }
+.track i { display: block; height: 100%; width: 0; border-radius: 4px; background: linear-gradient(90deg, #f4c76a, #ffdf9b);
+           transition: width 1.1s var(--ease); }
+
+/* the GPU sky + planet: one canvas behind everything */
+#sky { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 0; }
+.bar, main { z-index: 2; }
+.ring { position: fixed; z-index: 1; pointer-events: none; opacity: 0; transition: opacity .4s; }
+.ring.on { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+</head>
+<body>
+<canvas id="sky"></canvas>
+<svg class="ring" id="ring"><circle id="ringTrack" fill="none" stroke="#ffffff22" stroke-width="3"/>
+  <circle id="ringArc" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>
+<div class="fps" id="fps">-- fps</div>
+
+<div class="bar"><nav class="tabs" id="tabs" role="tablist">
+  <span class="pill" id="pill"></span>
+  <button class="chip" data-k="home" title="Welcome"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/><circle cx="12" cy="12" r="2.4"/><path d="M9 3v3M12 3v3M15 3v3M9 18v3M12 18v3M15 18v3M3 9h3M3 12h3M3 15h3M18 9h3M18 12h3M18 15h3"/></svg></button>
+  <button data-k="clean">Clean</button>
+  <button data-k="apps">Apps</button>
+  <button data-k="drivers">Drivers</button>
+  <button data-k="optimize">Optimize</button>
+  <button data-k="status">Status</button>
+</nav></div>
+
+<main>
+  <section class="page" data-k="home"><div class="hero">
+    <p class="big">Welcome back</p>
+    <p class="poem">A clean PC is a quiet one.<br>Pick a tab above, or drag the planet to spin it.</p></div></section>
+  <section class="page" data-k="clean"><div class="hero">
+    <p class="big" id="cleanBig">Make some room</p>
+    <p class="meta" id="cleanMeta">Temp files, browser caches and the Recycle Bin. Nothing is deleted until you choose.</p>
+    <button class="cta" id="cleanGo">Scan now</button></div></section>
+  <section class="page" data-k="apps"><div class="hero">
+    <p class="big">Your programs</p>
+    <p class="meta">Every program installed, with its size and date. Nothing is removed until you choose it.</p>
+    <button class="cta">Scan</button></div></section>
+  <section class="page" data-k="drivers"><div class="hero">
+    <p class="big">Check your drivers</p>
+    <p class="meta">Windows Update, then Intel, NVIDIA and AMD. Nothing is installed unless you choose it.</p>
+    <button class="cta">Scan Drivers</button></div></section>
+  <section class="page" data-k="optimize"><div class="hero">
+    <p class="poem">Fewer programs at sign-in, a quicker start.<br>Delay what can wait; keep what you need.</p>
+    <button class="cta">Optimize startup</button></div></section>
+  <section class="page" data-k="status"><div class="grid" id="grid">
+    <div class="card"><h3>HEALTH</h3><div class="num" id="hp">--<small>/ 100</small></div><div class="meta" id="hpw">Checking...</div></div>
+    <div class="card"><h3>MEMORY</h3><div class="num" id="mem">--</div><div class="track"><i id="memBar"></i></div></div>
+    <div class="card"><h3>UPTIME</h3><div class="num" id="up">--</div><div class="meta">since Windows last started</div></div>
+    <div class="card w2"><h3>DRIVES</h3><div id="drives" style="display:flex;flex-direction:column;gap:8px"></div></div>
+    <div class="card"><h3>FREE SPACE</h3><div class="num" id="free">--</div><div class="meta" id="freeN"></div></div>
+  </div></section>
+</main>
+
+<script>
+// ---- sections: colour, planet and how the planet sits ---------------------------------
+const SECT = {
+  home:     { bg: "#16151b", planet: 0, y: .34, r: .20 },
+  clean:    { bg: "#1b2338", planet: 0, y: .34, r: .20 },
+  apps:     { bg: "#2a1b1b", planet: 3, y: .34, r: .20 },
+  drivers:  { bg: "#112a2c", planet: 1, y: .34, r: .20 },
+  optimize: { bg: "#222121", planet: 2, y: .34, r: .20 },
+  status:   { bg: "#2b2619", planet: 4, y: .225, r: .085 },
+};
+const ORDER = Object.keys(SECT);
+const $ = (s, el = document) => el.querySelector(s);
+const tabs = $("#tabs"), pill = $("#pill");
+let cur = "clean";
+
+function hexRGB(h) { return [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255); }
+
+function movePill(btn, instant) {
+  if (instant) pill.style.transition = "none";
+  pill.style.left = btn.offsetLeft + "px";
+  pill.style.width = btn.offsetWidth + "px";
+  if (instant) { pill.offsetWidth; pill.style.transition = ""; }
+}
+function go(k, instant) {
+  if (!SECT[k]) return;
+  const from = ORDER.indexOf(cur), to = ORDER.indexOf(k);
+  document.querySelectorAll(".page").forEach(p => {
+    const kk = p.dataset.k;
+    p.classList.toggle("on", kk === k);
+    p.classList.toggle("left", kk === cur && kk !== k ? to > from : ORDER.indexOf(kk) < to);
+  });
+  tabs.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.k === k));
+  movePill(tabs.querySelector(`[data-k="${k}"]`), instant);
+  document.body.style.setProperty("--bg", SECT[k].bg);
+  planet.target = SECT[k];
+  cur = k;
+  if (k === "status") loadStatus();
+}
+tabs.addEventListener("click", e => { const b = e.target.closest("button"); if (b) go(b.dataset.k); });
+addEventListener("keydown", e => {
+  const i = ORDER.indexOf(cur);
+  if (e.key === "ArrowRight") go(ORDER[Math.min(ORDER.length - 1, i + 1)]);
+  if (e.key === "ArrowLeft") go(ORDER[Math.max(0, i - 1)]);
+});
+addEventListener("resize", () => movePill(tabs.querySelector(`[data-k="${cur}"]`), true));
+
+// ---- the GPU planet (WebGL, our own shader: a lit sphere, its surface, clouds, a moon, stars) --
+const cv = $("#sky"), gl = cv.getContext("webgl", { antialias: false, premultipliedAlpha: false });
+const VS = `attribute vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+const FS = `
+precision highp float;
+uniform vec2 res; uniform float t, spin, tilt, mixK, hover, scanK;
+uniform int kindA, kindB; uniform vec3 bg; uniform vec2 ctr; uniform float rad;
+float h3(vec3 p){ p = fract(p * .3183099 + .1); p *= 17.; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float vn(vec3 x){ vec3 i = floor(x), f = fract(x); f = f * f * (3. - 2. * f);
+  return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z); }
+float fbm(vec3 p){ float a = .5, s = 0.; for (int i = 0; i < 6; i++){ s += a * vn(p); p = p * 2.03 + 11.7; a *= .5; } return s; }
+float crater(vec3 p, float sc){ vec3 q = p * sc; vec3 i = floor(q), f = fract(q); float d = 1.;
+  for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++){
+    vec3 g = vec3(x, y, z); vec3 o = vec3(h3(i + g), h3(i + g + 7.1), h3(i + g + 3.3));
+    d = min(d, length(g + o - f) / (.25 + .5 * h3(i + g + 1.7))); }
+  return d; }
+vec3 surf(int k, vec3 p, out float spec){
+  spec = 0.;
+  if (k == 0){                                   // ocean world
+    float h = fbm(p * 1.6 + 3.);
+    vec3 col = mix(vec3(.05,.16,.40), vec3(.14,.36,.66), smoothstep(.40, .52, h));
+    if (h > .52){ float dry = fbm(p * 3. + 9.);
+      col = mix(vec3(.20,.41,.20), vec3(.59,.53,.36), smoothstep(.45, .72, dry)); col = mix(col, vec3(.38,.34,.28), smoothstep(.64, .78, h)); }
+    else spec = .6;
+    col = mix(col, vec3(.92,.94,.97), smoothstep(.80, .87, abs(p.y) + .08 * fbm(p * 4.)));
+    return col; }
+  if (k == 1){                                   // ice world
+    float b = fbm(vec3(p.x * 1.2, p.y * 6., p.z * 1.2));
+    vec3 col = mix(vec3(.58,.80,.84), vec3(.89,.96,.97), smoothstep(.3, .7, b));
+    float cr = abs(fbm(p * 3. + 1.) - .5);
+    return mix(col, vec3(.27,.55,.63), .55 * (1. - smoothstep(0., .02, cr))); }
+  if (k == 2){                                   // moon
+    float g = .47 + .35 * fbm(p * 2.2) - .15 * smoothstep(.52, .62, fbm(p * 1.1 + 5.));
+    float c = crater(p, 4.), c2 = crater(p + 9., 9.);
+    g *= .75 + .25 * smoothstep(.55, 1., min(c, c2 + .2));
+    g += .12 * (1. - smoothstep(1., 1.15, c)) * smoothstep(.95, 1., c);
+    return vec3(g, g, g * 1.02); }
+  if (k == 3){                                   // rust world
+    float h = fbm(p * 1.6);
+    vec3 col = mix(vec3(.77,.38,.20), vec3(.89,.55,.33), smoothstep(.35, .65, fbm(p * 4.)));
+    col = mix(col, vec3(.41,.18,.12), smoothstep(.55, .66, h));
+    return mix(col, vec3(.94,.91,.89), smoothstep(.86, .91, p.y + .06 * fbm(p * 5.))); }
+  float gr = .6 * fbm(p * 9. + t * .15) + .4 * fbm(p * 2. - t * .05);     // sun
+  return mix(vec3(1., .52, .13), vec3(1., .84, .41), smoothstep(.25, .75, gr));
+}
+vec3 rotY(vec3 p, float a){ float c = cos(a), s = sin(a); return vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z); }
+vec3 rotX(vec3 p, float a){ float c = cos(a), s = sin(a); return vec3(p.x, c * p.y - s * p.z, s * p.y + c * p.z); }
+// draw one sphere (centre c, radius r in pixels): colour + alpha, and its depth
+vec4 sphere(vec2 fc, vec2 c, float r, float ang, int kA, int kB, float mk, out float depth){
+  vec2 d = (fc - c) / r; float q = dot(d, d); depth = -1.;
+  float aa = 1.5 / r;
+  if (q > (1. + aa) * (1. + aa)) return vec4(0.);
+  vec3 n = vec3(d, sqrt(max(0., 1. - q))); depth = n.z;
+  vec3 p = rotY(rotX(n, tilt), ang);
+  float sa, sb; vec3 ca = surf(kA, p, sa), cb = surf(kB, p, sb);
+  vec3 col = mix(ca, cb, mk); float spec = mix(sa, sb, mk);
+  bool sun = (kA == 4 && mk < .5) || (kB == 4 && mk >= .5);
+  vec3 L = normalize(vec3(-.55, .5, .67));
+  float lam = max(0., dot(n, L));
+  vec3 lit;
+  if (sun) lit = col * (.75 + .3 * n.z);
+  else {
+    // clouds for the ocean world, turning a little faster than the ground
+    float cl = 0.;
+    if (kA == 0 || kB == 0){ vec3 pc = rotY(rotX(n, tilt), ang * 1.18 + .4);
+      cl = smoothstep(.58, .80, fbm(vec3(pc.x * 2.4 + 20., pc.y * 3.2, pc.z * 2.4))) * .72 * (kA == 0 ? 1. - mk : mk); }
+    col = mix(col, vec3(.97), cl);
+    vec3 H = normalize(L + vec3(0., 0., 1.));
+    lit = col * (.05 + 1.05 * pow(lam, .85)) + spec * (1. - cl) * .35 * pow(max(0., dot(n, H)), 40.);
+  }
+  vec3 atm = sun ? vec3(1., .6, .2) : mix(vec3(.45,.65,1.), vec3(.6,.9,.95), float(kB == 1) * mk);
+  lit = mix(lit, atm, pow(1. - n.z, 3.) * (sun ? .4 : .45) * (.4 + .6 * lam + (sun ? .6 : 0.)));
+  float a = clamp((1. - sqrt(q)) / aa + .5, 0., 1.);
+  return vec4(lit, a);
+}
+void main(){
+  vec2 fc = vec2(gl_FragCoord.x, res.y - gl_FragCoord.y);
+  vec3 col = bg;
+  // stars: a few twinkling points, fewer near the planet
+  vec2 g = floor(fc / 28.), f = fract(fc / 28.);
+  float hs = h3(vec3(g, 3.));
+  if (hs > .86){ vec2 sp = vec2(h3(vec3(g, 5.)), h3(vec3(g, 9.)));
+    float dd = length(f - sp) * 28.;
+    float tw = .5 + .5 * sin(t * (1. + 2. * hs) + hs * 40.);
+    col += vec3(.85, .9, 1.) * smoothstep(1.4, 0., dd) * (.12 + .3 * tw) * (1. + hover); }
+  // halo round the planet
+  float dist = length(fc - ctr) / rad;
+  int big = mixK < .5 ? kindA : kindB;
+  vec3 hc = big == 4 ? vec3(1., .55, .15) : vec3(.5, .7, 1.);
+  col += hc * exp(-pow(max(0., dist - 1.), 1.) * 9.) * (big == 4 ? .55 : .16) * step(1., dist);
+  // the moon: orbits on a tilted ellipse, behind the planet on the far half
+  float ma = t * .35 * (1. + 2. * hover + 2. * scanK);
+  vec2 mc = ctr + rad * vec2(1.62 * cos(ma), .36 * sin(ma) - .22 * cos(ma));
+  float mz = sin(ma);
+  float dp, dm;
+  vec4 pl = sphere(fc, ctr, rad, spin, kindA, kindB, mixK, dp);
+  vec4 mo = sphere(fc, mc, rad * .2, t * .2, 2, 2, 0., dm);
+  if (big == 4) mo = vec4(0.);                    // (no moon by the sun)
+  if (mz < 0.){ col = mix(col, mo.rgb, mo.a); col = mix(col, pl.rgb, pl.a); }
+  else { col = mix(col, pl.rgb, pl.a); col = mix(col, mo.rgb, mo.a); }
+  gl_FragColor = vec4(col, 1.);
+}`;
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, "p"); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+const U = {}; ["res", "t", "spin", "tilt", "mixK", "hover", "scanK", "kindA", "kindB", "bg", "ctr", "rad"].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+
+const planet = {
+  target: SECT.clean, kindA: 0, kindB: 0, mixK: 1, y: .34, r: .20, bg: hexRGB(SECT.clean.bg),
+  spin: 0, vel: .12, drag: null, hover: 0, scan: 0, bump: 0,
+};
+let last = performance.now(), frames = 0, fpsT = last;
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  const P = planet, T = P.target;
+  // planet change: blend the surfaces, with a little squash-and-grow
+  if (T.planet !== P.kindB) { P.kindA = P.mixK > .5 ? P.kindB : P.kindA; P.kindB = T.planet; P.mixK = 0; P.bump = 1; }
+  P.mixK = Math.min(1, P.mixK + dt * 1.6);
+  P.bump = Math.max(0, P.bump - dt * 2.2);
+  const k = 1 - Math.exp(-dt * 6);              // smooth follow of size, place and colour
+  P.y += (T.y - P.y) * k; P.r += (T.r - P.r) * k;
+  const tb = hexRGB(T.bg); P.bg = P.bg.map((v, i) => v + (tb[i] - v) * (1 - Math.exp(-dt * 5)));
+  // spin: its own slow turn, faster while scanning, flicked by a drag (with inertia)
+  const want = .12 + .9 * P.scan + .25 * P.hover;
+  if (!P.drag) P.vel += (want - P.vel) * (1 - Math.exp(-dt * 1.5));
+  P.spin += P.vel * dt;
+  const W = cv.width, H = cv.height, dpr = cv.width / innerWidth;
+  const rad = Math.min(W, H) * P.r * (1 + .06 * Math.sin(P.bump * Math.PI)) * (1 + .03 * P.hover);
+  const ctr = [W / 2, H * P.y + Math.sin(now / 1100) * 4 * dpr];
+  gl.viewport(0, 0, W, H);
+  gl.uniform2f(U.res, W, H); gl.uniform1f(U.t, now / 1000); gl.uniform1f(U.spin, P.spin); gl.uniform1f(U.tilt, .32);
+  gl.uniform1f(U.mixK, P.mixK); gl.uniform1f(U.hover, P.hover); gl.uniform1f(U.scanK, P.scan);
+  gl.uniform1i(U.kindA, P.kindA); gl.uniform1i(U.kindB, P.kindB); gl.uniform3f(U.bg, ...P.bg);
+  gl.uniform2f(U.ctr, ...ctr); gl.uniform1f(U.rad, rad);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  placeRing(ctr[0] / dpr, ctr[1] / dpr, rad / dpr);
+  frames++;
+  if (now - fpsT > 500) { $("#fps").textContent = Math.round(frames * 1000 / (now - fpsT)) + " fps"; frames = 0; fpsT = now; }
+  requestAnimationFrame(frame);
+}
+function resize() { const d = devicePixelRatio || 1; cv.width = innerWidth * d; cv.height = innerHeight * d; }
+addEventListener("resize", resize); resize();
+
+// drag to spin; hover wakes it up
+function overPlanet(e) {
+  const W = innerWidth, H = innerHeight, r = Math.min(W, H) * planet.r;
+  return Math.hypot(e.clientX - W / 2, e.clientY - H * planet.y) < r;
+}
+addEventListener("pointermove", e => {
+  const on = overPlanet(e);
+  planet.hover += ((on ? 1 : 0) - planet.hover) * .25;
+  document.body.style.cursor = planet.drag ? "grabbing" : on ? "grab" : "";
+  if (planet.drag) { const dx = e.clientX - planet.drag; planet.drag = e.clientX;
+    planet.vel = dx * .25; planet.spin += dx * .006; }
+});
+addEventListener("pointerdown", e => { if (overPlanet(e) && !e.target.closest("button")) planet.drag = e.clientX; });
+addEventListener("pointerup", () => { planet.drag = null; });
+
+// ---- the progress ring (SVG over the canvas) and a pretend scan, to show the motion --------
+const ring = $("#ring"), arc = $("#ringArc"), track = $("#ringTrack");
+function placeRing(x, y, r) {
+  const R = r * 1.14, s = R * 2 + 20;
+  ring.setAttribute("width", s); ring.setAttribute("height", s);
+  ring.style.left = (x - s / 2) + "px"; ring.style.top = (y - s / 2) + "px";
+  for (const c of [arc, track]) { c.setAttribute("cx", s / 2); c.setAttribute("cy", s / 2); c.setAttribute("r", R); }
+  const len = 2 * Math.PI * R;
+  arc.setAttribute("stroke-dasharray", `${len * ring.k || 0} ${len}`);
+  arc.setAttribute("transform", `rotate(-90 ${s / 2} ${s / 2})`);
+}
+ring.k = 0;
+function fakeScan(btn, big, meta, done) {
+  if (btn.classList.contains("busy")) return;
+  const t0 = performance.now(), D = 3200, keep = [big.textContent, meta.textContent, btn.textContent];
+  btn.classList.add("busy"); btn.textContent = "Stop scan"; ring.classList.add("on");
+  const steps = ["Temp files", "Browser caches", "Error reports", "Recycle Bin"];
+  (function tick(now) {
+    const k = Math.min(1, (now - t0) / D), e = 1 - Math.pow(1 - k, 2);
+    ring.k = e; planet.scan = Math.min(1, k * 4) * (1 - Math.max(0, k - .85) / .15);
+    big.textContent = Math.round(e * 100) + "%"; meta.textContent = steps[Math.min(3, Math.floor(e * 4))];
+    if (k < 1) return requestAnimationFrame(tick);
+    ring.classList.remove("on"); btn.classList.remove("busy"); btn.textContent = "Review results";
+    done(big, meta);
+  })(t0);
+}
+// Clean's scan asks Python (the app's real code) how much is in the temp folders
+$("#cleanGo").addEventListener("click", function () {
+  const big = $("#cleanBig"), meta = $("#cleanMeta");
+  const ask = window.pywebview ? pywebview.api.temp_size() : Promise.resolve(0);
+  fakeScan(this, big, meta, async () => {
+    const n = await ask;
+    countUp(big, n, v => fmt(v) + " found");
+    meta.innerHTML = 'In your temp folders &middot; <a id="again">Scan again</a>';
+  });
+});
+document.querySelectorAll(".cta:not(#cleanGo)").forEach(b => b.addEventListener("click", function () {
+  const pg = this.closest(".hero"), big = pg.querySelector(".big") || pg.querySelector(".poem"), meta = pg.querySelector(".meta") || big;
+  fakeScan(this, big, meta, () => { big.textContent = "All done"; });
+}));
+function fmt(n) { const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; }
+  return (n >= 100 ? n.toFixed(0) : n.toFixed(1)) + " " + u[i]; }
+function countUp(el, to, f) { const t0 = performance.now();
+  (function s(now) { const k = Math.min(1, (now - t0) / 900), e = 1 - Math.pow(1 - k, 3);
+    el.textContent = f(to * e); if (k < 1) requestAnimationFrame(s); })(t0); }
+
+// ---- Status: real numbers from Python ------------------------------------------------------
+async function loadStatus() {
+  if (!window.pywebview) return;
+  const s = await pywebview.api.status();
+  countUp($("#hp"), s.health, v => Math.round(v)); $("#hp").insertAdjacentHTML("beforeend", "<small>/ 100</small>");
+  setTimeout(() => $("#hp").innerHTML = s.health + "<small>/ 100</small>", 950);
+  $("#hpw").textContent = s.health >= 80 ? "Looking good" : "Could be better";
+  $("#mem").innerHTML = `${s.mem_used.toFixed(0)}<small>of ${s.mem_total.toFixed(0)} GB</small>`;
+  requestAnimationFrame(() => $("#memBar").style.width = s.mem_pct + "%");
+  $("#up").textContent = s.uptime;
+  const tot = s.drives.reduce((a, d) => a + d.free, 0);
+  countUp($("#free"), tot, fmt); $("#freeN").textContent = `across ${s.drives.length} drives`;
+  $("#drives").innerHTML = s.drives.map(d => `<div class="drv"><b>${d.letter}</b><div class="track"><i style="width:0" data-w="${d.pct.toFixed(1)}"></i></div><span>${fmt(d.free)} free</span></div>`).join("");
+  requestAnimationFrame(() => requestAnimationFrame(() =>
+    document.querySelectorAll("#drives i").forEach(i => i.style.width = i.dataset.w + "%")));
+}
+
+go("clean", true);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
