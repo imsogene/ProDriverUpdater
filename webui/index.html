@@ -191,22 +191,71 @@ addEventListener("keydown", e => {
 addEventListener("resize", () => movePill(tabs.querySelector(`[data-k="${cur}"]`), true));
 
 // ---- the GPU planet (WebGL, our own shader: a lit sphere, its surface, clouds, a moon, stars) --
-const cv = $("#sky"), gl = cv.getContext("webgl", { antialias: false, premultipliedAlpha: false });
+const BAKE = !!window.BAKE;            // set by tools/bake_planet_sprites.py: draw single planets for the app
+const cv = $("#sky"), gl = cv.getContext("webgl", BAKE ? { antialias: false, alpha: true, premultipliedAlpha: false,
+                                                             preserveDrawingBuffer: true }
+                                                           : { antialias: false, alpha: false });
 const VS = `attribute vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
-const FS = `
+const DERIVS = !!gl.getExtension("OES_standard_derivatives");
+const FS = (DERIVS ? "#extension GL_OES_standard_derivatives : enable\n#define DERIV(x) fwidth(x)\n" : "#define DERIV(x) 0.\n") + `
 precision highp float;
+uniform sampler2D eDay, eCloud, eLights, eSpec, eNorm, pMars, pMoon, pSun, pUranus, pMercury; uniform float baked, cloudOff;
 uniform vec2 res; uniform float t, spin, tilt, mixK, hover, scanK;
 uniform int kindA, kindB; uniform vec3 bg; uniform vec2 ctr; uniform float rad;
 float h3(vec3 p){ p = fract(p * .3183099 + .1); p *= 17.; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
-float vn(vec3 x){ vec3 i = floor(x), f = fract(x); f = f * f * (3. - 2. * f);
-  return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y),
-             mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z); }
+uniform sampler2D noise;
+float vn(vec3 x){ vec3 p = floor(x), f = fract(x); f = f * f * (3. - 2. * f);     // one lookup in the noise picture
+  vec2 uv = (p.xy + vec2(37., 17.) * p.z) + f.xy;
+  vec2 rg = texture2D(noise, (uv + .5) / 256.).yx;
+  return mix(rg.x, rg.y, f.z); }
 float fbm(vec3 p){ float a = .5, s = 0.; for (int i = 0; i < 6; i++){ s += a * vn(p); p = p * 2.03 + 11.7; a *= .5; } return s; }
 float crater(vec3 p, float sc){ vec3 q = p * sc; vec3 i = floor(q), f = fract(q); float d = 1.;
   for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++){
     vec3 g = vec3(x, y, z); vec3 o = vec3(h3(i + g), h3(i + g + 7.1), h3(i + g + 3.3));
     d = min(d, length(g + o - f) / (.25 + .5 * h3(i + g + 1.7))); }
   return d; }
+vec3 rotY(vec3 p, float a){ float c = cos(a), s = sin(a); return vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z); }
+vec3 rotX(vec3 p, float a){ float c = cos(a), s = sin(a); return vec3(p.x, c * p.y - s * p.z, s * p.y + c * p.z); }
+// ---- the Earth: NASA's photo maps wrapped round the sphere, lit by the sun ------------------------
+vec2 sph(vec3 p){ return vec2(atan(p.x, p.z) / 6.2831853 + .5, asin(clamp(p.y, -1., 1.)) / 3.1415926 + .5); }
+vec4 tex(sampler2D s, vec2 uv){          // no seam where the map's edges meet (pick the smoother u)
+  float u1 = fract(uv.x), u2 = fract(uv.x + .5) - .5;
+  float u = DERIV(u1) <= DERIV(u2) + 1e-5 ? u1 : u2;
+  return texture2D(s, vec2(u, uv.y)); }
+vec3 earth(vec3 n, vec3 p, vec3 L, float ang){
+  float d = dot(n, L);
+  if (baked < .5) return vec3(.02, .07, .16) * (.05 + 1.2 * max(0., d));
+  vec2 uv = sph(p);
+  vec3 day = tex(eDay, uv).rgb; day *= day;                    // photo colours to linear light
+  float water = tex(eSpec, uv).r;
+  // the relief map tilts the ground's normal (east, north, up); the sea stays flat
+  vec3 nm = tex(eNorm, uv).rgb * 2. - 1.;
+  vec3 T = normalize(vec3(p.z, 0., -p.x) + vec3(1e-5, 0., 0.)), B = cross(p, T);
+  vec3 Np = normalize(mix(normalize(T * nm.x * 1.3 + B * nm.y * 1.3 + p * max(nm.z, .2)), p, water));
+  vec3 Lp = rotY(rotX(L, tilt), ang);                            // the sun, in the planet's frame
+  float diff = max(0., dot(Np, Lp)), cd = max(0., d);
+  float dayK = smoothstep(-.08, .18, d);
+  vec4 cc = tex(eCloud, vec2(uv.x + cloudOff, uv.y));
+  float cl = cc.a * cc.r;
+  vec2 suv = sph(normalize(p + Lp * .012)); suv.x += cloudOff;
+  vec4 sc = tex(eCloud, suv);
+  float shadow = sc.a * sc.r * .6;
+  vec3 surf = day * diff * (1. - shadow * (1. - cl)) * 1.3;
+  vec3 H = normalize(L + vec3(0., 0., 1.));
+  float nh = clamp(dot(n, H), 1e-4, 1.);
+  float m = clamp(1. - n.z, 0., 1.), m5 = m * m * m * m * m;
+  surf += water * (1. - cl) * (exp2(160. * log2(nh)) * .55 + exp2(20. * log2(nh)) * .03 + (.02 + .98 * m5) * .10)
+          * vec3(1., .95, .85) * dayK;
+  vec3 lights = tex(eLights, uv).rgb; lights *= lights;
+  surf += (1. - dayK) * (1. - cl * .9) * lights * vec3(1., .78, .5) * 1.8;
+  vec3 lit = mix(surf, vec3(1.) * (.008 + cd * 1.05), cl * .95);
+  float rim = m * m * (.6 + .4 * m);
+  float dusk = smoothstep(-.15, .05, d) * (1. - smoothstep(.05, .35, d));
+  vec3 air = mix(vec3(.16, .36, .85), vec3(.9, .42, .18), dusk * .7);
+  lit = lit * (1. - rim * .45 * dayK) + air * rim * (.06 + .9 * cd + .3 * dusk);
+  lit += vec3(.01, .025, .06) * cd;                              // sunlit air over everything
+  return sqrt(clamp(lit, 0., 1.));                               // back to screen colours
+}
 vec3 surf(int k, vec3 p, out float spec){
   spec = 0.;
   if (k == 0){                                   // ocean world
@@ -236,38 +285,76 @@ vec3 surf(int k, vec3 p, out float spec){
   float gr = .6 * fbm(p * 9. + t * .15) + .4 * fbm(p * 2. - t * .05);     // sun
   return mix(vec3(1., .52, .13), vec3(1., .84, .41), smoothstep(.25, .75, gr));
 }
-vec3 rotY(vec3 p, float a){ float c = cos(a), s = sin(a); return vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z); }
-vec3 rotX(vec3 p, float a){ float c = cos(a), s = sin(a); return vec3(p.x, c * p.y - s * p.z, s * p.y + c * p.z); }
+vec3 shade(int k, vec3 n, vec3 p, vec3 pc, vec3 L, float ang){
+  if (k == 0) return earth(n, p, L, ang);
+  float lam = max(0., dot(n, L));
+  float m = clamp(1. - n.z, 0., 1.), m3 = m * m * m;
+  if (baked < .5){                                 // (maps still loading: the drawn planet)
+    float spec; vec3 col = surf(k, p, spec);
+    if (k == 4) return mix(col * (.75 + .3 * n.z), vec3(1., .6, .2), m3 * .4);
+    return col * (.02 + 1.1 * lam);
+  }
+  vec2 uv = sph(p);
+  if (k == 4){                                     // the Sun: its own light, darker at the edge
+    vec3 c = tex(pSun, uv).rgb; c *= c;
+    float flick = .94 + .06 * vn(vec3(uv * 60., t * .6));
+    c *= (.5 + .5 * sqrt(max(n.z, 0.))) * 1.9 * flick;
+    c += vec3(1., .5, .12) * m3 * .7;
+    return sqrt(clamp(c, 0., 1.));
+  }
+  vec3 c = (k == 1 ? tex(pUranus, uv) : k == 2 ? tex(pMoon, uv) : k == 3 ? tex(pMars, uv) : tex(pMercury, uv)).rgb;
+  c *= c;                                          // photo colours to linear light
+  vec3 lit = c * (.008 + 1.35 * lam);
+  float rim = m * m * (.6 + .4 * m);
+  float airK = k == 1 ? .6 : k == 3 ? .28 : 0.;   // Uranus: thick haze; Mars: thin dust; Moon, Mercury: none
+  vec3 air = k == 1 ? vec3(.42, .78, .9) : vec3(.85, .5, .3);
+  lit = lit * (1. - rim * airK * .5) + air * rim * airK * (.08 + .9 * lam);
+  return sqrt(clamp(lit, 0., 1.));
+}
 // draw one sphere (centre c, radius r in pixels): colour + alpha, and its depth
 vec4 sphere(vec2 fc, vec2 c, float r, float ang, int kA, int kB, float mk, out float depth){
   vec2 d = (fc - c) / r; float q = dot(d, d); depth = -1.;
   float aa = 1.5 / r;
   if (q > (1. + aa) * (1. + aa)) return vec4(0.);
-  vec3 n = vec3(d, sqrt(max(0., 1. - q))); depth = n.z;
+  vec3 n = vec3(d, sqrt(max(1e-8, 1. - q))); depth = n.z;
   vec3 p = rotY(rotX(n, tilt), ang);
-  float sa, sb; vec3 ca = surf(kA, p, sa), cb = surf(kB, p, sb);
-  vec3 col = mix(ca, cb, mk); float spec = mix(sa, sb, mk);
-  bool sun = (kA == 4 && mk < .5) || (kB == 4 && mk >= .5);
-  vec3 L = normalize(vec3(-.55, .5, .67));
-  float lam = max(0., dot(n, L));
-  vec3 lit;
-  if (sun) lit = col * (.75 + .3 * n.z);
-  else {
-    // clouds for the ocean world, turning a little faster than the ground
-    float cl = 0.;
-    if (kA == 0 || kB == 0){ vec3 pc = rotY(rotX(n, tilt), ang * 1.18 + .4);
-      cl = smoothstep(.58, .80, fbm(vec3(pc.x * 2.4 + 20., pc.y * 3.2, pc.z * 2.4))) * .72 * (kA == 0 ? 1. - mk : mk); }
-    col = mix(col, vec3(.97), cl);
-    vec3 H = normalize(L + vec3(0., 0., 1.));
-    lit = col * (.05 + 1.05 * pow(lam, .85)) + spec * (1. - cl) * .35 * pow(max(0., dot(n, H)), 40.);
+  vec3 L = normalize(vec3(-.48, .34, .81));
+  vec3 pc = rotY(rotX(n, tilt), ang * 1.12 + .4);          // the clouds turn a little faster
+  vec3 lit = vec3(0.);
+  for (int i = 0; i < 2; i++){                         // the two surfaces being blended
+    float w = i == 0 ? 1. - mk : mk;
+    if (kA == kB) w = float(i);
+    if (w > 0.) lit += w * shade(i == 0 ? kA : kB, n, p, pc, L, ang);
   }
-  vec3 atm = sun ? vec3(1., .6, .2) : mix(vec3(.45,.65,1.), vec3(.6,.9,.95), float(kB == 1) * mk);
-  lit = mix(lit, atm, pow(1. - n.z, 3.) * (sun ? .4 : .45) * (.4 + .6 * lam + (sun ? .6 : 0.)));
   float a = clamp((1. - sqrt(q)) / aa + .5, 0., 1.);
+  lit = clamp(lit, vec3(0.), vec3(4.));          // a stray bad value becomes black, never see-through
   return vec4(lit, a);
 }
+vec4 moonDisc(vec2 fc, vec2 c, float r){
+  vec2 d = (fc - c) / r; float q = dot(d, d); float aa = 1.5 / r;
+  if (q > (1. + aa) * (1. + aa)) return vec4(0.);
+  vec3 n = vec3(d, sqrt(max(1e-8, 1. - q)));
+  vec3 p = rotY(n, t * .2);
+  float lam = max(0., dot(n, normalize(vec3(-.48, .34, .81))));
+  vec3 g = baked > .5 ? tex(pMoon, sph(p)).rgb : vec3(.5 + .3 * fbm(p * 2.6));
+  vec3 lit = sqrt(clamp(g * g * (.01 + 1.3 * lam), 0., 1.));     // the real Moon
+  return vec4(lit, clamp((1. - sqrt(q)) / aa + .5, 0., 1.));
+}
+uniform float sprite;
 void main(){
   vec2 fc = vec2(gl_FragCoord.x, res.y - gl_FragCoord.y);
+  if (sprite > .5){                     // bake mode: one planet and its glow, on see-through
+    float dps; vec4 ps = sphere(fc, ctr, rad, spin, kindB, kindB, 1., dps);
+    float ds = length(fc - ctr) / rad;
+    vec3 hcs = kindB == 4 ? vec3(1., .55, .15) : kindB == 3 ? vec3(.9, .55, .35) : kindB == 1 ? vec3(.45, .8, .9)
+               : vec3(.5, .7, 1.);
+    float hk = kindB == 4 ? .85 : kindB == 2 || kindB == 5 ? .0 : kindB == 0 ? .45 : .3;
+    float ha = ds > 1. ? exp(-(ds - 1.) * 16.) * hk : 0.;
+    float a = ps.a + ha * (1. - ps.a);
+    vec3 cs = a > 0. ? (ps.rgb * ps.a + hcs * ha * (1. - ps.a)) / a : vec3(0.);
+    gl_FragColor = vec4(clamp(cs, 0., 1.), a);
+    return;
+  }
   vec3 col = bg;
   // stars: a few twinkling points, fewer near the planet
   vec2 g = floor(fc / 28.), f = fract(fc / 28.);
@@ -275,33 +362,72 @@ void main(){
   if (hs > .86){ vec2 sp = vec2(h3(vec3(g, 5.)), h3(vec3(g, 9.)));
     float dd = length(f - sp) * 28.;
     float tw = .5 + .5 * sin(t * (1. + 2. * hs) + hs * 40.);
-    col += vec3(.85, .9, 1.) * smoothstep(1.4, 0., dd) * (.12 + .3 * tw) * (1. + hover); }
+    col += vec3(.85, .9, 1.) * (1. - smoothstep(0., 1.4, dd)) * (.12 + .3 * tw) * (1. + hover); }
   // halo round the planet
   float dist = length(fc - ctr) / rad;
   int big = mixK < .5 ? kindA : kindB;
   vec3 hc = big == 4 ? vec3(1., .55, .15) : vec3(.5, .7, 1.);
-  col += hc * exp(-pow(max(0., dist - 1.), 1.) * 9.) * (big == 4 ? .55 : .16) * step(1., dist);
+  col += hc * exp(-max(0., dist - 1.) * 9.) * (big == 4 ? .55 : .16) * step(1., dist);
   // the moon: orbits on a tilted ellipse, behind the planet on the far half
   float ma = t * .35 * (1. + 2. * hover + 2. * scanK);
   vec2 mc = ctr + rad * vec2(1.62 * cos(ma), .36 * sin(ma) - .22 * cos(ma));
   float mz = sin(ma);
   float dp, dm;
   vec4 pl = sphere(fc, ctr, rad, spin, kindA, kindB, mixK, dp);
-  vec4 mo = sphere(fc, mc, rad * .2, t * .2, 2, 2, 0., dm);
+  vec4 mo = moonDisc(fc, mc, rad * .2);
   if (big == 4) mo = vec4(0.);                    // (no moon by the sun)
   if (mz < 0.){ col = mix(col, mo.rgb, mo.a); col = mix(col, pl.rgb, pl.a); }
   else { col = mix(col, pl.rgb, pl.a); col = mix(col, mo.rgb, mo.a); }
-  gl_FragColor = vec4(col, 1.);
+  gl_FragColor = vec4(clamp(col, 0., 1.), 1.);
 }`;
 function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { document.title = "SHADER ERROR"; document.body.insertAdjacentHTML("beforeend", `<pre style="position:fixed;left:10px;bottom:10px;z-index:9;color:#f88;white-space:pre-wrap">${gl.getShaderInfoLog(s)}</pre>`); throw new Error(gl.getShaderInfoLog(s)); } return s; }
 const prog = gl.createProgram();
 gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
 gl.linkProgram(prog); gl.useProgram(prog);
 gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
 const loc = gl.getAttribLocation(prog, "p"); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-const U = {}; ["res", "t", "spin", "tilt", "mixK", "hover", "scanK", "kindA", "kindB", "bg", "ctr", "rad"].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+const U = {}; ["sprite", "noise", "res", "t", "spin", "tilt", "mixK", "hover", "scanK", "kindA", "kindB", "bg", "ctr", "rad", "eDay", "eCloud", "eLights", "eSpec", "eNorm", "pMars", "pMoon", "pSun", "pUranus", "pMercury", "baked", "cloudOff"].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+const noiseTex = (() => {               // random values; G = R taken 37 right and 17 down (see gn)
+  let seed = 1234567; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+  const R = new Uint8Array(256 * 256); for (let i = 0; i < R.length; i++) R[i] = rnd() * 256;
+  const px = new Uint8Array(256 * 256 * 4);
+  for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+    const o = (y * 256 + x) * 4;
+    px[o] = R[y * 256 + x]; px[o + 1] = R[((y - 17) & 255) * 256 + ((x - 37) & 255)]; px[o + 2] = 0; px[o + 3] = 255; }
+  const tx = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tx);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 256, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+                        [gl.TEXTURE_WRAP_S, gl.REPEAT], [gl.TEXTURE_WRAP_T, gl.REPEAT]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  return tx; })();
+// ---- the planets' maps: the Earth from NASA Blue Marble (public domain), the rest below --------
+const EARTH = { eDay: ["earth_atmos_2048.jpg", 0], eCloud: ["earth_clouds_2048.png", 1], eLights: ["earth_lights_2048.png", 3],
+                eSpec: ["earth_specular_2048.jpg", 4], eNorm: ["earth_normal_2048.jpg", 5],
+                // the other planets: Solar System Scope maps (CC BY 4.0, from NASA data)
+                pMars: ["mars_2k.jpg", 6], pMoon: ["moon_2k.jpg", 7], pSun: ["sun_2k.jpg", 8],
+                pUranus: ["uranus_2k.jpg", 9], pMercury: ["mercury_2k.jpg", 10] };
+const aniso = gl.getExtension("EXT_texture_filter_anisotropic");
+const earthTex = {}; let baked = false, loadedN = 0;
+for (const [name, [file]] of Object.entries(EARTH)) {
+  const tx = earthTex[name] = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tx);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+  const img = new Image();
+  img.onload = () => {
+    gl.bindTexture(gl.TEXTURE_2D, tx);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+    if (++loadedN === Object.keys(EARTH).length) baked = true;
+  };
+  img.onerror = () => console.error("map failed: " + file);
+  img.src = "maps/" + file;
+}
 
 const planet = {
   target: SECT.clean, kindA: 0, kindB: 0, mixK: 1, y: .34, r: .20, bg: hexRGB(SECT.clean.bg),
@@ -322,6 +448,11 @@ function frame(now) {
   const want = .12 + .9 * P.scan + .25 * P.hover;
   if (!P.drag) P.vel += (want - P.vel) * (1 - Math.exp(-dt * 1.5));
   P.spin += P.vel * dt;
+  for (const [name, [, unit]] of Object.entries(EARTH)) {
+    gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, earthTex[name]); gl.uniform1i(U[name], unit); }
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, noiseTex);
+  gl.uniform1i(U.noise, 2); gl.uniform1f(U.baked, baked ? 1 : 0); gl.uniform1f(U.sprite, 0);
+  gl.uniform1f(U.cloudOff, (now / 1000) * .002);         // the clouds drift on their own
   const W = cv.width, H = cv.height, dpr = cv.width / innerWidth;
   const rad = Math.min(W, H) * P.r * (1 + .06 * Math.sin(P.bump * Math.PI)) * (1 + .03 * P.hover);
   const ctr = [W / 2, H * P.y + Math.sin(now / 1100) * 4 * dpr];
@@ -417,8 +548,30 @@ async function loadStatus() {
     document.querySelectorAll("#drives i").forEach(i => i.style.width = i.dataset.w + "%")));
 }
 
-go("clean", true);
-requestAnimationFrame(frame);
+if (BAKE) {
+  // bakePlanet(kind, spin, size): a PNG data URL of one planet; the disc is 0.42 of the square
+  window.bakePlanet = (kind, spin, size) => {
+    cv.width = cv.height = size;
+    cv.style.width = cv.style.height = size + "px";
+    gl.useProgram(prog);
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    for (const [name, [, unit]] of Object.entries(EARTH)) {
+      gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, earthTex[name]); gl.uniform1i(U[name], unit); }
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, noiseTex); gl.uniform1i(U.noise, 2);
+    gl.uniform1f(U.baked, 1); gl.uniform1f(U.cloudOff, .0); gl.uniform1f(U.sprite, 1);
+    gl.viewport(0, 0, size, size);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform2f(U.res, size, size); gl.uniform1f(U.t, 0); gl.uniform1f(U.spin, spin); gl.uniform1f(U.tilt, .32);
+    gl.uniform1f(U.mixK, 1); gl.uniform1f(U.hover, 0); gl.uniform1f(U.scanK, 0);
+    gl.uniform1i(U.kindA, kind); gl.uniform1i(U.kindB, kind); gl.uniform3f(U.bg, 0, 0, 0);
+    gl.uniform2f(U.ctr, size / 2, size / 2); gl.uniform1f(U.rad, size * .42);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    return cv.toDataURL("image/png");
+  };
+} else {
+  go("clean", true);
+  requestAnimationFrame(frame);
+}
 </script>
 </body>
 </html>

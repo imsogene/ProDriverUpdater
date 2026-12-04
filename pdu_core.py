@@ -1626,7 +1626,29 @@ CLEAN_TARGETS = [
      "desc": "You will be logged out of websites"},
     {"id": "edge_cookies", "label": "Edge cookies", "default": False, "cookies": True,
      "desc": "You will be logged out of websites"},
+    {"id": "dev_caches", "label": "Developer caches", "default": False, "cookies": False,
+     "desc": "Download caches of npm, Yarn, pip, uv, NuGet, Gradle, Go and Cargo"},
 ]
+
+
+def dev_cache_dirs():
+    """[(label, folder)] of developer tools' download caches: each tool fills its own again when
+    it next needs a package. Projects and installed packages are never in these folders."""
+    la, ra, home = os.environ.get("LOCALAPPDATA", ""), os.environ.get("APPDATA", ""), os.path.expanduser("~")
+    out = [("npm cache", os.path.join(la, "npm-cache")), ("npm cache", os.path.join(ra, "npm-cache")),
+           ("Yarn cache", os.path.join(la, "Yarn", "Cache")), ("pip cache", os.path.join(la, "pip", "Cache")),
+           ("uv cache", os.path.join(la, "uv", "cache")), ("NuGet HTTP cache", os.path.join(la, "NuGet", "v3-cache")),
+           ("NuGet plugins cache", os.path.join(la, "NuGet", "plugins-cache")),
+           ("Gradle caches", os.path.join(home, ".gradle", "caches")), ("Go build cache", os.path.join(la, "go-build")),
+           ("Cargo download cache", os.path.join(home, ".cargo", "registry", "cache")),
+           ("Composer cache", os.path.join(la, "Composer"))]
+    seen, keep = set(), []
+    for label, path in out:
+        key = os.path.normcase(path)
+        if path and key not in seen and os.path.isdir(path) and not os.path.islink(path):
+            seen.add(key)
+            keep.append((label, path))
+    return keep
 PROCESS_FOR = {"chrome_cache": "chrome.exe", "chrome_cookies": "chrome.exe",
                "edge_cache": "msedge.exe", "edge_cookies": "msedge.exe"}
 
@@ -1858,6 +1880,9 @@ CLEAN_ABOUT = {
                   "slower the first time you visit them again.",
     "dumps": "When a program or Windows crashes, a memory dump can be saved to help find the cause. "
              "Unless you are troubleshooting a crash right now, they are safe to delete.",
+    "dev_caches": "Programming tools (npm, pip, NuGet, Gradle, Go, Cargo...) keep copies of every package they "
+                  "download. Clearing them frees space; a tool downloads a package again the next time a "
+                  "project needs it. Your projects and installed packages are not touched.",
     "wer": "Windows Error Reporting keeps copies of problem reports about apps and Windows that "
            "were already sent or are waiting to be sent. They are safe to delete.",
     "recycle": "Files you delete stay in the Recycle Bin until it is emptied. Emptying it is "
@@ -1991,6 +2016,12 @@ def clean_items(tid, cancel=None):
     elif tid == "wer":
         for r in _wer_roots():
             items += _scan_children(r, None, True, cancel)
+    elif tid == "dev_caches":
+        for label, path in dev_cache_dirs():
+            s = walk_clean(path, False)
+            if s["files"]:
+                items.append({"label": label, "paths": [path], "bytes": s["bytes"], "files": s["files"],
+                              "kind": "folder", "rmdir": False, "root": path})
     items.sort(key=lambda i: -i["bytes"])
     return items
 
@@ -4044,3 +4075,407 @@ def app_window_open():
         return bool(ctypes.windll.user32.FindWindowW(None, APP_WINDOW_TITLE))
     except Exception:
         return False
+
+
+# ==========================================================================================
+# Analyze, Purge, Installers and Maintenance (design three's Mole-style tools; our own code)
+# ==========================================================================================
+class ScanCancelled(Exception):
+    pass
+
+
+class DiskNode:
+    """One folder in an Analyze scan: its size (everything under it), its sub-folders and
+    its largest files (kept up to KEEP_FILES; the rest only count towards the size)."""
+    __slots__ = ("name", "path", "size", "kids", "files", "nfiles", "parent", "denied")
+    KEEP_FILES = 40
+
+    def __init__(self, name, path, parent=None):
+        self.name, self.path, self.parent = name, path, parent
+        self.size, self.kids, self.files, self.nfiles, self.denied = 0, [], [], 0, False
+
+
+def _is_link(entry):
+    try:
+        if entry.is_symlink():
+            return True
+        junction = getattr(entry, "is_junction", None)
+        return bool(junction and junction())
+    except OSError:
+        return True
+
+
+def analyze_tree(root, cancel=None, progress=None):
+    """Every folder under root with its total size (bytes, as the files report it).
+    Links and junctions are not followed. progress(files, bytes, path) now and then;
+    raises ScanCancelled if cancel is set."""
+    import heapq
+    top = DiskNode(root, root)
+    order, stack = [], [top]
+    files = total = 0
+    last = time.perf_counter()
+    while stack:
+        node = stack.pop()
+        order.append(node)
+        heap = []
+        try:
+            it = os.scandir(node.path)
+        except OSError:
+            node.denied = True
+            continue
+        with it:
+            for e in it:
+                if cancel is not None and cancel.is_set():
+                    raise ScanCancelled()
+                try:
+                    if _is_link(e):
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        kid = DiskNode(e.name, e.path, node)
+                        node.kids.append(kid)
+                        stack.append(kid)
+                    else:
+                        sz = e.stat(follow_symlinks=False).st_size
+                        node.size += sz
+                        node.nfiles += 1
+                        files += 1
+                        total += sz
+                        item = (sz, e.name)
+                        if len(heap) < DiskNode.KEEP_FILES:
+                            heapq.heappush(heap, item)
+                        elif sz > heap[0][0]:
+                            heapq.heapreplace(heap, item)
+                except OSError:
+                    continue
+        node.files = sorted(heap, reverse=True)
+        if progress is not None and time.perf_counter() - last > 0.15:
+            last = time.perf_counter()
+            progress(files, total, node.path)
+    for node in reversed(order):                     # sizes add up from the deepest folders
+        if node.parent is not None:
+            node.parent.size += node.size
+    if progress is not None:
+        progress(files, total, root)
+    return top
+
+
+# ---- Purge: rebuildable project leftovers ----------------------------------------------------
+# folder name: (what it is, a file that must sit beside it for it to count, or None)
+PURGE_KINDS = {
+    "node_modules": ("Node packages", "package.json"),
+    "target": ("Rust build", "Cargo.toml"),
+    ".gradle": ("Gradle cache", None),
+    "build": ("Build output", ("package.json", "build.gradle", "build.gradle.kts", "CMakeLists.txt",
+                               "pyproject.toml", "setup.py", "pubspec.yaml")),
+    "dist": ("Build output", ("package.json", "pyproject.toml", "setup.py", "vite.config.js", "vite.config.ts")),
+    ".next": ("Next.js build", "package.json"),
+    ".nuxt": ("Nuxt build", "package.json"),
+    ".angular": ("Angular cache", "angular.json"),
+    ".turbo": ("Turborepo cache", None),
+    ".parcel-cache": ("Parcel cache", None),
+    "__pycache__": ("Python bytecode", None),
+    ".pytest_cache": ("Pytest cache", None),
+    ".mypy_cache": ("Mypy cache", None),
+    ".tox": ("Tox environments", None),
+    "obj": (".NET build", "*.csproj"),
+    "bin": (".NET build", "*.csproj"),
+    ".venv": ("Python environment", "pyvenv.cfg@self"),
+    "venv": ("Python environment", "pyvenv.cfg@self"),
+}
+PURGE_RECENT_DAYS = 7
+PURGE_SKIP_DIRS = {"windows", "program files", "program files (x86)", "programdata", "appdata", "$recycle.bin",
+                   "system volume information", ".git", ".hg", ".svn"}
+
+
+def purge_roots():
+    """Where projects usually live: the user's code folders that exist (Documents included)."""
+    home = os.path.expanduser("~")
+    names = ("source", "Projects", "projects", "dev", "Dev", "code", "Code", "GitHub", "repos", "src",
+             "Documents", "Desktop", "workspace", "Work")
+    seen, out = set(), []
+    for n in names:
+        p = os.path.join(home, n)
+        key = os.path.normcase(p)
+        if key not in seen and os.path.isdir(p):
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _purge_kind(parent, name, path):
+    spec = PURGE_KINDS.get(name)
+    if spec is None:
+        return None
+    label, need = spec
+    if need is None:
+        return label
+    for n in (need if isinstance(need, tuple) else (need,)):
+        if n.endswith("@self"):
+            if os.path.isfile(os.path.join(path, n[:-5])):
+                return label
+        elif "*" in n:
+            if glob.glob(os.path.join(glob.escape(parent), n)):
+                return label
+        elif os.path.exists(os.path.join(parent, n)):
+            return label
+    return None
+
+
+def _dir_size_age(path, cancel=None, limit_s=20.0):
+    """(bytes, newest change time, complete?) of everything under path."""
+    total, newest, t0 = 0, 0.0, time.perf_counter()
+    stack = [path]
+    while stack:
+        p = stack.pop()
+        try:
+            it = os.scandir(p)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                if cancel is not None and cancel.is_set():
+                    raise ScanCancelled()
+                try:
+                    if _is_link(e):
+                        continue
+                    st = e.stat(follow_symlinks=False)
+                    newest = max(newest, st.st_mtime)
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    else:
+                        total += st.st_size
+                except OSError:
+                    continue
+        if time.perf_counter() - t0 > limit_s:
+            return total, newest, False
+    return total, newest, True
+
+
+def find_project_artifacts(roots=None, cancel=None, progress=None, max_depth=6):
+    """Rebuildable leftovers in project folders (node_modules, Rust target, build output,
+    caches...): [{project, path, name, kind, size, newest, complete, recent}]. A leftover is
+    never looked inside for more; anything changed in the last PURGE_RECENT_DAYS days is
+    marked recent (not ticked by default)."""
+    roots = roots or purge_roots()
+    out, seen = [], set()
+    now = time.time()
+    for root in roots:
+        stack = [(root, 0)]
+        while stack:
+            path, depth = stack.pop()
+            if progress is not None:
+                progress(path, len(out))
+            try:
+                it = os.scandir(path)
+            except OSError:
+                continue
+            with it:
+                entries = list(it)
+            for e in entries:
+                if cancel is not None and cancel.is_set():
+                    raise ScanCancelled()
+                try:
+                    if _is_link(e) or not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                key = os.path.normcase(e.path)
+                if key in seen or e.name.lower() in PURGE_SKIP_DIRS:
+                    continue
+                kind = _purge_kind(path, e.name, e.path)
+                if kind:
+                    seen.add(key)
+                    size, newest, complete = _dir_size_age(e.path, cancel)
+                    if size <= 0:
+                        continue
+                    out.append({"project": path, "path": e.path, "name": e.name, "kind": kind, "size": size,
+                                "newest": newest, "complete": complete,
+                                "recent": not newest or now - newest < PURGE_RECENT_DAYS * 86400})
+                elif depth < max_depth and not e.name.startswith("."):
+                    stack.append((e.path, depth + 1))
+    out.sort(key=lambda a: (-sum(b["size"] for b in out if b["project"] == a["project"]), a["project"], -a["size"]))
+    return out
+
+
+def remove_tree(path):
+    """Delete a folder for good (read-only files included). Raises OSError."""
+    import stat as _stat
+
+    def onexc(func, p, _exc):
+        try:
+            os.chmod(p, _stat.S_IWRITE)
+            func(p)
+        except OSError:
+            raise
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=onexc)
+    else:
+        shutil.rmtree(path, onerror=lambda f, p, e: onexc(f, p, e))
+
+
+# ---- Installers: setup files lying about -----------------------------------------------------
+INSTALLER_EXTS = {".msi": "Windows Installer", ".msix": "App package", ".msixbundle": "App package",
+                  ".appx": "App package", ".appxbundle": "App package", ".iso": "Disc image", ".img": "Disc image"}
+_SETUP_WORD_RE = re.compile(r"(setup|install|redist)", re.I)
+
+
+def installer_roots():
+    home = os.path.expanduser("~")
+    out = []
+    for name, label in (("Downloads", "Downloads"), ("Desktop", "Desktop"), ("Documents", "Documents")):
+        p = os.path.join(home, name)
+        if os.path.isdir(p):
+            out.append((p, label))
+    try:                                         # the Downloads folder may have been moved
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+            dl = os.path.expandvars(winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")[0])
+            if os.path.isdir(dl) and all(os.path.normcase(dl) != os.path.normcase(p) for p, _l in out):
+                out.insert(0, (dl, "Downloads"))
+    except OSError:
+        pass
+    return out
+
+
+def _installer_kind(path, name):
+    low = name.lower()
+    ext = os.path.splitext(low)[1]
+    if ext in INSTALLER_EXTS:
+        return INSTALLER_EXTS[ext]
+    if ext == ".exe":
+        return "Setup program" if _SETUP_WORD_RE.search(low) or _has_installer_marks(path) else None
+    if ext == ".zip":
+        try:
+            with zipfile.ZipFile(path) as z:
+                names = [n.lower() for n in z.namelist()[:400]]
+        except (OSError, zipfile.BadZipFile, RuntimeError, ValueError):
+            return None                            # unreadable or damaged: left alone
+        if any(n.endswith((".msi", ".msix")) or (n.endswith(".exe") and _SETUP_WORD_RE.search(os.path.basename(n)))
+               for n in names):
+            return "Installer archive"
+    return None
+
+
+def _has_installer_marks(path):
+    """Does an .exe look like an installer (Inno Setup, NSIS, InstallShield, WiX burn...)?"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(1 << 20)
+    except OSError:
+        return False
+    return any(m in head for m in (b"Inno Setup Setup Data", b"Nullsoft Install System", b"InstallShield",
+                                    b"WixBundleManifest", b"Setup Factory", b"InstallAware"))
+
+
+def find_installers(cancel=None, max_depth=2):
+    """Setup files in Downloads, Desktop and Documents: [{path, name, kind, size, where, age_days}]."""
+    out, now = [], time.time()
+    for root, label in installer_roots():
+        stack = [(root, 0)]
+        while stack:
+            path, depth = stack.pop()
+            try:
+                it = os.scandir(path)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    if cancel is not None and cancel.is_set():
+                        raise ScanCancelled()
+                    try:
+                        if _is_link(e):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            if depth < max_depth and not e.name.startswith("."):
+                                stack.append((e.path, depth + 1))
+                            continue
+                        kind = _installer_kind(e.path, e.name)
+                        if not kind:
+                            continue
+                        st = e.stat(follow_symlinks=False)
+                        out.append({"path": e.path, "name": e.name, "kind": kind, "size": st.st_size, "where": label,
+                                    "age_days": max(0, int((now - st.st_mtime) // 86400))})
+                    except OSError:
+                        continue
+    out.sort(key=lambda a: -a["size"])
+    return out
+
+
+# ---- Maintenance: Windows' own refresh jobs --------------------------------------------------
+def _run_quiet(args, timeout=120):
+    r = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def maint_flush_dns():
+    rc, out = _run_quiet(["ipconfig", "/flushdns"])
+    if rc:
+        raise OSError(out.strip() or f"ipconfig failed ({rc})")
+    return "DNS cache cleared"
+
+
+def maint_thumbnails():
+    folder = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Explorer")
+    gone = kept = freed = 0
+    for p in glob.glob(os.path.join(folder, "thumbcache_*.db")) + glob.glob(os.path.join(folder, "iconcache_*.db")):
+        try:
+            sz = os.path.getsize(p)
+            os.remove(p)
+            gone += 1
+            freed += sz
+        except OSError:
+            kept += 1                               # in use by Explorer: refreshed on next sign-in
+    return f"{gone} cache files removed" + (f", {kept} in use" if kept else "") + f" ({freed // (1 << 20)} MB)"
+
+
+def maint_icon_cache():
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "ie4uinit.exe")
+    rc, out = _run_quiet([exe, "-show"])
+    if rc not in (0, 1):
+        raise OSError(out.strip() or f"ie4uinit failed ({rc})")
+    return "Icon cache refreshed"
+
+
+def maint_restart_explorer():
+    _run_quiet(["taskkill", "/f", "/im", "explorer.exe"], timeout=30)
+    time.sleep(1.0)
+    subprocess.Popen([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")],
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return "Explorer restarted"
+
+
+def maint_trim_drives():
+    rc, out = _run_quiet(["powershell", "-NoProfile", "-Command",
+                          "Get-Volume | Where-Object { $_.DriveType -eq 'Fixed' -and $_.DriveLetter } | "
+                          "ForEach-Object { Optimize-Volume -DriveLetter $_.DriveLetter -ReTrim -ErrorAction SilentlyContinue; $_.DriveLetter }"],
+                         timeout=900)
+    letters = [x.strip() for x in out.splitlines() if len(x.strip()) == 1]
+    return f"Optimized {len(letters)} drives" if letters else "Nothing to optimize"
+
+
+def maint_check_system():
+    rc, out = _run_quiet(["sfc", "/verifyonly"], timeout=3600)
+    text = out.replace("\x00", "")
+    if "did not find any integrity violations" in text:
+        return "No problems found"
+    if "found integrity violations" in text:
+        return "Problems found: run 'sfc /scannow' as administrator to repair"
+    raise OSError(text.strip().splitlines()[-1] if text.strip() else f"sfc failed ({rc})")
+
+
+MAINTENANCE = (   # key, title, what it does, needs administrator, the job
+    ("dns", "Refresh the DNS cache", "Clears remembered web addresses, which fixes sites that won't load after a change.",
+     True, maint_flush_dns),
+    ("thumbs", "Refresh thumbnails", "Removes Explorer's picture previews; Windows makes fresh ones as you browse.",
+     False, maint_thumbnails),
+    ("icons", "Rebuild the icon cache", "Fixes blank or wrong icons on the desktop and in Explorer.",
+     False, maint_icon_cache),
+    ("explorer", "Restart Explorer", "Restarts the taskbar and file windows, which clears most glitches. Open folders close.",
+     False, maint_restart_explorer),
+    ("trim", "Optimize drives", "Tells your SSDs which space is free (TRIM), so they stay fast.",
+     True, maint_trim_drives),
+    ("sfc", "Check system files", "Has Windows check its own files for damage (read-only, takes a few minutes).",
+     True, maint_check_system),
+)

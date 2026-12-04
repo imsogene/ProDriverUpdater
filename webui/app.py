@@ -90,7 +90,7 @@ def main():
         print("fps:", window.evaluate_js('document.getElementById("fps").textContent'), flush=True)
         window.destroy()
 
-    webview.start(auto, win, gui="edgechromium")
+    webview.start(auto, win, gui="edgechromium", http_server=True)   # (served, so the GPU may read the maps)
 
 
 def _grab(window, path):

@@ -622,9 +622,9 @@ class AAPainter:
         """A polyline with round joins. cap: 'round', 'butt' or 'projecting' (else round_ends)."""
         self.ops.append(("line", tuple(pts), colour, width, cap or ("round" if round_ends else "butt")))
 
-    def poly(self, pts, fill=None, outline=None, width=1.0, smooth=False):
+    def poly(self, pts, fill=None, outline=None, width=1.0, smooth=False, alpha=1.0):
         """A filled polygon; smooth=True rounds it like create_polygon(smooth=True)."""
-        self.ops.append(("poly", tuple(pts), fill, outline, width, smooth))
+        self.ops.append(("poly", tuple(pts), fill, outline, width, smooth, alpha))
 
     def sprite(self, key, x0, y0, size, pivot=(0.5, 0.5), angle=0.0, sx=1.0, sy=1.0, grey=0.0, fade=1.0, bg=None):
         """A picture from sprite_bitmap(key), drawn in the square (x0, y0, size). It is
@@ -923,7 +923,7 @@ class AAPainter:
                 gp.DrawPath(g, p, path)
                 gp.DeletePen(p)
             elif kind == "poly":
-                _, pts, fill, outline, width, smooth = op
+                _, pts, fill, outline, width, smooth, alpha = op
                 if smooth:
                     self._spline(gp, path, list(pts))
                 else:
@@ -931,7 +931,7 @@ class AAPainter:
                     arr = (_GpPointF * n)(*[_GpPointF(pts[2 * k], pts[2 * k + 1]) for k in range(n)])
                     gp.AddPathLine2(path, arr, n)
                     gp.ClosePathFigure(path)
-                self._fill_stroke(gp, g, path, fill, outline, width)
+                self._fill_stroke(gp, g, path, fill, outline, width, alpha)
         finally:
             gp.DeletePath(path)
 
@@ -8024,7 +8024,8 @@ class StartupTab(ttk.Frame):
 
 
 CLEAN_TILES = {"temp": "#f59e0b", "chrome_cache": "#14b8a6", "edge_cache": "#3b82f6", "dumps": "#ef4444",
-               "wer": "#8b5cf6", "recycle": "#22c55e", "chrome_cookies": "#c2853a", "edge_cookies": "#d97706"}
+               "wer": "#8b5cf6", "recycle": "#22c55e", "chrome_cookies": "#c2853a", "edge_cookies": "#d97706",
+               "dev_caches": "#0ea5e9"}
 
 
 def fmt_clean_size(n):
@@ -8067,6 +8068,12 @@ def draw_clean_icon(cv, tid, cx, cy, s, px):
     elif tid == "wer":                                           # report with "!"
         round_rect(cv, cx - r * 0.8, cy - r * 1.05, cx + r * 0.8, cy + r * 1.05, px(3), fill="#ffffff", outline="")
         cv.create_text(cx, cy, text="!", fill=col, font=(HEAD, max(8, int(s / px(4.2))), "bold"))
+    elif tid == "dev_caches":                                    # </>
+        cv.create_line(cx - r * 0.35, cy - r * 0.7, cx - r * 1.0, cy, cx - r * 0.35, cy + r * 0.7, fill="#ffffff", width=w,
+                       capstyle="round", joinstyle="round")
+        cv.create_line(cx + r * 0.35, cy - r * 0.7, cx + r * 1.0, cy, cx + r * 0.35, cy + r * 0.7, fill="#ffffff", width=w,
+                       capstyle="round", joinstyle="round")
+        cv.create_line(cx + r * 0.2, cy - r * 0.85, cx - r * 0.2, cy + r * 0.85, fill="#ffffff", width=w, capstyle="round")
     elif tid == "recycle":                                       # bin
         cv.create_line(cx - r, cy - r * 0.6, cx + r, cy - r * 0.6, fill="#ffffff", width=w, capstyle="round")
         cv.create_line(cx - r * 0.3, cy - r * 0.9, cx + r * 0.3, cy - r * 0.9, fill="#ffffff", width=w, capstyle="round")
@@ -8173,7 +8180,7 @@ def paint_clean_icon(cv, tid, cx, cy, s, px, bg, app):
     """A category's icon, centred at (cx, cy), s across, on a canvas drawing anti-aliased
     (see aa_drawn); bg: the colour behind it (the ring round the cookie badge)."""
     p = getattr(cv, "_aa_p", None)
-    if p is None or not clean_art_ok():
+    if p is None or not clean_art_ok() or tid not in CLEAN_ART:      # (no picture: drawn instead)
         draw_clean_icon(cv, tid, cx, cy, s, px)
         return
     exe = PROCESS_FOR.get(tid)
@@ -9398,7 +9405,7 @@ def update_importance(installed, latest, status):
     return 1, "Low"
 
 
-CLEAN_GROUPS = (("System", "grid", ("temp", "wer", "dumps", "recycle")),
+CLEAN_GROUPS = (("System", "grid", ("temp", "wer", "dumps", "recycle", "dev_caches")),
                 ("Browsers", "globe", ("chrome_cache", "edge_cache", "chrome_cookies", "edge_cookies")))
 
 
@@ -12347,6 +12354,69 @@ class ShutdownView(tk.Canvas):
                 self.create_text(mid, cy, text=ch, font=f, fill=col)
             x += widths[i]
 
+    PHASE_S = 1.4                                         # the shadow's sweep, full <-> half moon
+
+    def _moon(self, p, cx, cy, r, disc, armed, now, anim, fade=0.62):
+        """Design three: the real Moon inside the dial, faded so the time reads over it. Armed,
+        a shadow sweeps across it to a half moon (the PC is going to sleep); disarmed, it fills
+        back out to a full moon. The shadow's edge is the curved terminator of a real phase."""
+        want = 1.0 if armed else 0.0
+        if getattr(self, "_phase_want", None) != want:
+            first = getattr(self, "_phase_want", None) is None
+            self._phase_from = want if first else getattr(self, "_phase", want)
+            self._phase_want, self._phase_t = want, now
+        k = min(1.0, (now - self._phase_t) / self.PHASE_S) if anim else 1.0
+        k = k * k * (3 - 2 * k)                           # ease in and out
+        phase = self._phase = self._phase_from + (want - self._phase_from) * k
+        size = r / 0.42                                   # (the disc is 0.42 of the picture)
+        p.sprite(("planet_moon", "art"), cx - size / 2, cy - size / 2, size, fade=fade)
+        if phase <= 0.003:
+            return
+        # the dark side, on the left: from the limb in to the terminator, a half-ellipse whose
+        # width shrinks to nothing at half moon; three softer copies feather its edge
+        a0 = r * (1.0 - phase)
+        steps = 28
+        for kk, alpha in ((0, 0.90), (1, 0.32), (2, 0.20), (3, 0.12)):
+            a = a0 - kk * r * 0.035
+            limb, term = [], []
+            for i in range(steps + 1):
+                sv = -math.pi / 2 + math.pi * i / steps
+                limb += [cx - r * math.cos(sv) - 0.5, cy + r * math.sin(sv)]
+                term += [cx - a * math.cos(sv), cy + r * math.sin(sv)]
+            pts = limb
+            for i in range(steps, -1, -1):
+                pts += [term[2 * i], term[2 * i + 1]]
+            p.poly(pts, fill=disc, alpha=alpha)
+
+    def _moon_view(self, p, c, bg, cx, cy, R, armed, left, noun, when, tm, now, anim):
+        """Design three: just the Moon (full; a half moon while armed) with a soft glow, and
+        under it, small, the countdown (or the time it's set for)."""
+        px = self.px
+        r = R * 0.92
+        glow = c["warn"] if armed and left <= 60 else ("#cfd8ff" if self.app.theme == "dark" else c["accent"])
+        for kk in range(6):                                   # a faint glow round it
+            rr = r + px(2) + kk * px(5)
+            p.oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=glow, width=px(5), alpha=0.05 * (1 - kk / 6) ** 1.5)
+        self._moon(p, cx, cy, r, bg, armed, now, anim, fade=1.0)
+        ty = cy + R + px(26)
+        if armed:
+            secs = max(0, int(math.ceil(left)))
+            h_, rem = divmod(secs, 3600)
+            text = f"{h_}:{rem // 60:02d}:{rem % 60:02d}" if h_ else f"{rem // 60:02d}:{rem % 60:02d}"
+            red = c["bad"]
+            if left <= 60 and anim:                           # the last minute pulses
+                red = blend(red, "#ffffff", 0.35 * math.exp(-((1.0 - left % 1.0) * 6.0)))
+            self.f_big.configure(size=-px(26))
+            self._digit_w = max(self.f_big.measure(d) for d in "0123456789")
+            self._rolling(text, cx, ty, bg, red, anim)
+            at = f"{noun} at {tm.strftime('%I:%M %p').lstrip('0')} {fmt_when(when).split(' at ')[0]}" if tm else ""
+            self.create_text(cx, ty + px(26), text=at, font=self.f_cap, fill=c["muted"])
+        else:
+            self._digits = ""
+            label = (f"Set for {tm.strftime('%I:%M %p').lstrip('0')} {fmt_when(when).split(' at ')[0]}"
+                     if tm else "Pick a time")
+            self.create_text(cx, ty, text=label, font=self.f_status, fill=c["text"])
+
     @aa_drawn
     def redraw(self):
         c = getattr(self.app, "c", None)
@@ -12369,7 +12439,8 @@ class ShutdownView(tk.Canvas):
         cx = W / 2
 
         # how big the dial can be, so everything fits
-        fixed = px(62) + px(22) + px(30) + px(48) + px(18) + px(56) + px(14) + px(22) + px(16)
+        extra = px(46) if DESIGN_THREE else 0            # (design three: the countdown sits under the moon)
+        fixed = px(62) + px(22) + px(30) + px(48) + px(18) + px(56) + px(14) + px(22) + px(16) + extra
         R = max(px(84), min(px(150), (H - fixed) / 2 - px(14)))
         y = px(8)
 
@@ -12389,137 +12460,147 @@ class ShutdownView(tk.Canvas):
         self.create_text(cx, y + px(40), text=sub, font=self.f_sub, fill=c["muted"], width=W - px(40),
                          justify="center")
 
-        # the dial, ticking like a quartz clock: 60 marks round the inside and a second hand
-        # that jumps one mark each second (a quick step with a slight overshoot) and then sits
-        # still; the mark it lands on flashes. Idle, it follows the real clock's seconds and
-        # two dots outside step round with it; armed, it counts the wait down, the ring steps
-        # down a notch on every tick and the glow beats in time.
         anim = windows_animations_on()
         now = time.perf_counter()
         dy = y + px(62) + px(22) + R
-        glow = c["warn"] if armed and left <= 60 else c["accent"]
-
-        def tick(frac):
-            """0 at a tick, then 1 after a short spring (overshooting a little)."""
-            if not anim:
-                return 1.0
-            x = min(1.0, frac / 0.2)
-            return 1 + 2.4 * (x - 1) ** 3 + 1.4 * (x - 1) ** 2
-        if armed:
-            n = math.ceil(left)                               # the second the countdown shows
-            since = 1.0 - (left % 1.0)                        # time since its last tick
-            stepped = n + (1.0 - tick(since))                 # the wait as the hand shows it
-            total = max(60.0, t.target - (t.armed_at or t.target - max(left, 3600)))
-            f = max(0.0, min(1.0, left / total))              # the ring glides (it flashes on each tick)
-            hand = (math.ceil(total) - stepped) % 60          # marks gone by, ticking round
-        else:
-            wall = time.time()
-            since = wall % 1.0
-            f = 0.0
-            hand = (math.floor(wall) - 1 + tick(since)) % 60  # the real clock's second
-        if armed != self._was_armed:                          # armed or disarmed: sweep in / unwind
-            self._ring_t, self._ring_from = now, (self._ring_last if self._was_armed is not None else f)
-            self._was_armed = armed
-        k = min(1.0, (now - self._ring_t) / (0.9 if armed else 0.55)) if anim else 1.0
-        e = 1 - (1 - k) ** 3
-        ring = self._ring_from + ((f if armed else 0.0) - self._ring_from) * e
-        self._ring_last = ring
-        beat = math.exp(-since * 6.0) if anim else 0.0        # each tick's pulse, fading
-        g_alpha = (0.14 + 0.10 * beat) if armed else (0.08 + 0.04 * beat)
-        for kk in range(7):                                   # soft glow round it
-            rr = R + px(3) + kk * px(4) + px(2.5) * beat
-            p.oval(cx - rr, dy - rr, cx + rr, dy + rr, outline=glow, width=px(4),
-                   alpha=g_alpha * (1 - kk / 7) ** 1.6)
-        disc = blend(bg, "#000000", 0.35) if self.app.theme == "dark" else blend(bg, c["accent"], 0.05)
-        p.oval(cx - R, dy - R, cx + R, dy + R, fill=disc)
-        p.oval(cx - R, dy - R, cx + R, dy + R, outline=blend(disc, glow, 0.85 + 0.15 * beat), width=px(2.5))
-        p.oval(cx - R + px(7), dy - R + px(7), cx + R - px(7), dy + R - px(7),
-               outline=blend(disc, glow, 0.22), width=px(1))
-        # the 60 marks; the one under the hand lights up, the one it just left fades back
-        r_out = R - px(15)
-        at = int(round(hand)) % 60
-        for m in range(60):
-            five = m % 5 == 0
-            r_in = r_out - (px(9) if five else px(5))
-            lit_k = (0.35 + 0.65 * beat) if m == at else 0.0
-            col = blend(blend(disc, c["text"], 0.32 if five else 0.16), glow, lit_k)
-            a = math.radians(90 - 6 * m)
-            ca, sa = math.cos(a), math.sin(a)
-            p.line((cx + r_in * ca, dy - r_in * sa, cx + r_out * ca, dy - r_out * sa), col,
-                   px(2.2) if five or m == at else px(1.3))
-        # clock hands in the background, faint so the text reads over them: the hour and
-        # minute hands glide with the real time; a thin second hand reaches out to the bead
-        # below and ticks with it
-        lt = time.localtime()
-        mins = lt.tm_min + (time.time() % 60) / 60.0
-        hours = lt.tm_hour % 12 + mins / 60.0
-        hand_ink = blend(disc, c["text"], 0.17)
-        for turn, length, width in ((hours / 12, 0.36, 4.2), (mins / 60, 0.56, 3.0)):
-            a = math.radians(90 - 360 * turn)
-            p.line((cx - R * 0.07 * math.cos(a), dy + R * 0.07 * math.sin(a),
-                    cx + R * length * math.cos(a), dy - R * length * math.sin(a)), hand_ink, px(width))
-        a = math.radians(90 - 6 * hand)
-        hr_ = r_out - px(4)
-        p.line((cx - R * 0.12 * math.cos(a), dy + R * 0.12 * math.sin(a),
-                cx + (hr_ - px(6)) * math.cos(a), dy - (hr_ - px(6)) * math.sin(a)),
-               blend(disc, glow, 0.38 + 0.25 * beat), px(1.3))
-        if not armed:                                         # (armed, the countdown's colon sits here)
-            p.oval(cx - px(5), dy - px(5), cx + px(5), dy + px(5), fill=blend(disc, glow, 0.6))
-            p.oval(cx - px(2.2), dy - px(2.2), cx + px(2.2), dy + px(2.2), fill=disc)
-        # the second hand's tip: a bright bead on the marks, with a soft halo that flares on the tick
-        hx, hy = cx + hr_ * math.cos(a), dy - hr_ * math.sin(a)
-        for kk in range(3):
-            gr = px(4) + px(3.5) * kk + px(3) * beat
-            p.oval(hx - gr, hy - gr, hx + gr, hy + gr, fill=glow, alpha=(0.2 + 0.15 * beat) / (kk + 1))
-        p.oval(hx - px(4), hy - px(4), hx + px(4), hy + px(4), fill=blend(glow, "#ffffff", 0.6))
-        if not armed and anim:                                # idle: two dots outside, stepping too
-            for kk in range(2):
-                a = math.radians(90 - 6 * hand) + kk * math.pi
-                ro = R + px(16)
-                dr = px(3.2)
-                ox, oy = cx + ro * math.cos(a), dy - ro * math.sin(a)
-                p.oval(ox - dr, oy - dr, ox + dr, oy + dr, fill=blend(bg, glow, 0.55 + 0.35 * beat))
-        rr = R - px(7)
-        if ring > 0.002:                                      # the wait, gliding down; each tick
-            kick = beat if armed else 0.0                     # it flashes and swells a moment
-            lit = blend(blend(glow, "#ffffff", 0.25), "#ffffff", 0.35 * kick)
-            p.arc(cx - rr, dy - rr, cx + rr, dy + rr, 90, 360 * ring, lit, px(4) + px(1.6) * kick)
-            a = math.radians(90 + 360 * ring)                 # the comet at its tip, flaring on the tick
-            tx, ty = cx + rr * math.cos(a), dy - rr * math.sin(a)
-            for kk in range(3):
-                gr = px(5) + px(4) * kk + px(4) * kick
-                p.oval(tx - gr, ty - gr, tx + gr, ty + gr, fill=glow, alpha=(0.22 + 0.12 * kick) / (kk + 1))
-            p.oval(tx - px(5), ty - px(5), tx + px(5), ty + px(5), fill="#ffffff")
-        # calendar icon
-        ic, iy = px(11), dy - R * 0.45
-        ink = blend(c["text"], glow, 0.55)
-        p.rrect(cx - ic, iy - ic * 0.8, cx + ic, iy + ic, px(3), outline=ink, width=px(1.6))
-        p.line((cx - ic, iy - ic * 0.25, cx + ic, iy - ic * 0.25), ink, px(1.6))
-        for sx in (-0.45, 0.45):
-            p.line((cx + ic * sx, iy - ic * 1.15, cx + ic * sx, iy - ic * 0.55), ink, px(1.6))
         when = t.target if armed else t.chosen_ts()
         tm = datetime.datetime.fromtimestamp(when) if when else None
-        self.f_big.configure(size=-int(R * 0.30))
-        if armed:
-            secs = max(0, int(math.ceil(left)))
-            h_, rem = divmod(secs, 3600)
-            text = f"{h_}:{rem // 60:02d}:{rem % 60:02d}" if h_ else f"{rem // 60:02d}:{rem % 60:02d}"
-            red = c["bad"]                                # an active timer reads in red; in the
-            if left <= 60:                                # last minute it flashes on each tick
-                red = blend(red, "#ffffff", 0.35 * beat)
-            self._rolling(text, cx, dy + R * 0.06, disc, red, anim)
-            self.create_text(cx, dy - R * 0.19, text=f"{noun} in", font=self.f_cap, fill=c["muted"])  # (over it)
-            day = f"at {tm.strftime('%I:%M %p').lstrip('0')} {fmt_when(when).split(' at ')[0]}" if tm else ""
+        if DESIGN_THREE:
+            self._moon_view(p, c, bg, cx, dy, R, armed, left, noun, when, tm, now, anim)
         else:
-            self._digits = ""
-            self.create_text(cx, dy - R * 0.19, text="Scheduled at", font=self.f_cap, fill=c["muted"])
-            self.create_text(cx, dy + R * 0.06, text=tm.strftime("%I:%M %p").lstrip("0") if tm else "--:--",
-                             font=self.f_big, fill=c["text"])
-            day = fmt_when(when).split(" at ")[0] if when else ""
-        self.create_text(cx, dy + R * 0.32, text=day, font=self.f_cap, fill=c["muted"])
+            # the dial, ticking like a quartz clock: 60 marks round the inside and a second hand
+            # that jumps one mark each second (a quick step with a slight overshoot) and then sits
+            # still; the mark it lands on flashes. Idle, it follows the real clock's seconds and
+            # two dots outside step round with it; armed, it counts the wait down, the ring steps
+            # down a notch on every tick and the glow beats in time.
+            anim = windows_animations_on()
+            now = time.perf_counter()
+            dy = y + px(62) + px(22) + R
+            glow = c["warn"] if armed and left <= 60 else c["accent"]
+
+            def tick(frac):
+                """0 at a tick, then 1 after a short spring (overshooting a little)."""
+                if not anim:
+                    return 1.0
+                x = min(1.0, frac / 0.2)
+                return 1 + 2.4 * (x - 1) ** 3 + 1.4 * (x - 1) ** 2
+            if armed:
+                n = math.ceil(left)                               # the second the countdown shows
+                since = 1.0 - (left % 1.0)                        # time since its last tick
+                stepped = n + (1.0 - tick(since))                 # the wait as the hand shows it
+                total = max(60.0, t.target - (t.armed_at or t.target - max(left, 3600)))
+                f = max(0.0, min(1.0, left / total))              # the ring glides (it flashes on each tick)
+                hand = (math.ceil(total) - stepped) % 60          # marks gone by, ticking round
+            else:
+                wall = time.time()
+                since = wall % 1.0
+                f = 0.0
+                hand = (math.floor(wall) - 1 + tick(since)) % 60  # the real clock's second
+            if armed != self._was_armed:                          # armed or disarmed: sweep in / unwind
+                self._ring_t, self._ring_from = now, (self._ring_last if self._was_armed is not None else f)
+                self._was_armed = armed
+            k = min(1.0, (now - self._ring_t) / (0.9 if armed else 0.55)) if anim else 1.0
+            e = 1 - (1 - k) ** 3
+            ring = self._ring_from + ((f if armed else 0.0) - self._ring_from) * e
+            self._ring_last = ring
+            beat = math.exp(-since * 6.0) if anim else 0.0        # each tick's pulse, fading
+            g_alpha = (0.14 + 0.10 * beat) if armed else (0.08 + 0.04 * beat)
+            for kk in range(7):                                   # soft glow round it
+                rr = R + px(3) + kk * px(4) + px(2.5) * beat
+                p.oval(cx - rr, dy - rr, cx + rr, dy + rr, outline=glow, width=px(4),
+                       alpha=g_alpha * (1 - kk / 7) ** 1.6)
+            disc = blend(bg, "#000000", 0.35) if self.app.theme == "dark" else blend(bg, c["accent"], 0.05)
+            p.oval(cx - R, dy - R, cx + R, dy + R, fill=disc)
+            if DESIGN_THREE:
+                self._moon(p, cx, dy, R - px(27), disc, armed, now, anim)
+            p.oval(cx - R, dy - R, cx + R, dy + R, outline=blend(disc, glow, 0.85 + 0.15 * beat), width=px(2.5))
+            p.oval(cx - R + px(7), dy - R + px(7), cx + R - px(7), dy + R - px(7),
+                   outline=blend(disc, glow, 0.22), width=px(1))
+            # the 60 marks; the one under the hand lights up, the one it just left fades back
+            r_out = R - px(15)
+            at = int(round(hand)) % 60
+            for m in range(60):
+                five = m % 5 == 0
+                r_in = r_out - (px(9) if five else px(5))
+                lit_k = (0.35 + 0.65 * beat) if m == at else 0.0
+                col = blend(blend(disc, c["text"], 0.32 if five else 0.16), glow, lit_k)
+                a = math.radians(90 - 6 * m)
+                ca, sa = math.cos(a), math.sin(a)
+                p.line((cx + r_in * ca, dy - r_in * sa, cx + r_out * ca, dy - r_out * sa), col,
+                       px(2.2) if five or m == at else px(1.3))
+            # clock hands in the background, faint so the text reads over them: the hour and
+            # minute hands glide with the real time; a thin second hand reaches out to the bead
+            # below and ticks with it
+            lt = time.localtime()
+            mins = lt.tm_min + (time.time() % 60) / 60.0
+            hours = lt.tm_hour % 12 + mins / 60.0
+            hand_ink = blend(disc, c["text"], 0.17)
+            for turn, length, width in ((hours / 12, 0.36, 4.2), (mins / 60, 0.56, 3.0)):
+                a = math.radians(90 - 360 * turn)
+                p.line((cx - R * 0.07 * math.cos(a), dy + R * 0.07 * math.sin(a),
+                        cx + R * length * math.cos(a), dy - R * length * math.sin(a)), hand_ink, px(width))
+            a = math.radians(90 - 6 * hand)
+            hr_ = r_out - px(4)
+            p.line((cx - R * 0.12 * math.cos(a), dy + R * 0.12 * math.sin(a),
+                    cx + (hr_ - px(6)) * math.cos(a), dy - (hr_ - px(6)) * math.sin(a)),
+                   blend(disc, glow, 0.38 + 0.25 * beat), px(1.3))
+            if not armed:                                         # (armed, the countdown's colon sits here)
+                p.oval(cx - px(5), dy - px(5), cx + px(5), dy + px(5), fill=blend(disc, glow, 0.6))
+                p.oval(cx - px(2.2), dy - px(2.2), cx + px(2.2), dy + px(2.2), fill=disc)
+            # the second hand's tip: a bright bead on the marks, with a soft halo that flares on the tick
+            hx, hy = cx + hr_ * math.cos(a), dy - hr_ * math.sin(a)
+            for kk in range(3):
+                gr = px(4) + px(3.5) * kk + px(3) * beat
+                p.oval(hx - gr, hy - gr, hx + gr, hy + gr, fill=glow, alpha=(0.2 + 0.15 * beat) / (kk + 1))
+            p.oval(hx - px(4), hy - px(4), hx + px(4), hy + px(4), fill=blend(glow, "#ffffff", 0.6))
+            if not armed and anim:                                # idle: two dots outside, stepping too
+                for kk in range(2):
+                    a = math.radians(90 - 6 * hand) + kk * math.pi
+                    ro = R + px(16)
+                    dr = px(3.2)
+                    ox, oy = cx + ro * math.cos(a), dy - ro * math.sin(a)
+                    p.oval(ox - dr, oy - dr, ox + dr, oy + dr, fill=blend(bg, glow, 0.55 + 0.35 * beat))
+            rr = R - px(7)
+            if ring > 0.002:                                      # the wait, gliding down; each tick
+                kick = beat if armed else 0.0                     # it flashes and swells a moment
+                lit = blend(blend(glow, "#ffffff", 0.25), "#ffffff", 0.35 * kick)
+                p.arc(cx - rr, dy - rr, cx + rr, dy + rr, 90, 360 * ring, lit, px(4) + px(1.6) * kick)
+                a = math.radians(90 + 360 * ring)                 # the comet at its tip, flaring on the tick
+                tx, ty = cx + rr * math.cos(a), dy - rr * math.sin(a)
+                for kk in range(3):
+                    gr = px(5) + px(4) * kk + px(4) * kick
+                    p.oval(tx - gr, ty - gr, tx + gr, ty + gr, fill=glow, alpha=(0.22 + 0.12 * kick) / (kk + 1))
+                p.oval(tx - px(5), ty - px(5), tx + px(5), ty + px(5), fill="#ffffff")
+            # calendar icon
+            ic, iy = px(11), dy - R * 0.45
+            ink = blend(c["text"], glow, 0.55)
+            p.rrect(cx - ic, iy - ic * 0.8, cx + ic, iy + ic, px(3), outline=ink, width=px(1.6))
+            p.line((cx - ic, iy - ic * 0.25, cx + ic, iy - ic * 0.25), ink, px(1.6))
+            for sx in (-0.45, 0.45):
+                p.line((cx + ic * sx, iy - ic * 1.15, cx + ic * sx, iy - ic * 0.55), ink, px(1.6))
+            when = t.target if armed else t.chosen_ts()
+            tm = datetime.datetime.fromtimestamp(when) if when else None
+            self.f_big.configure(size=-int(R * 0.30))
+            if armed:
+                secs = max(0, int(math.ceil(left)))
+                h_, rem = divmod(secs, 3600)
+                text = f"{h_}:{rem // 60:02d}:{rem % 60:02d}" if h_ else f"{rem // 60:02d}:{rem % 60:02d}"
+                red = c["bad"]                                # an active timer reads in red; in the
+                if left <= 60:                                # last minute it flashes on each tick
+                    red = blend(red, "#ffffff", 0.35 * beat)
+                self._rolling(text, cx, dy + R * 0.06, disc, red, anim)
+                self.create_text(cx, dy - R * 0.19, text=f"{noun} in", font=self.f_cap, fill=c["muted"])  # (over it)
+                day = f"at {tm.strftime('%I:%M %p').lstrip('0')} {fmt_when(when).split(' at ')[0]}" if tm else ""
+            else:
+                self._digits = ""
+                self.create_text(cx, dy - R * 0.19, text="Scheduled at", font=self.f_cap, fill=c["muted"])
+                self.create_text(cx, dy + R * 0.06, text=tm.strftime("%I:%M %p").lstrip("0") if tm else "--:--",
+                                 font=self.f_big, fill=c["text"])
+                day = fmt_when(when).split(" at ")[0] if when else ""
+            self.create_text(cx, dy + R * 0.32, text=day, font=self.f_cap, fill=c["muted"])
 
         # the two drop-down fields
-        fy0 = dy + R + px(30)
+        fy0 = dy + R + px(30) + extra
         fy1 = fy0 + px(48)
         gap = px(12)
         fw = (colw - gap) / 2
@@ -19176,10 +19257,10 @@ class WelcomePage(tk.Canvas):
 # tints the whole window its own colour. The logo chip opens Welcome, the gear Settings.
 DESIGN_THREE = True
 SECTIONS = (    # section, its pages (the page notebook's tab names) in segment order
-    ("Clean", ("Cleanup",)),
+    ("Clean", ("Cleanup", "Analyze", "Purge", "Installers")),
     ("Apps", ("Uninstaller", "Programs", "Python", ".NET", "VC++")),
     ("Drivers", ("Drivers",)),
-    ("Optimize", ("Startup Apps", "Shutdown Scheduler")),
+    ("Optimize", ("Startup Apps", "Maintenance", "Shutdown Scheduler")),
     ("Status", ("Dashboard", "Monitor")),
 )
 SECTION_OF = {page: name for name, pages in SECTIONS for page in pages}
@@ -19490,6 +19571,862 @@ class SubTabs(tk.Canvas):
             dim = blend(bg, c["text"], 0.68)
             self.create_text((a + b) / 2, cy, text=label, font=self.f,
                              fill=blend(c["text"] if p == self.hover else dim, c["text"], cover))
+
+
+# ---- design three's Mole-style tools: Analyze, Purge, Installers, Maintenance ------------------
+def draw_fs_glyph(cv, kind, cx, cy, s, col, bg):
+    """A small folder or file outline (inside an anti-aliased layer)."""
+    w = max(1.0, s * 0.09)
+    if kind == "folder":
+        x0, x1, y0, y1 = cx - s * 0.48, cx + s * 0.48, cy - s * 0.30, cy + s * 0.34
+        cv.create_polygon(x0, y0 - s * 0.08, x0 + s * 0.34, y0 - s * 0.08, x0 + s * 0.42, y0, x1, y0, x1, y1, x0, y1,
+                          fill=blend(bg, col, 0.16), outline=col, width=w)
+    else:
+        x0, x1, y0, y1, f = cx - s * 0.34, cx + s * 0.34, cy - s * 0.44, cy + s * 0.44, s * 0.22
+        cv.create_polygon(x0, y0, x1 - f, y0, x1, y0 + f, x1, y1, x0, y1, fill=blend(bg, col, 0.10),
+                          outline=col, width=w)
+        cv.create_line(x1 - f, y0, x1 - f, y0 + f, x1, y0 + f, fill=col, width=w)
+
+
+class ToolList(DragScrollbar, tk.Canvas):
+    """The tools' list: rows {kind: 'group' or 'item', title, sub, right, right2, tick (None,
+    True or False), bar (0..1 or None), icon ('folder' or 'file'), open (clickable into),
+    trash (offers a bin on hover)}. Only the rows in view are drawn, so long lists stay quick."""
+
+    ROW_H, GROUP_H = 56, 38
+
+    def __init__(self, parent, app, on_tick=None, on_open=None, on_trash=None):
+        tk.Canvas.__init__(self, parent, highlightthickness=0, bd=0)
+        self.app, self.px = app, app.px
+        self.on_tick, self.on_open, self.on_trash = on_tick, on_open, on_trash
+        self.rows, self.offset, self.hover, self.hover_bin = [], 0.0, None, False
+        self.empty: "tuple[str, str]" = ("", "")
+        self._ys = []
+        self.f_title = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
+        self.f_sub = tkfont.Font(root=self, family=FONT, size=9)
+        self.f_right = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
+        self.f_group = tkfont.Font(root=self, family=HEAD, size=9, weight="bold")
+        self.f_empty = tkfont.Font(root=self, family=HEAD, size=12, weight="bold")
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None, False))
+        self.bind("<Button-1>", self._click)
+        self._sb_init()
+
+    def set_rows(self, rows, keep=False):
+        self.rows = rows
+        if not keep:
+            self.offset = 0.0
+        self._ys = []
+        y = 0
+        for r in rows:
+            self._ys.append(y)
+            y += self.px(self.GROUP_H if r.get("kind") == "group" else self.ROW_H)
+        self._total = y
+        self._clamp()
+        self.redraw()
+
+    def _content_h(self):
+        return getattr(self, "_total", 0) + self.px(8)
+
+    def _clamp(self):
+        self.offset = max(0.0, min(self.offset, self._content_h() - self.winfo_height()))
+
+    def _wheel(self, e):
+        self.offset -= e.delta / 120 * self.px(60)
+        self._clamp()
+        self.redraw()
+
+    def _row_at(self, y):
+        y += self.offset
+        i = bisect.bisect_right(self._ys, y) - 1
+        if 0 <= i < len(self.rows):
+            h = self.px(self.GROUP_H if self.rows[i].get("kind") == "group" else self.ROW_H)
+            if y < self._ys[i] + h:
+                return i
+        return None
+
+    def _bin_box(self, i):
+        W = self.winfo_width()
+        y = self._ys[i] - self.offset
+        s = self.px(30)
+        return (W - self.px(24) - s, y + (self.px(self.ROW_H) - s) / 2, W - self.px(24), y + (self.px(self.ROW_H) + s) / 2)
+
+    def _motion(self, e):
+        if self._sb_set_hover(e.x):
+            self._set_hover(None, False)
+            return
+        i = self._row_at(e.y)
+        row = self.rows[i] if i is not None else None
+        bin_on = False
+        if row is not None and row.get("trash"):
+            b = self._bin_box(i)
+            bin_on = b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]
+        clickable = row is not None and (row.get("tick") is not None or row.get("open") or bin_on)
+        self.configure(cursor="hand2" if clickable else "")
+        self._set_hover(i if row is not None and row.get("kind") != "group" else None, bin_on)
+
+    def _set_hover(self, i, bin_on):
+        if (i, bin_on) != (self.hover, self.hover_bin):
+            self.hover, self.hover_bin = i, bin_on
+            self.redraw()
+
+    def _click(self, e):
+        if self._sb_press(e):
+            return
+        i = self._row_at(e.y)
+        if i is None:
+            return
+        row = self.rows[i]
+        if row.get("trash") and self.on_trash:
+            b = self._bin_box(i)
+            if b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]:
+                self.on_trash(row)
+                return
+        if row.get("tick") is not None and self.on_tick:
+            self.on_tick(row)
+        elif row.get("open") and self.on_open:
+            self.on_open(row)
+
+    @aa_drawn
+    def redraw(self):
+        self.delete("all")
+        c = getattr(self.app, "c", None)
+        W, H = self.winfo_width(), self.winfo_height()
+        if not c or W < 40:
+            return
+        px, bg = self.px, c["surface"]
+        self.configure(bg=bg)
+        if not self.rows:
+            t, s = self.empty
+            self.create_text(W / 2, H / 2 - px(12), text=t, font=self.f_empty, fill=c["text"])
+            self.create_text(W / 2, H / 2 + px(14), text=s, font=self.f_sub, fill=c["muted"], width=W - px(80),
+                             justify="center")
+            return
+        i0 = max(0, bisect.bisect_right(self._ys, self.offset) - 1)
+        for i in range(i0, len(self.rows)):
+            y = self._ys[i] - self.offset
+            if y > H:
+                break
+            r = self.rows[i]
+            if r.get("kind") == "group":
+                gh = px(self.GROUP_H)
+                self.create_text(px(20), y + gh * 0.62, text=r.get("title", ""), anchor="w", font=self.f_group,
+                                 fill=c["muted"])
+                if r.get("right"):
+                    self.create_text(W - px(24), y + gh * 0.62, text=r["right"], anchor="e", font=self.f_group,
+                                     fill=c["muted"])
+                continue
+            rh = px(self.ROW_H)
+            cy = y + rh / 2
+            if i == self.hover:
+                round_rect(self, px(8), y + px(3), W - px(8), y + rh - px(3), px(10),
+                           fill=blend(bg, c["text"], 0.05), outline="")
+            x = px(20)
+            if r.get("tick") is not None:
+                draw_tick_box(self, x, cy, px(18), "on" if r["tick"] else "off", c, px, bg=bg)
+                x += px(32)
+            if r.get("icon"):
+                draw_fs_glyph(self, r["icon"], x + px(12), cy, px(24), c["accent"] if r["icon"] == "folder" else c["muted"],
+                              bg)
+                x += px(36)
+            right_x = W - px(24)
+            if r.get("trash") and i == self.hover:
+                b = self._bin_box(i)
+                if self.hover_bin:
+                    round_rect(self, b[0], b[1], b[2], b[3], px(8), fill=blend(bg, c["bad"], 0.18), outline="")
+                draw_info_icon(self, "trash", (b[0] + b[2]) / 2, (b[1] + b[3]) / 2, px(18),
+                               c["bad"] if self.hover_bin else c["muted"])
+                right_x = b[0] - px(12)
+            room = right_x - x - px(130)
+            title = DriverList._fit(r.get("title", ""), self.f_title, max(px(60), room))
+            sub = DriverList._fit(r.get("sub", ""), self.f_sub, max(px(60), room))
+            dim = r.get("tick") is False
+            self.create_text(x, cy - px(9), text=title, anchor="w", font=self.f_title,
+                             fill=blend(bg, c["text"], 0.62) if dim else c["text"])
+            self.create_text(x, cy + px(10), text=sub, anchor="w", font=self.f_sub, fill=c["muted"])
+            if r.get("right"):
+                self.create_text(right_x, cy - px(8), text=r["right"], anchor="e", font=self.f_right,
+                                 fill=blend(bg, c["text"], 0.62) if dim else c["text"])
+            if r.get("right2"):
+                self.create_text(right_x, cy + px(11), text=r["right2"], anchor="e", font=self.f_sub, fill=c["muted"])
+            if r.get("bar") is not None:
+                bx0, bx1 = right_x - px(110), right_x
+                by = cy + px(22)
+                round_rect(self, bx0, by - px(2), bx1, by + px(2), px(2), fill=blend(bg, c["text"], 0.08), outline="")
+                if r["bar"] > 0.004:
+                    round_rect(self, bx0, by - px(2), bx0 + max(px(4), (bx1 - bx0) * r["bar"]), by + px(2), px(2),
+                               fill=c["accent"], outline="")
+            self.create_line(px(20), y + rh - 1, W - px(20), y + rh - 1, fill=blend(bg, c["text"], 0.06))
+        self._sb_draw(c, W, H)
+
+
+class ToolScanOrb(ScanOrb):
+    """The planet screen for one tool page: the page says what its steps are and does the work."""
+
+    def __init__(self, tab):
+        self.tab = tab
+        self.PLANET, self.HERO, self.START_LABEL = tab.PLANET, tab.HERO, tab.START_LABEL
+        self.MIN_SCAN_S = tab.MIN_SCAN_S
+        super().__init__(tab, tab.app)
+
+    def steps(self):
+        return self.tab.steps()
+
+    def step_result(self, key):
+        return self.tab.step_results.get(key)
+
+    def step_tick(self, key):
+        return self.tab.step_tick(key)
+
+    def toggle_step(self, key):
+        self.tab.toggle_step(key)
+
+    def busy_here(self):
+        return self.tab.scanning
+
+    def page_enabled(self):
+        return self.tab.can_start()
+
+    def start(self):
+        self.tab.start_scan()
+
+    def request_abort(self):
+        self.tab.abort_scan()
+
+    def step_tau(self, i):
+        return self.tab.STEP_TAU
+
+    def idle_hint(self):
+        return self.tab.HINT
+
+    def scan_hint(self, revealed):
+        return self.tab.status_line or ""
+
+    def finish_lines(self, total, failed):
+        return self.tab.finish_lines(total, failed)
+
+    def finish_hint(self, total, failed):
+        return "The scan didn't finish." if failed else self.tab.FINISH_HINT
+
+    def _advance(self, now, dt, anim):
+        frac = self.tab.progress_fraction()
+        if frac is None:
+            return super()._advance(now, dt, anim)
+        finished = self.final is not None
+        target = 1.0 if finished else min(0.97, frac)
+        cap = (now - self.scan_t0) / self.MIN_SCAN_S if anim else 1.0
+        target = min(target, cap)
+        self.disp += (target - self.disp) * (min(1.0, dt * 6) if anim else 1.0)
+        if finished and target >= 1.0 and self.disp > 0.996:
+            self.disp = 1.0
+            self.mode, self.fin_t = "finish", now
+
+
+class ToolTab(ttk.Frame):
+    """One of the Mole-style tools: a planet screen that runs a scan in the background, then
+    a header (what was found, the main action) over a ToolList. Subclasses fill in scan(),
+    rows() and act()."""
+
+    PLANET, HERO, START_LABEL, HINT, FINISH_HINT = "ocean", "", "Scan", "", "Here's what was found"
+    MIN_SCAN_S, STEP_TAU = 2.2, 2.0
+    ACTION = ""
+
+    def __init__(self, app, parent):
+        px = app.px
+        super().__init__(parent, style="App.TFrame")
+        self.app, self.px = app, px
+        self.scanning, self.result, self.status_line = False, None, ""
+        self.step_results = {}
+        self._cancel = threading.Event()
+        bar = ttk.Frame(self, style="App.TFrame")
+        bar.pack(fill="x", pady=(0, px(10)))
+        text = ttk.Frame(bar, style="App.TFrame")
+        text.pack(side="left", fill="x", expand=True)
+        self.head = ttk.Label(text, text="", style="ToolHead.TLabel")
+        self.head.pack(anchor="w")
+        self.sub = ttk.Label(text, text="", style="Muted.TLabel")
+        self.sub.pack(anchor="w", pady=(px(2), 0))
+        self.btn = GradientButton(bar, text=self.ACTION or "Go", style="Accent.TButton", command=self._act)
+        self.btn.pack(side="right")
+        self.extra = ttk.Frame(bar, style="App.TFrame")
+        self.extra.pack(side="right", padx=(0, px(14)))
+        again = ttk.Label(bar, text="Scan again", style="Link.TLabel", cursor="hand2")
+        again.pack(side="right", padx=(0, px(16)))
+        again.bind("<Button-1>", lambda _e: self.start_scan())
+        card = tk.Frame(self, highlightthickness=1, bd=0)
+        card.pack(fill="both", expand=True)
+        app._cards.append(card)
+        self.list = ToolList(card, app, on_tick=self._tick, on_open=self.open_row, on_trash=self.trash_row)
+        self.list.pack(fill="both", expand=True, padx=1, pady=1)
+        self.orb = ToolScanOrb(self)
+        self.orb.place(x=0, y=0, relwidth=1, relheight=1)
+        self.orb.kick()
+
+    # ---- what a tool fills in -------------------------------------------------------------------
+    def steps(self):
+        return []
+
+    def step_tick(self, key):
+        return None
+
+    def toggle_step(self, key):
+        pass
+
+    def can_start(self):
+        return True
+
+    def progress_fraction(self):
+        return None
+
+    def scan(self, cancel):
+        """Runs off the UI thread; returns the result (self.result)."""
+        return None
+
+    def count(self):
+        return 0
+
+    def finish_lines(self, total, failed):
+        return ("Scan failed", "") if failed else (str(total), "found")
+
+    def rows(self):
+        return []
+
+    def header(self):
+        return "", ""
+
+    def action_state(self):
+        """(button text, enabled)."""
+        return self.ACTION, False
+
+    def act(self):
+        pass
+
+    def open_row(self, row):
+        pass
+
+    def trash_row(self, row):
+        pass
+
+    # ---- running a scan -----------------------------------------------------------------------
+    def step(self, key, text, kind=None):
+        """A scan step has finished (safe from the worker thread)."""
+        self.app.ui(lambda: self.step_results.__setitem__(key, (text, kind)))
+
+    def start_scan(self):
+        if self.scanning or self.app.busy or not self.can_start():
+            return
+        self.scanning, self.step_results, self.status_line = True, {}, ""
+        self._cancel = threading.Event()
+        cancel = self._cancel
+        self.orb.begin_scan()
+
+        def work():
+            result, err = None, None
+            try:
+                result = self.scan(cancel)
+            except ScanCancelled:
+                self.app.ui(self._aborted)
+                return
+            except Exception as e:                        # shown on the planet screen and in the log
+                err = e
+            self.app.ui(lambda: self._done(result, err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def abort_scan(self):
+        self._cancel.set()
+
+    def _aborted(self):
+        self.scanning = False
+        self.orb.abort()
+
+    def _done(self, result, err):
+        self.scanning = False
+        if err is not None:
+            self.app.log(f"{self.HERO}: {err}")
+            self.orb.abort(note=f"The scan stopped: {err}")
+            return
+        self.result = result
+        self.refresh()
+        self.orb.finish(self.count(), False)
+
+    # ---- showing the result ---------------------------------------------------------------------
+    def refresh(self, keep=False):
+        h, s = self.header()
+        self.head.configure(text=h)
+        self.sub.configure(text=s)
+        text, ok = self.action_state()
+        self.btn.configure(text=text, state="normal" if ok else "disabled")
+        self.list.set_rows(self.rows(), keep=keep)
+
+    def _tick(self, row):
+        row["tick"] = not row["tick"]
+        item = row.get("item")
+        if isinstance(item, dict):
+            item["tick"] = row["tick"]
+        self.refresh(keep=True)
+
+    def _act(self):
+        if not self.scanning:
+            self.act()
+
+    def apply_colors(self, c):
+        self.list.redraw()
+        self.orb._draw()
+
+    def run_job(self, job, done):
+        """Run job() off the UI thread, then done(result or the exception) on it."""
+        self.app._set_busy(True)
+
+        def work():
+            try:
+                out = job()
+            except Exception as e:
+                out = e
+            self.app.ui(lambda: (self.app._set_busy(False), done(out)))
+        threading.Thread(target=work, daemon=True).start()
+
+
+def plural(n, word):
+    return f"{n:,} {word}" + ("" if n == 1 else "s")
+
+
+def fmt_age(days):
+    if days < 1:
+        return "today"
+    if days < 2:
+        return "yesterday"
+    if days < 60:
+        return f"{int(days)} days ago"
+    if days < 730:
+        return f"{int(days // 30)} months ago"
+    return f"{int(days // 365)} years ago"
+
+
+def protected_path(path):
+    """Folders Windows or every program needs: never offered for the Recycle Bin."""
+    p = os.path.normcase(os.path.abspath(path)).rstrip("\\")
+    if len(p) <= 3:                                   # a drive's root
+        return True
+    env = os.environ
+    keep = [env.get("SystemRoot", r"C:\Windows"), env.get("ProgramFiles", r"C:\Program Files"),
+            env.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), env.get("ProgramData", r"C:\ProgramData"),
+            os.path.dirname(os.path.expanduser("~")), os.path.expanduser("~"), env.get("APPDATA", ""),
+            env.get("LOCALAPPDATA", ""), os.path.join(os.path.expanduser("~"), "AppData")]
+    win = os.path.normcase(os.path.abspath(env.get("SystemRoot", r"C:\Windows")))
+    return p == win or p.startswith(win + os.sep) or any(
+        k and p == os.path.normcase(os.path.abspath(k)).rstrip("\\") for k in keep)
+
+
+class AnalyzeTab(ToolTab):
+    """Where the space went: pick a drive, then walk its folders, biggest first. A folder or
+    file can go to the Recycle Bin (never Windows' own folders)."""
+
+    PLANET, HERO, START_LABEL = "sun", "See what fills your drives", "Analyze"
+    HINT = "Pick a drive, then walk through its folders, biggest first. Nothing is removed unless you choose it."
+    FINISH_HINT = "Here's where the space went"
+    MIN_SCAN_S, ACTION = 2.6, "Up one level"
+
+    def __init__(self, app, parent):
+        try:
+            self.drives = list_drives()
+        except Exception:
+            self.drives = []
+        self.drive = self.drives[0]["letter"] if self.drives else "C:"
+        self.node, self._files, self._bytes = None, 0, 0
+        super().__init__(app, parent)
+        GradientButton(self.extra, text="Open in Explorer", command=self._explore).pack(side="left")
+
+    def steps(self):
+        return [(d["letter"], f"{d['letter']}  {d['label'] or 'Local Disk'} · {fmt_disk(d['used'])} used")
+                for d in self.drives]
+
+    def step_tick(self, key):
+        return key == self.drive
+
+    def toggle_step(self, key):
+        self.drive = key                                  # one drive at a time
+
+    def progress_fraction(self):
+        d = next((d for d in self.drives if d["letter"] == self.drive), None)
+        return min(1.0, self._bytes / d["used"]) if d and d["used"] else None
+
+    def scan(self, cancel):
+        self._files = self._bytes = 0
+
+        def progress(files, total, path):
+            self._files, self._bytes = files, total
+            self.status_line = f"{files:,} files · {fmt_disk(total)} · {path}"
+        root = self.drive + "\\"
+        node = analyze_tree(root, cancel, progress)
+        for d in self.drives:
+            self.step(d["letter"], fmt_disk(node.size) if d["letter"] == self.drive else "-")
+        return node
+
+    def count(self):
+        return self.result.size if self.result else 0
+
+    def finish_lines(self, total, failed):
+        return ("Scan failed", "") if failed else (fmt_disk(total), "of files")
+
+    def _done(self, result, err):
+        if result is not None:
+            self.node = result
+        super()._done(result, err)
+
+    def header(self):
+        n = self.node
+        if n is None:
+            return "", ""
+        return n.path, f"{fmt_disk(n.size)} · {plural(len(n.kids), 'folder')}, {plural(n.nfiles, 'file')} here · click a folder to open it"
+
+    def action_state(self):
+        return "Up one level", bool(self.node and self.node.parent)
+
+    def act(self):
+        if self.node and self.node.parent:
+            self.node = self.node.parent
+            self.refresh()
+
+    def rows(self):
+        n = self.node
+        if n is None:
+            return []
+        items = [("d", k.size, k) for k in n.kids] + [("f", sz, name) for sz, name in n.files]
+        items.sort(key=lambda t: -t[1])
+        top = max((t[1] for t in items), default=0) or 1
+        out = []
+        for kind, size, obj in items[:400]:
+            path = obj.path if kind == "d" else os.path.join(n.path, obj)
+            share = size / n.size * 100 if n.size else 0
+            out.append({"kind": "item", "icon": "folder" if kind == "d" else "file",
+                        "title": obj.name if kind == "d" else obj,
+                        "sub": (f"{plural(len(obj.kids), 'folder')}, {plural(obj.nfiles, 'file')}" if kind == "d" else "File")
+                               + ("  ·  some folders couldn't be read" if kind == "d" and obj.denied else ""),
+                        "right": fmt_disk(size), "right2": f"{share:.1f}%", "bar": size / top,
+                        "open": kind == "d", "trash": not protected_path(path), "path": path, "node": obj,
+                        "size": size})
+        if not out:
+            self.list.empty = ("Empty folder", "Nothing takes up space here.")
+        return out
+
+    def open_row(self, row):
+        if isinstance(row.get("node"), DiskNode):
+            self.node = row["node"]
+            self.refresh()
+
+    def _explore(self):
+        n = self.node
+        if n is not None:
+            try:
+                os.startfile(n.path)
+            except OSError:
+                pass
+
+    def trash_row(self, row):
+        path, size = row["path"], row["size"]
+        if protected_path(path):
+            return
+        if not messagebox.askyesno("Move to Recycle Bin",
+                                   f"Move this to the Recycle Bin?\n\n{path}\n{fmt_disk(size)}\n\n"
+                                   "You can restore it from the Recycle Bin.", parent=self.app):
+            return
+        parent = self.node
+
+        def done(out):
+            if isinstance(out, Exception):
+                messagebox.showerror("Move to Recycle Bin", f"It couldn't be moved:\n{out}", parent=self.app)
+                return
+            add_history(f"Moved to the Recycle Bin: {os.path.basename(path)}", f"{path} ({fmt_disk(size)})", kind="clean")
+            if isinstance(row.get("node"), DiskNode):
+                parent.kids.remove(row["node"])
+            else:
+                parent.files = [f for f in parent.files if f[1] != row["title"]]
+                parent.nfiles -= 1
+            p = parent
+            while p is not None:                          # every folder above gets smaller
+                p.size -= size
+                p = p.parent
+            self.refresh(keep=True)
+        self.run_job(lambda: recycle(path), done)
+
+
+class PurgeTab(ToolTab):
+    """Rebuildable leftovers in project folders (node_modules, Rust target, build output,
+    caches): grouped by project, deleted only when ticked. Anything changed this week starts
+    unticked."""
+
+    PLANET, HERO, START_LABEL = "ice", "Clear project leftovers", "Scan projects"
+    HINT = ("Finds build output and package folders in your projects (node_modules, target, dist, caches). "
+            "Your tools rebuild them when needed.")
+    FINISH_HINT = "Here's what can be rebuilt"
+    ACTION = "Delete"
+
+    def steps(self):
+        return [("find", "Project folders"), ("size", "Measuring leftovers")]
+
+    def scan(self, cancel):
+        found = []
+
+        def progress(path, n):
+            self.status_line = f"{n} found · {path}"
+        roots = purge_roots()
+        self.step("find", f"{len(roots)} folders")
+        found = find_project_artifacts(roots, cancel, progress)
+        for a in found:
+            a["tick"] = not a["recent"]
+        self.step("size", fmt_disk(sum(a["size"] for a in found)))
+        return found
+
+    def count(self):
+        return len(self.result or [])
+
+    def finish_lines(self, total, failed):
+        return ("Scan failed", "") if failed else (str(total), "leftover found" if total == 1 else "leftovers found")
+
+    def _chosen(self):
+        return [a for a in self.result or [] if a.get("tick")]
+
+    def header(self):
+        res = self.result or []
+        ch = self._chosen()
+        return (f"{fmt_disk(sum(a['size'] for a in res))} in {plural(len(res), 'leftover')}",
+                f"{len(ch)} ticked ({fmt_disk(sum(a['size'] for a in ch))}) · folders changed in the last "
+                f"{PURGE_RECENT_DAYS} days start unticked")
+
+    def action_state(self):
+        ch = self._chosen()
+        return (f"Delete {len(ch)} ({fmt_disk(sum(a['size'] for a in ch))})" if ch else "Delete"), bool(ch)
+
+    def rows(self):
+        res = self.result or []
+        if not res:
+            self.list.empty = ("Nothing to purge", "No build leftovers were found in your project folders.")
+            return []
+        out, home = [], os.path.expanduser("~")
+        for proj in dict.fromkeys(a["project"] for a in res):
+            items = [a for a in res if a["project"] == proj]
+            label = proj.replace(home, "~", 1) if proj.lower().startswith(home.lower()) else proj
+            out.append({"kind": "group", "title": label, "right": fmt_disk(sum(a["size"] for a in items))})
+            now = time.time()
+            for a in items:
+                age = fmt_age((now - a["newest"]) / 86400) if a["newest"] else "unknown"
+                out.append({"kind": "item", "icon": "folder", "title": a["name"], "tick": bool(a.get("tick")),
+                            "sub": f"{a['kind']} · changed {age}" + ("" if a["complete"] else " · size is an estimate"),
+                            "right": fmt_disk(a["size"]), "item": a})
+        return out
+
+    def act(self):
+        ch = self._chosen()
+        if not ch:
+            return
+        total = sum(a["size"] for a in ch)
+        if not messagebox.askyesno("Delete project leftovers",
+                                   f"Delete {len(ch)} folders ({fmt_disk(total)}) for good?\n\n"
+                                   + "\n".join(a["path"] for a in ch[:8]) + ("\n..." if len(ch) > 8 else "")
+                                   + "\n\nYour tools download or build them again when a project needs them.",
+                                   parent=self.app):
+            return
+
+        def job():
+            gone, failed = [], []
+            for a in ch:
+                try:
+                    remove_tree(a["path"])
+                    gone.append(a)
+                except OSError as e:
+                    failed.append((a, e))
+            return gone, failed
+
+        def done(out):
+            if isinstance(out, Exception):
+                messagebox.showerror("Delete project leftovers", str(out), parent=self.app)
+                return
+            gone, failed = out
+            freed = sum(a["size"] for a in gone)
+            if gone:
+                add_history(f"Purged {len(gone)} project leftovers", f"{fmt_disk(freed)} freed", kind="clean")
+            self.result = [a for a in self.result or [] if a not in gone]
+            self.refresh(keep=True)
+            if failed:
+                messagebox.showwarning("Delete project leftovers",
+                                       f"{len(failed)} couldn't be deleted (in use?):\n"
+                                       + "\n".join(a["path"] for a, _e in failed[:6]), parent=self.app)
+        self.run_job(job, done)
+
+
+class InstallersTab(ToolTab):
+    """Setup files left in Downloads, Desktop and Documents after the program was installed."""
+
+    PLANET, HERO, START_LABEL = "rock", "Clear old installers", "Find installers"
+    HINT = ("Finds setup files (.msi, setup.exe, disc images, installer zips) left in Downloads, Desktop and "
+            "Documents. They go to the Recycle Bin.")
+    FINISH_HINT = "Here are the installers"
+    ACTION = "Move to Recycle Bin"
+    MIN_SCAN_S = 1.8
+
+    def steps(self):
+        return [("look", "Downloads, Desktop, Documents")]
+
+    def scan(self, cancel):
+        found = find_installers(cancel)
+        for a in found:
+            a["tick"] = a["age_days"] >= 7
+        self.step("look", fmt_disk(sum(a["size"] for a in found)))
+        return found
+
+    def count(self):
+        return len(self.result or [])
+
+    def finish_lines(self, total, failed):
+        return ("Scan failed", "") if failed else (str(total), "installer found" if total == 1 else "installers found")
+
+    def _chosen(self):
+        return [a for a in self.result or [] if a.get("tick")]
+
+    def header(self):
+        res, ch = self.result or [], self._chosen()
+        return (f"{fmt_disk(sum(a['size'] for a in res))} in {plural(len(res), 'installer')}",
+                f"{len(ch)} ticked ({fmt_disk(sum(a['size'] for a in ch))}) · files from this week start unticked")
+
+    def action_state(self):
+        ch = self._chosen()
+        return (f"Move {len(ch)} to Recycle Bin" if ch else "Move to Recycle Bin"), bool(ch)
+
+    def rows(self):
+        res = self.result or []
+        if not res:
+            self.list.empty = ("No installers", "No setup files were found in Downloads, Desktop or Documents.")
+            return []
+        return [{"kind": "item", "icon": "file", "title": a["name"], "tick": bool(a.get("tick")),
+                 "sub": f"{a['kind']} · {a['where']} · {fmt_age(a['age_days'])}", "right": fmt_disk(a["size"]),
+                 "item": a} for a in res]
+
+    def act(self):
+        ch = self._chosen()
+        if not ch or not messagebox.askyesno(
+                "Move installers to the Recycle Bin",
+                f"Move {len(ch)} installers ({fmt_disk(sum(a['size'] for a in ch))}) to the Recycle Bin?\n\n"
+                "You can restore them from there.", parent=self.app):
+            return
+
+        def job():
+            gone, failed = [], []
+            for a in ch:
+                try:
+                    recycle(a["path"])
+                    gone.append(a)
+                except OSError as e:
+                    failed.append((a, e))
+            return gone, failed
+
+        def done(out):
+            if isinstance(out, Exception):
+                messagebox.showerror("Installers", str(out), parent=self.app)
+                return
+            gone, failed = out
+            if gone:
+                add_history(f"Moved {len(gone)} installers to the Recycle Bin",
+                            f"{fmt_disk(sum(a['size'] for a in gone))}", kind="clean")
+            self.result = [a for a in self.result or [] if a not in gone]
+            self.refresh(keep=True)
+            if failed:
+                messagebox.showwarning("Installers", f"{plural(len(failed), 'file')} couldn't be moved (in use?).",
+                                   parent=self.app)
+        self.run_job(job, done)
+
+
+class MaintenanceTab(ToolTab):
+    """Windows' own refresh jobs, Mole's Optimize for Windows: tick the ones to run on the
+    planet screen, press Optimize; each one's result shows as it finishes."""
+
+    PLANET, HERO, START_LABEL = "rust", "Tune up Windows", "Optimize"
+    HINT = "Tick the jobs to run. Each one is Windows' own tool; nothing is deleted that Windows can't rebuild."
+    FINISH_HINT = "Here's what was done"
+    ACTION = "Run again"
+    MIN_SCAN_S, STEP_TAU = 2.0, 3.0
+
+    def __init__(self, app, parent):
+        self.admin = bool(is_admin())
+        self.chosen = {"dns", "thumbs", "icons"} if self.admin else {"thumbs", "icons"}
+        if not self.admin:
+            more = [t for _k, t, _d, a, _f in MAINTENANCE if a]
+            self.HINT = (f"{len(more)} more jobs ({', '.join(more).lower()}) need administrator rights: after a "
+                         "run, press Restart as administrator to add them.")
+        self.outcome = []
+        super().__init__(app, parent)
+        if not self.admin:                       # the rest need it: offer to restart elevated
+            GradientButton(self.extra, text="Restart as administrator", command=self._elevate).pack(side="left")
+
+    def _elevate(self):
+        if relaunch_as_admin():
+            self.app.close_app()
+        else:
+            messagebox.showerror("Restart as administrator", "Windows didn't restart the app as administrator.",
+                                 parent=self.app)
+
+    def _jobs(self):
+        return [j for j in MAINTENANCE if not j[3] or self.admin]
+
+    def steps(self):
+        return [(k, t) for k, t, _d, _a, _f in self._jobs()]
+
+    def step_tick(self, key):
+        return key in self.chosen
+
+    def toggle_step(self, key):
+        self.chosen ^= {key}
+
+    def can_start(self):
+        return bool(self.chosen)
+
+    def scan(self, cancel):
+        out = []
+        for key, title, _d, _a, fn in self._jobs():
+            if cancel.is_set():
+                raise ScanCancelled()
+            if key not in self.chosen:
+                self.step(key, "skipped")
+                continue
+            self.status_line = title
+            try:
+                res, ok = fn(), True
+            except Exception as e:
+                res, ok = str(e) or e.__class__.__name__, False
+            self.step(key, "done" if ok else "failed", None if ok else "bad")
+            out.append((key, title, res, ok))
+        add_history(f"Maintenance: {sum(1 for o in out if o[3])} jobs done", "; ".join(f"{t}: {r}" for _k, t, r, _ok in out),
+                    kind="other")
+        return out
+
+    def count(self):
+        return sum(1 for o in self.result or [] if o[3])
+
+    def finish_lines(self, total, failed):
+        return ("Stopped", "") if failed else (str(total), "job done" if total == 1 else "jobs done")
+
+    def header(self):
+        res = self.result or []
+        bad = sum(1 for o in res if not o[3])
+        return (f"{len(res) - bad} of {len(res)} jobs done",
+                ("Some jobs need the app to run as administrator. " if not self.admin else "")
+                + (f"{bad} didn't work; the list says why." if bad else "Everything ran cleanly."))
+
+    def action_state(self):
+        return "Run again", True
+
+    def act(self):
+        self.start_scan()
+
+    def rows(self):
+        out = [{"kind": "item", "title": t, "sub": f"{r}" if ok else f"Didn't work: {r}",
+                "right": "Done" if ok else "Failed"} for k, t, r, ok in self.result or []]
+        if not self.admin:
+            out += [{"kind": "group", "title": "NEEDS ADMINISTRATOR"}] + [
+                {"kind": "item", "title": t, "sub": d, "right": "", "right2": "Needs administrator"}
+                for _k, t, d, a, _f in MAINTENANCE if a]
+        return out
 
 
 class GlassCatcher:
@@ -20075,12 +21012,22 @@ class App(tk.Tk):
         self.cleanup = CleanupPage(self, top)
         top.add(self.cleanup, text="Cleanup")
         self.cleaner, self.junk = self.cleanup.cleaner, self.cleanup.junk
+        self.tool_tabs = []
+        if DESIGN_THREE:                             # Mole-style tools (see ToolTab)
+            for title, cls in (("Analyze", AnalyzeTab), ("Purge", PurgeTab), ("Installers", InstallersTab)):
+                tab = cls(self, top)
+                top.add(tab, text=title)
+                self.tool_tabs.append(tab)
         self.uninstaller = UninstallTab(self, top)
         top.add(self.uninstaller, text="Uninstaller")
         self.shutdown_tab = ShutdownTab(self, top)
         top.add(self.shutdown_tab, text="Shutdown Scheduler")
         self.startup = StartupTab(self, top)        # under TOOLS, right after Shutdown Scheduler
         top.add(self.startup, text="Startup Apps")
+        if DESIGN_THREE:
+            self.maintenance = MaintenanceTab(self, top)
+            top.add(self.maintenance, text="Maintenance")
+            self.tool_tabs.append(self.maintenance)
         self.monitor_tab = MonitorTab(self, top)
         top.add(self.monitor_tab, text="Monitor")
         self.settings_tab = SettingsTab(self, top)
@@ -21471,6 +22418,9 @@ class App(tk.Tk):
             self.log_box.tag_configure(tag, foreground=col)
 
         self.cleanup.set_colors(c)
+        s.configure("ToolHead.TLabel", font=(HEAD, 15, "bold"), background=c["bg"], foreground=c["text"])
+        for t in getattr(self, "tool_tabs", ()):
+            t.apply_colors(c)
         self.cleaner.apply_colors(c)
         self.settings_tab.apply_colors(c)
         self.shutdown_tab.apply_colors(c)
@@ -21669,6 +22619,7 @@ class App(tk.Tk):
     # and, where they have one, the details link.)
     BARLESS_PAGES = ("Drivers", "Programs", "Python", ".NET", "VC++", "Cleanup", "Uninstaller")
     NO_PROGRESS_PAGES = ("Welcome", "Settings", "Monitor", "Shutdown Scheduler",
+                         "Analyze", "Purge", "Installers", "Maintenance",   # their planet screens show it
                          "Startup Apps",                 # its scan orb shows the progress
                          "Dashboard")                    # its header line says what Check everything is doing
 
