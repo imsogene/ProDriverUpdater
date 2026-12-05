@@ -11169,8 +11169,8 @@ class ScanOrb(tk.Canvas):
         elif self.mode == "finish" and now - self.fin_t >= (self.FINISH_S if anim else 0.9):
             self.lift_away()
         # the planet turns while the page works, easing up to speed and back down
-        # (one turn a minute at rest, one every 7 s while it works)
-        want = 2 * math.pi / (7.0 if self.mode in ("scan", "clean", "finish") else 60.0)
+        # (one turn every 12 s at rest, one every 4 s while it works)
+        want = 2 * math.pi / (4.0 if self.mode in ("scan", "clean", "finish") else 12.0)
         self.turn_v = getattr(self, "turn_v", 0.0)
         self.turn_v += (want - self.turn_v) * (min(1.0, dt * 1.8) if anim else 1.0)
         if anim:
