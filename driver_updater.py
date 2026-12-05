@@ -1,6 +1,6 @@
 """
-Driver Updater for Windows
---------------------------
+Orbit for Windows (formerly PRO Driver Updater)
+-----------------------------------------------
 Scans for driver updates through the Windows Update Agent (the same source
 Windows Update uses), shows them in a list, and installs ONLY the ones you tick.
 Also lists every driver currently installed (name, version, date, provider).
@@ -63,7 +63,7 @@ except ImportError:
             0,
             "The 'pywin32' package is missing.\n\nOpen Command Prompt and run:\n\n"
             "    pip install pywin32\n\nThen start this program again.",
-            "Driver Updater",
+            "Orbit",
             0x10,
         )
     except Exception:
@@ -87,11 +87,14 @@ FONT = "Segoe UI"       # body text  -> Inter when available
 
 # --------------------------------------------------------------------------
 # Updating the app itself, from the newest release on GitHub. A release carries the built
-# DriverUpdater.exe and DriverUpdater.exe.sha256 (make them with release.ps1). The app
+# Orbit.exe and Orbit.exe.sha256 (make them with release.ps1; it also attaches the same files
+# as DriverUpdater.exe for copies from before the rename, 1.2.0 and older). The app
 # compares versions, downloads the new exe, checks it, and swaps it in while closed.
 # --------------------------------------------------------------------------
+# Don't rename the GitHub repo: copies from before 1.3.0 only accept downloads from this one.
 UPDATE_REPO = "imsogene/ProDriverUpdater"
-UPDATE_ASSET = "DriverUpdater.exe"
+UPDATE_ASSET = "Orbit.exe"
+UPDATE_ASSET_OLD = "DriverUpdater.exe"         # the name releases used before the rename
 UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 UPDATE_PAGE = f"https://github.com/{UPDATE_REPO}/releases"
 UPDATE_DOWNLOAD_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
@@ -107,7 +110,7 @@ class UpdateError(Exception):
 
 
 def is_frozen_app():
-    """True when running as the built DriverUpdater.exe (which can replace itself)."""
+    """True when running as the built Orbit.exe (which can replace itself)."""
     return bool(getattr(sys, "frozen", False)) and sys.executable.lower().endswith(".exe")
 
 
@@ -149,8 +152,9 @@ def fetch_latest_release(timeout=15):
     if not re.search(r"\d", tag):
         raise UpdateError("fail", f"The newest release has no version number in its tag ({tag or 'none'}).")
     assets = {str(a.get("name", "")).lower(): a for a in rel.get("assets") or []}
-    exe = assets.get(UPDATE_ASSET.lower())
-    sha = assets.get(UPDATE_ASSET.lower() + ".sha256")
+    name = UPDATE_ASSET.lower() if UPDATE_ASSET.lower() in assets else UPDATE_ASSET_OLD.lower()
+    exe = assets.get(name)
+    sha = assets.get(name + ".sha256")
     published = None
     try:
         published = datetime.datetime.strptime(str(rel.get("published_at")), "%Y-%m-%dT%H:%M:%SZ")
@@ -177,10 +181,10 @@ def download_update(rel, progress, cancelled):
         raise UpdateError("bad", f"The release has no {UPDATE_ASSET} to download.")
     folder = os.path.join(tempfile.gettempdir(), "ProDriverUpdater-update")
     os.makedirs(folder, exist_ok=True)
-    dest = os.path.join(folder, f"DriverUpdater-{re.sub(r'[^0-9A-Za-z.]', '', rel['version'])}.exe")
+    dest = os.path.join(folder, f"Orbit-{re.sub(r'[^0-9A-Za-z.]', '', rel['version'])}.exe")
     part = dest + ".part"
     digest, done = hashlib.sha256(), 0
-    headers = {"User-Agent": f"PRO-Driver-Updater/{APP_VERSION}"}
+    headers = {"User-Agent": f"Orbit/{APP_VERSION}"}
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r, \
                 open(part, "wb") as f:
@@ -230,7 +234,7 @@ def install_update(new_exe, wait_pid=None):
     wait_pid = int(wait_pid or os.getpid())
     target = sys.executable
     if not is_frozen_app():
-        raise UpdateError("fail", "Updating replaces DriverUpdater.exe; this copy runs from source.")
+        raise UpdateError("fail", "Updating replaces Orbit.exe; this copy runs from source.")
     if not (os.path.isfile(new_exe) and os.access(os.path.dirname(target) or ".", os.W_OK)):
         raise UpdateError("fail", "Windows won't let the app replace its own file in this folder.")
     helper = os.path.join(os.path.dirname(new_exe), "install-update.cmd")
@@ -2361,16 +2365,15 @@ def windows_animations_on():
 
 
 class SideLogo(tk.Canvas):
-    """The sidebar's logo, drawn: a round purple badge with the chip symbol, and beside it a
-    small 'PRO' over a bold 'Driver Updater'. The collapsed rail shows the badge alone."""
+    """The sidebar's logo, drawn: the Orbit mark (a black hole with a ring round it), and beside
+    it the name, Orbit, in bold. The collapsed rail shows the badge alone."""
 
     def __init__(self, parent, px):
         super().__init__(parent, width=px(210), height=px(36), highlightthickness=0, bd=0)
         self.px, self.c, self.compact, self.dim = px, None, False, 0.0
         self._aa_p = None
         self.f_small = tkfont.Font(root=self, family=FONT, size=8, weight="bold")     # (the chip symbol's too)
-        self.f_pro = tkfont.Font(root=self, family=FONT, size=7, weight="bold")
-        self.f_name = tkfont.Font(root=self, family=HEAD, size=12, weight="bold")
+        self.f_name = tkfont.Font(root=self, family=HEAD, size=15, weight="bold")
 
     def show(self, c, compact, dim=0.0):
         """Colours, full or badge-only, and how greyed out (0..1) the sidebar is."""
@@ -2389,15 +2392,11 @@ class SideLogo(tk.Canvas):
         grey = lambda col: blend(col, blend(bg, c["side_fg"], 0.5), 0.8 * self.dim)   # noqa: E731
         h = int(self.cget("height"))
         r = px(15)
-        cx, cy = px(16), h / 2
-        p.radial(cx, cy, r, grey("#6444ee"), grey("#b790ff"), cx + r * 0.55, cy - r * 0.6, 0.0)
-        SideNav._icon(self, "Drivers", cx, cy, "#ffffff", grey("#8a5fff"))   # type: ignore[arg-type]
+        cx, cy = px(17), h / 2
+        draw_orbit_glyph(self, cx, cy, r * 2.05, grey(c["text"]), max(1.0, px(1.6)))
         if not self.compact:
             tx = px(44)
-            self.create_text(tx, cy - px(10), anchor="w", text="\u2009".join("PRO"), font=self.f_pro,
-                             fill=grey(c["side_hi"]))
-            self.create_text(tx, cy + px(5), anchor="w", text="Driver Updater", font=self.f_name,
-                             fill=grey(c["text"]))
+            self.create_text(tx, cy, anchor="w", text=APP_NAME, font=self.f_name, fill=grey(c["text"]))
 
 
 class SideWho(tk.Canvas):
@@ -7391,7 +7390,7 @@ class StartupDetails(tk.Canvas):
                                    "and your sign-in stays quick."))
             wfill, wcol = blend(surf, c["muted"], 0.10), c["muted"]
         else:
-            why = ("Windows hasn't measured this app's startup impact. Run PRO Driver Updater as "
+            why = ("Windows hasn't measured this app's startup impact. Run Orbit as "
                    "administrator to see it." if tab.impact_info == "admin" else
                    "Windows hasn't measured this app's startup impact yet. It does after a restart.")
             wfill, wcol = blend(surf, c["muted"], 0.10), c["muted"]
@@ -11882,7 +11881,7 @@ def schedule_shutdown(seconds):
     seconds = int(max(1, min(SHUTDOWN_MAX_SECONDS, seconds)))
     run_cmd([SHUTDOWN_EXE, "/a"], timeout=30)          # clear an old one (error if none: fine)
     rc, out, err = run_cmd([SHUTDOWN_EXE, "/s", "/t", str(seconds),
-                            "/c", "Scheduled shutdown set in PRO Driver Updater."], timeout=30)
+                            "/c", f"Scheduled shutdown set in {APP_NAME}."], timeout=30)
     if rc == 0:
         return True, ""
     return False, (err or out or f"shutdown.exe exit code {rc}").strip()
@@ -11932,7 +11931,7 @@ def schedule_power(action, seconds):
     _cancel_power_task()
     if action in ("shutdown", "restart"):
         rc, out, err = run_cmd([SHUTDOWN_EXE, "/s" if action == "shutdown" else "/r", "/t", str(seconds),
-                                "/c", f"Scheduled {action} set in PRO Driver Updater."], timeout=30)
+                                "/c", f"Scheduled {action} set in {APP_NAME}."], timeout=30)
         return (True, "") if rc == 0 else (False, (err or out or f"shutdown.exe exit code {rc}").strip())
     if action == "hibernate" and not hibernate_available():
         return False, ("Hibernation is turned off on this PC. Turn it on with 'powercfg /hibernate on' "
@@ -11955,7 +11954,7 @@ def _register_power_task(action, seconds):
         " $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited;"
         " $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;"
         f" Register-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName {_ps_quote(POWER_TASK)}"
-        " -Description 'Set in PRO Driver Updater (Shutdown Scheduler).'"
+        f" -Description 'Set in {APP_NAME} (Shutdown Scheduler).'"
         " -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null")
     try:
         rc, out, err = _powershell(script, timeout=60)
@@ -12842,7 +12841,7 @@ class ShutdownTab(ttk.Frame):
             return
         c, px = self.app.c, self.app.px
         w = self._warn_win = tk.Toplevel(self.app)
-        w.title("PRO Driver Updater")
+        w.title(APP_NAME)
         w.attributes("-topmost", True)
         w.resizable(False, False)
         w.configure(bg=c["surface"])
@@ -13869,7 +13868,7 @@ class TrayIcon:
     reaches Tk through app.ui."""
 
     WM_TRAY = 0x8001                       # WM_APP + 1: the icon's mouse messages
-    MENU = ((1, "Open PRO Driver Updater"), (2, "Check everything now"), (0, ""), (3, "Quit"))
+    MENU = ((1, f"Open {APP_NAME}"), (2, "Check everything now"), (0, ""), (3, "Quit"))
 
     def __init__(self, app, on_open, on_menu):
         from ctypes import wintypes as w
@@ -13945,7 +13944,7 @@ class TrayIcon:
                         ("lpszClassName", w.LPCWSTR)]
         wc = WNDCLASSW(lpfnWndProc=self._proc, lpszClassName="ProDriverUpdaterTray")
         u.RegisterClassW(ctypes.byref(wc))
-        self.hwnd = u.CreateWindowExW(0, "ProDriverUpdaterTray", "PRO Driver Updater tray", 0, 0, 0, 0, 0,
+        self.hwnd = u.CreateWindowExW(0, "ProDriverUpdaterTray", f"{APP_NAME} tray", 0, 0, 0, 0, 0,
                                       None, None, None, None)
         size = u.GetSystemMetrics(49) or 16                  # SM_CXSMICON: the tray's icon size
         best = min(APP_ICON_PNG, key=lambda s: (s < size, abs(s - size)))
@@ -13979,7 +13978,7 @@ class TrayIcon:
         nid.cbSize = ctypes.sizeof(self.NID)
         nid.hWnd, nid.uID = self.hwnd, 1
         nid.uFlags = 0x01 | 0x02 | 0x04                      # MESSAGE | ICON | TIP
-        nid.uCallbackMessage, nid.hIcon, nid.szTip = self.WM_TRAY, self._icon, "PRO Driver Updater"
+        nid.uCallbackMessage, nid.hIcon, nid.szTip = self.WM_TRAY, self._icon, APP_NAME
         if title or text:
             nid.uFlags |= 0x10                               # NIF_INFO: a Windows notification
             nid.szInfoTitle, nid.szInfo = title[:63], text[:255]
@@ -14025,7 +14024,7 @@ def windows_popup(title, text, level="Warning"):
     script = ("Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;"
               "$n = New-Object System.Windows.Forms.NotifyIcon;"
               f"$n.Icon = [System.Drawing.SystemIcons]::{'Warning' if level == 'Warning' else 'Information'};"
-              f"$n.Text = 'PRO Driver Updater'; $n.Visible = $true;"
+              f"$n.Text = '{APP_NAME}'; $n.Visible = $true;"
               f"$n.ShowBalloonTip(10000, {_ps_quote(title)}, {_ps_quote(text)}, '{level}');"
               "Start-Sleep -Seconds 12; $n.Dispose()")
     try:
@@ -14619,7 +14618,7 @@ class SettingsTab(ttk.Frame):
         app._cards.append(about)
         ai = ttk.Frame(about, style="Card.TFrame", padding=(px(22), px(18)))
         ai.pack(fill="x")
-        self.about_title = ttk.Label(ai, text="About PRO Driver Updater", style="CardText.TLabel",
+        self.about_title = ttk.Label(ai, text=f"About {APP_NAME}", style="CardText.TLabel",
                                      font=(HEAD, 11, "bold"))
         self.about_title.pack(anchor="w")
         self.about_version = ttk.Label(ai, text=f"Current Version: {APP_VERSION}", style="CardText.TLabel")
@@ -17538,8 +17537,8 @@ def palette_items(app, q):
          lambda: open_system_restore(app), "system restore rollback restore point undo driver"),
         ("Activity history", "Everything this app changed, with Undo", "Dashboard",
          app.show_history, "history activity log undo changes recent revert"),
-        ("Check for app updates of PRO Driver Updater", "Settings · About", "Settings",
-         go("Settings", lambda: app.settings_tab.update_panel.check()), "update pro driver updater version about new"),
+        (f"Check for app updates of {APP_NAME}", "Settings · About", "Settings",
+         go("Settings", lambda: app.settings_tab.update_panel.check()), "update orbit pro driver updater version about new"),
     ]
     items: "list[dict[str, typing.Any]]" = [dict(label=a, sub=s, icon=i, run=r, words=f"{a} {w}".lower())
                                             for a, s, i, r, w in acts]
@@ -18321,7 +18320,7 @@ class DashboardTab(ttk.Frame):
                 else "Everything checked is up to date. ")
         if score is not None:
             text += f"PC health {score}/100 ({health_word(score)})."
-        windows_popup("PRO Driver Updater: check finished", text, "Warning" if n else "Info")
+        windows_popup(f"{APP_NAME}: check finished", text, "Warning" if n else "Info")
         app.log("Automatic check finished: " + text)
         if app.state() in ("iconic", "withdrawn"):
             # nothing to see: close soon. Something found: wait in the tray a while, so clicking
@@ -18988,7 +18987,7 @@ class WelcomePage(tk.Canvas):
         # heading
         e0 = ent(0.0, 0.5)
         hy = px(30) + (1 - e0) * px(18)
-        self.create_text(W / 2, hy, text="Welcome to PRO Driver Updater", font=self._font("h1", px(27), True),
+        self.create_text(W / 2, hy, text=f"Welcome to {APP_NAME}", font=self._font("h1", px(27), True),
                          fill=blend(bg, blend(c["text"], c["muted"], 0.5 * dimv), e0))
         self.create_text(W / 2, hy + px(36), font=self._font("h2", px(14)),
                          text="What would you like to do today? Pick a card to get started.",
@@ -19292,7 +19291,7 @@ def section_palette(theme, section):
 
 
 def draw_chip_glyph(cv, cx, cy, s, col, width):
-    """The app's mark in the tab bar: a chip (a rounded square with pins)."""
+    """The old mark (a chip with pins), from before the rename to Orbit."""
     h = s * 0.30
     round_rect(cv, cx - h, cy - h, cx + h, cy + h, s * 0.08, fill="", outline=col, width=width)
     cv.create_oval(cx - s * 0.10, cy - s * 0.10, cx + s * 0.10, cy + s * 0.10, fill="", outline=col, width=width)
@@ -19301,6 +19300,37 @@ def draw_chip_glyph(cv, cx, cy, s, col, width):
         for x0, y0, x1, y1 in ((cx + o, cy - h, cx + o, cy - s * 0.46), (cx + o, cy + h, cx + o, cy + s * 0.46),
                                (cx - h, cy + o, cx - s * 0.46, cy + o), (cx + h, cy + o, cx + s * 0.46, cy + o)):
             cv.create_line(x0, y0, x1, y1, fill=col, width=width, capstyle="round")
+
+ORBIT_TILT = math.radians(-20)
+
+
+def _orbit_ring_pts(cx, cy, a, b, front, n=28):
+    """Points along half of Orbit's tilted ring: the front half (crossing in front of the hole)
+    or the back half (behind it)."""
+    ca, sa = math.cos(ORBIT_TILT), math.sin(ORBIT_TILT)
+    t0 = 0.0 if front else math.pi
+    pts = []
+    for k in range(n + 1):
+        t = t0 + math.pi * k / n
+        x, y = a * math.cos(t), b * math.sin(t)
+        pts += [cx + x * ca - y * sa, cy + x * sa + y * ca]
+    return pts
+
+
+def draw_orbit_glyph(cv, cx, cy, s, col, width, hole="#050507"):
+    """The app's mark, Orbit: a black hole (a dark disc edged in col) with a tilted ring round
+    it; the ring's back half hides behind the hole and its front half crosses over it."""
+    r, a, b = s * 0.30, s * 0.56, s * 0.19
+    cv.create_line(*_orbit_ring_pts(cx, cy, a, b, False), fill=col, width=width, capstyle="round")
+    cv.create_oval(cx - r, cy - r, cx + r, cy + r, fill=hole, outline=col, width=width)
+    front = _orbit_ring_pts(cx, cy, a, b, True)
+    inside = []                                   # a dark gap round the ring where it crosses the hole
+    for i in range(0, len(front), 2):
+        if math.hypot(front[i] - cx, front[i + 1] - cy) < r - width:
+            inside += front[i:i + 2]
+    if len(inside) >= 4:
+        cv.create_line(*inside, fill=hole, width=width * 3, capstyle="round")
+    cv.create_line(*front, fill=col, width=width, capstyle="round")
 
 
 def draw_gear_glyph(cv, cx, cy, s, col, width):
@@ -19316,7 +19346,7 @@ def draw_gear_glyph(cv, cx, cy, s, col, width):
 
 
 class SectionBar(tk.Canvas):
-    """The pill tab bar across the top: the logo chip (Welcome), the five sections, and a
+    """The pill tab bar across the top: the Orbit mark (Welcome), the five sections, and a
     gear (Settings). The open one is a solid white pill with dark text. When the section
     changes the pill glides across (its front edge leading, the back catching up, so it
     stretches a little on the way) and the bar fades into the new section's colour."""
@@ -19474,7 +19504,7 @@ class SectionBar(tk.Canvas):
                 cover = max(0.0, min(b, pill[1]) - max(a, pill[0])) / max(1.0, b - a)
             col = blend(blend(ink, ink_hi, self.hov.get(k, 0.0)), ink_on, cover)
             if kind == "disc":
-                (draw_chip_glyph if k == "Welcome" else draw_gear_glyph)(
+                (draw_orbit_glyph if k == "Welcome" else draw_gear_glyph)(
                     self, (a + b) / 2, cy, chip * 0.62, col, max(1.0, px(1.5)))
             else:
                 self.create_text((a + b) / 2, cy, text=k, font=self.f_tab, fill=col)
@@ -20138,7 +20168,8 @@ class AnalyzeTab(ToolTab):
             if isinstance(out, Exception):
                 messagebox.showerror("Move to Recycle Bin", f"It couldn't be moved:\n{out}", parent=self.app)
                 return
-            add_history(f"Moved to the Recycle Bin: {os.path.basename(path)}", f"{path} ({fmt_disk(size)})", kind="clean")
+            add_history(f"Moved to the Recycle Bin: {os.path.basename(path)}", f"{path} ({fmt_disk(size)})", kind="clean",
+                        undo={"type": "recycle", "path": path})
             if isinstance(row.get("node"), DiskNode):
                 parent.kids.remove(row["node"])
             else:
@@ -20175,7 +20206,7 @@ class PurgeTab(ToolTab):
         self.step("find", f"{len(roots)} folders")
         found = find_project_artifacts(roots, cancel, progress)
         for a in found:
-            a["tick"] = not a["recent"]
+            a["tick"] = not a["recent"] and not a.get("keep")
         self.step("size", fmt_disk(sum(a["size"] for a in found)))
         return found
 
@@ -20328,7 +20359,8 @@ class InstallersTab(ToolTab):
             gone, failed = out
             if gone:
                 add_history(f"Moved {len(gone)} installers to the Recycle Bin",
-                            f"{fmt_disk(sum(a['size'] for a in gone))}", kind="clean")
+                            f"{fmt_disk(sum(a['size'] for a in gone))}", kind="clean",
+                            undo={"type": "recycle", "path": gone[0]["path"]} if len(gone) == 1 else None)
             self.result = [a for a in self.result or [] if a not in gone]
             self.refresh(keep=True)
             if failed:
@@ -23331,8 +23363,8 @@ def main():
     except Exception:
         write_crash_log("start-up", traceback.format_exc())
         ctypes.windll.user32.MessageBoxW(
-            0, "PRO Driver Updater ran into a problem and has to close.\n\nDetails were saved to:\n"
-            + crash_log_path(), "PRO Driver Updater", 0x10)
+            0, f"{APP_NAME} ran into a problem and has to close.\n\nDetails were saved to:\n"
+            + crash_log_path(), APP_NAME, 0x10)
 
 
 if __name__ == "__main__":

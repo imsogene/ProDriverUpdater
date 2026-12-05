@@ -1,14 +1,15 @@
-# Publish a new version of PRO Driver Updater, so the app's Settings > About update panel
+# Publish a new version of Orbit (formerly PRO Driver Updater), so the app's Settings > About update panel
 # can install it.
 #
 #   1. Raise APP_VERSION in pdu_core.py (e.g. "1.2.0"), commit and push.
 #   2. Run:  powershell -ExecutionPolicy Bypass -File .\release.ps1
 #            (optional: -Notes "- Faster scans`n- New update panel")
 #
-# It builds DriverUpdater.exe, writes DriverUpdater.exe.sha256 (the app checks downloads
-# against it), tags the commit (v1.2.0) and pushes the tag. With the GitHub CLI ('gh')
+# It builds Orbit.exe, writes Orbit.exe.sha256 (the app checks downloads against it), adds
+# the same two files named DriverUpdater.exe(.sha256) so copies from before the rename
+# (1.2.0 and older, which look for that name) can still update, tags the commit (v1.2.0) and pushes the tag. With the GitHub CLI ('gh')
 # signed in it also publishes the release; otherwise it opens GitHub's "new release" page
-# and the folder with both files, ready to drag in. The repository must be public for the
+# and the folder with all four files, ready to drag in. The repository must be public for the
 # app to see releases.
 param([string]$Notes = "")
 
@@ -20,7 +21,7 @@ $m = Select-String -Path "pdu_core.py" -Pattern '^APP_VERSION = "([0-9][0-9.]*)"
 if (-not $m) { throw "APP_VERSION not found in pdu_core.py" }
 $version = $m.Matches[0].Groups[1].Value
 $tag = "v$version"
-Write-Host "Releasing PRO Driver Updater $version ($tag)" -ForegroundColor Cyan
+Write-Host "Releasing Orbit $version ($tag)" -ForegroundColor Cyan
 
 # The release must match what is on GitHub: no uncommitted changes, everything pushed.
 if (git status --porcelain --untracked-files=no) { throw "There are uncommitted changes. Commit (and push) them first." }
@@ -33,26 +34,30 @@ $started = Get-Date
 $env:NOPAUSE = "1"
 cmd /c "`"$PSScriptRoot\build_exe.bat`""          # full path: some shells don't search the current folder
 if ($LASTEXITCODE -ne 0) { throw "The build failed (see above)." }
-$exe = Get-Item "DriverUpdater.exe" -ErrorAction SilentlyContinue
-if (-not $exe -or $exe.LastWriteTime -lt $started) { throw "The build didn't produce a new DriverUpdater.exe." }
+$exe = Get-Item "Orbit.exe" -ErrorAction SilentlyContinue
+if (-not $exe -or $exe.LastWriteTime -lt $started) { throw "The build didn't produce a new Orbit.exe." }
 
 # Release files: the exe and its SHA-256
 $out = Join-Path $PSScriptRoot "release\$tag"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-Copy-Item $exe.FullName (Join-Path $out "DriverUpdater.exe") -Force
-$hash = (Get-FileHash (Join-Path $out "DriverUpdater.exe") -Algorithm SHA256).Hash.ToLower()
-[System.IO.File]::WriteAllText((Join-Path $out "DriverUpdater.exe.sha256"), "$hash  DriverUpdater.exe`n")
+$hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+$files = @()
+foreach ($name in @("Orbit.exe", "DriverUpdater.exe")) {     # the old name: for 1.2.0 and older
+    Copy-Item $exe.FullName (Join-Path $out $name) -Force
+    [System.IO.File]::WriteAllText((Join-Path $out "$name.sha256"), "$hash  $name`n")
+    $files += (Join-Path $out $name), (Join-Path $out "$name.sha256")
+}
 Write-Host "Built: $([math]::Round($exe.Length / 1MB, 1)) MB, SHA-256 $hash"
 
 # Tag the commit and push the tag
-git tag -a $tag -m "PRO Driver Updater $version"
+git tag -a $tag -m "Orbit $version"
 git push origin $tag
 
-$title = "PRO Driver Updater $version"
+$title = "Orbit $version"
 if (Get-Command gh -ErrorAction SilentlyContinue) {
     $notesFile = Join-Path $out "notes.md"
     [System.IO.File]::WriteAllText($notesFile, $(if ($Notes) { $Notes } else { "Version $version" }))
-    gh release create $tag (Join-Path $out "DriverUpdater.exe") (Join-Path $out "DriverUpdater.exe.sha256") `
+    gh release create $tag @files `
         --repo $repo --title $title --notes-file $notesFile
     Write-Host "Published: https://github.com/$repo/releases/tag/$tag" -ForegroundColor Green
 } else {
@@ -61,8 +66,9 @@ if (Get-Command gh -ErrorAction SilentlyContinue) {
     Start-Process explorer.exe $out
     Write-Host ""
     Write-Host "Last step, in the browser page that just opened:" -ForegroundColor Yellow
-    Write-Host "  1. Drag BOTH files from the folder that opened into 'Attach binaries':"
-    Write-Host "       DriverUpdater.exe   and   DriverUpdater.exe.sha256"
+    Write-Host "  1. Drag ALL FOUR files from the folder that opened into 'Attach binaries':"
+    Write-Host "       Orbit.exe, Orbit.exe.sha256, DriverUpdater.exe, DriverUpdater.exe.sha256"
+    Write-Host "       (the DriverUpdater pair lets copies from before the rename update)"
     Write-Host "  2. Write what's new (one change per line, starting with '- ')."
     Write-Host "  3. Press 'Publish release'."
 }

@@ -1,10 +1,10 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Build DriverUpdater.exe
+title Build Orbit.exe
 
 echo ============================================
-echo   Building DriverUpdater.exe
+echo   Building Orbit.exe
 echo ============================================
 echo.
 
@@ -52,7 +52,7 @@ set "TRIES=0"
 :build
 set /a TRIES+=1
 %AFF% %PY% -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin ^
-    --name DriverUpdater %ICON% ^
+    --name Orbit %ICON% ^
     --hidden-import win32com.client --hidden-import pythoncom --hidden-import pywintypes --hidden-import win32timezone ^
     driver_updater.py
 if errorlevel 1 (
@@ -66,15 +66,15 @@ if errorlevel 1 (
 
 echo.
 echo [3/3] Finishing up...
-copy /y "dist\DriverUpdater.exe" "DriverUpdater.exe" >nul
+copy /y "dist\Orbit.exe" "Orbit.exe" >nul
 if errorlevel 1 goto :fail
 rmdir /s /q build 2>nul
 rmdir /s /q dist 2>nul
-del /q DriverUpdater.spec 2>nul
+del /q Orbit.spec 2>nul
 
 echo.
 echo ============================================
-echo   Done!  DriverUpdater.exe is in this folder:
+echo   Done!  Orbit.exe is in this folder:
 echo   %~dp0
 echo ============================================
 echo.

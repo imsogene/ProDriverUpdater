@@ -1,4 +1,18 @@
-# Handoff: PRO Driver Updater (as of 30 Nov 2026)
+# Handoff: Orbit, formerly PRO Driver Updater (as of 4 Dec 2026)
+
+## The rename to Orbit (4 Dec 2026, not released yet)
+- The name the user sees is `APP_NAME = "Orbit"` in `pdu_core.py`. Every title, message and tooltip uses it.
+- **The mark:** a black hole with a tilted ring round it. In the app it's `draw_orbit_glyph` (top tab bar and
+  sidebar); the window/taskbar icon is `APP_ICON_PNG` in `pdu_art.py` and `app_icon.ico` (the exe's icon),
+  both made by `tools/make_orbit_icon.py` (needs Pillow).
+- **Kept on purpose, don't rename:** the GitHub repo `imsogene/ProDriverUpdater` (1.2.0 only accepts downloads
+  from that address), the Task Scheduler folder `\PRO Driver Updater\` (delays and schedules made by older
+  versions live there) and `%APPDATA%\ProDriverUpdater` (settings and history).
+- **Self-update:** the build is now `Orbit.exe`. `release.ps1` attaches it under both names (`Orbit.exe` and
+  `DriverUpdater.exe`, each with its `.sha256`) so copies from before the rename still update. The app looks
+  for `Orbit.exe` first and falls back to the old name.
+- The single-instance check now matches only Tk windows titled "Orbit", so another program called Orbit
+  can't block the app from opening.
 
 ## Where things stand
 - **Released:** v1.2.0 is published on GitHub (https://github.com/imsogene/ProDriverUpdater, public repo). The exe and its `.sha256` are attached. The app's update panel finds the release, downloads it and verifies the checksum.

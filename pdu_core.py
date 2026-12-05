@@ -1,4 +1,4 @@
-"""PRO Driver Updater: the work behind the pages, without any window. Drivers (Windows
+"""Orbit: the work behind the pages, without any window. Drivers (Windows
 Update, Intel, NVIDIA, AMD, backups), programs and runtimes (winget, Python, .NET, VC++),
 clean-up, uninstalling, startup apps, the change history, junk finding, settings, the crash
 log, scheduled checks and the app's own updates. driver_updater.py (the window) imports
@@ -40,7 +40,8 @@ import pythoncom
 import win32com.client
 
 APP_VERSION = "1.2.0"   # bump for every release; the GitHub release tag must match (v1.2.0)
-APP_WINDOW_TITLE = "Gene's Driver Updater"   # also how a second copy of the app finds this one
+APP_NAME = "Orbit"                          # the app's name everywhere the user sees it (was PRO Driver Updater)
+APP_WINDOW_TITLE = APP_NAME                  # also how a second copy of the app finds this one
 THEME_NAMES = ("dark", "light")    # the window's PALETTES
 SHUTDOWN_MAX_SECONDS = 315360000            # Windows' limit for /t (10 years)
 
@@ -255,7 +256,7 @@ def install_driver_updates(update_ids, log):
         pythoncom.CoUninitialize()
 
 
-RESTORE_POINT_NAME = "Before driver update (PRO Driver Updater)"
+RESTORE_POINT_NAME = f"Before driver update ({APP_NAME})"
 
 # Makes a restore point and proves it exists. Windows normally skips a new one when another
 # was made in the last 24 hours (SystemRestorePointCreationFrequency); that limit is lifted
@@ -2304,8 +2305,13 @@ def recycle(path):
                     ("pTo", ctypes.c_wchar_p), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", ctypes.c_int),
                     ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_wchar_p)]
     FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 4, 0x10, 0x40, 0x400
+    # Without this, FOF_NOCONFIRMATION makes Windows delete for good, without asking, anything too
+    # big for the Recycle Bin (or on a drive whose bin is off). With it, Windows asks first; a "No"
+    # comes back as an aborted operation, so the caller reports it as not moved.
+    FOF_WANTNUKEWARNING = 0x4000
     op = SHFILEOPSTRUCTW(None, FO_DELETE, os.path.abspath(path) + "\0", None,
-                         FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI, 0, None, None)
+                         FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING,
+                         0, None, None)
     rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     if rc != 0 or op.fAnyOperationsAborted:
         raise OSError(f"Windows couldn't move it to the Recycle Bin (code {rc:#x})")
@@ -2954,7 +2960,8 @@ def verify_startup_entries(entries, timeout=180):
             e["verify_kind"] = "bad"
 
 
-STARTUP_TASK_PATH = "\\PRO Driver Updater\\"         # Task Scheduler folder for delayed starts
+STARTUP_TASK_PATH = "\\PRO Driver Updater\\"         # Task Scheduler folder for delayed starts. Kept from the
+#   old name on purpose: delays and schedules made by earlier versions live there.
 
 
 def _startup_task_name(e):
@@ -3105,7 +3112,7 @@ def set_startup_delay(e, seconds):
             " $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries"
             " -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew;"
             f" Register-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName {_ps_quote(name)}"
-            f" -Description {_ps_quote('Started after sign-in by PRO Driver Updater. startup-id:' + e['id'])}"
+            f" -Description {_ps_quote(f'Started after sign-in by {APP_NAME}. startup-id:' + e['id'])}"
             " -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null")
         rc, out, err = _powershell(script, timeout=60)
         if rc != 0:
@@ -4060,7 +4067,7 @@ def set_check_schedule(plan):
         " $s=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries"
         " -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2);"
         f" Register-ScheduledTask -TaskPath {_ps_quote(STARTUP_TASK_PATH)} -TaskName {_ps_quote(CHECK_TASK)}"
-        f" -Description 'Check everything, set in PRO Driver Updater. plan:{plan}'"
+        f" -Description 'Check everything, set in {APP_NAME}. plan:{plan}'"
         " -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null")
     try:
         rc, out, err = _powershell(script, timeout=60)
@@ -4070,9 +4077,10 @@ def set_check_schedule(plan):
 
 
 def app_window_open():
-    """Is a PRO Driver Updater window already open (another copy of the app)?"""
+    """Is an Orbit window already open (another copy of the app)? Only Tk windows count, so
+    another program's window that happens to be called "Orbit" isn't mistaken for this app."""
     try:
-        return bool(ctypes.windll.user32.FindWindowW(None, APP_WINDOW_TITLE))
+        return bool(ctypes.windll.user32.FindWindowW("TkTopLevel", APP_WINDOW_TITLE))
     except Exception:
         return False
 
@@ -4290,7 +4298,8 @@ def find_project_artifacts(roots=None, cancel=None, progress=None, max_depth=6):
                         continue
                     out.append({"project": path, "path": e.path, "name": e.name, "kind": kind, "size": size,
                                 "newest": newest, "complete": complete,
-                                "recent": not newest or now - newest < PURGE_RECENT_DAYS * 86400})
+                                "recent": not newest or now - newest < PURGE_RECENT_DAYS * 86400,
+                                "keep": kind == "Python environment"})
                 elif depth < max_depth and not e.name.startswith("."):
                     stack.append((e.path, depth + 1))
     out.sort(key=lambda a: (-sum(b["size"] for b in out if b["project"] == a["project"]), a["project"], -a["size"]))
@@ -4338,8 +4347,13 @@ def installer_roots():
     return out
 
 
+_UNINSTALLER_RE = re.compile(r"^unins|uninstall", re.I)
+
+
 def _installer_kind(path, name):
     low = name.lower()
+    if _UNINSTALLER_RE.search(low):              # a program's own uninstaller: removing it breaks uninstalling
+        return None
     ext = os.path.splitext(low)[1]
     if ext in INSTALLER_EXTS:
         return INSTALLER_EXTS[ext]
@@ -4449,10 +4463,16 @@ def maint_restart_explorer():
 def maint_trim_drives():
     rc, out = _run_quiet(["powershell", "-NoProfile", "-Command",
                           "Get-Volume | Where-Object { $_.DriveType -eq 'Fixed' -and $_.DriveLetter } | "
-                          "ForEach-Object { Optimize-Volume -DriveLetter $_.DriveLetter -ReTrim -ErrorAction SilentlyContinue; $_.DriveLetter }"],
+                          "ForEach-Object { try { Optimize-Volume -DriveLetter $_.DriveLetter -ReTrim -ErrorAction Stop; "
+                          "$_.DriveLetter } catch { } }"],
                          timeout=900)
     letters = [x.strip() for x in out.splitlines() if len(x.strip()) == 1]
-    return f"Optimized {len(letters)} drives" if letters else "Nothing to optimize"
+    return (f"Optimized {plural_s(len(letters), 'drive')} ({', '.join(d + ':' for d in letters)})"
+            if letters else "No SSDs to optimize")
+
+
+def plural_s(n, word):
+    return f"{n} {word}" + ("" if n == 1 else "s")
 
 
 def maint_check_system():
