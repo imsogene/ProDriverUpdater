@@ -19914,13 +19914,18 @@ class BlackHoleWelcome(tk.Canvas):
     pass behind the hole and in front of it in the right order."""
 
     FRAME_MS = 33
+    ORBIT_SPEED = 0.22             # radians a second: one lap in about 29 s
+    # Each planet's fixed place round the hole, in fifths of a turn. They all go round
+    # together, so the spacing never changes; this order keeps every pair at least
+    # 0.99 orbit units apart (about 1.4 planet widths) all the way round.
+    SLOTS = (0, 2, 3, 1, 4)
 
     def __init__(self, app, parent):
         super().__init__(parent, highlightthickness=0, bd=0, takefocus=1)
         self.app, self.px = app, app.px
         self.shown, self.hover = False, None
         n = len(HOLE_PLANETS)
-        self.ang = [k * 2 * math.pi / n + 0.4 for k in range(n)]   # where each planet is on its orbit
+        self.orbit = 0.4                                           # how far round they all are (radians)
         self.go = [1.0] * n                                        # its speed (stops when pointed at)
         self.zoom, self.zoom_v = 0.0, 0.0                          # the view closing in (spring)
         self.focus = None                                          # the planet it closes in on
@@ -19987,8 +19992,8 @@ class BlackHoleWelcome(tk.Canvas):
             self.go[i] += (want - self.go[i]) * min(1.0, dt * 6)
             if self.go[i] < 0.005 and paused:
                 self.go[i] = 0.0
-            if anim:
-                self.ang[i] += dt * self.go[i] * 0.42 / (1 + 0.55 * i)   # the outer ones go round slower
+        if anim:                                            # all turn together: the gaps never change
+            self.orbit += dt * self.go[0] * self.ORBIT_SPEED
         if anim:
             self.clock += dt * self.go[0]                   # the disc and stars' own time, paused with them
         if paused:
@@ -20041,8 +20046,9 @@ class BlackHoleWelcome(tk.Canvas):
 
         def world(i):
             a = U * (1.85 + 0.62 * i)
-            x, y = a * math.cos(self.ang[i]), a * 0.30 * math.sin(self.ang[i])
-            return C[0] + x * ca - y * sa, C[1] + x * sa + y * ca, math.sin(self.ang[i])
+            ang = self.orbit + 2 * math.pi * self.SLOTS[i] / n
+            x, y = a * math.cos(ang), a * 0.30 * math.sin(ang)
+            return C[0] + x * ca - y * sa, C[1] + x * sa + y * ca, math.sin(ang)
 
         # the view closes in on the chosen planet: everything grows round it (it stays under the pointer)
         k = self.zoom * self.zoom * (3 - 2 * self.zoom)
