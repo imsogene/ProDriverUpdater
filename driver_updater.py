@@ -10304,11 +10304,19 @@ def pill_hover(owner, key, on, redraw):
     st = owner.__dict__.setdefault("_pill_hv", {})
     now = time.perf_counter()
     target = 1.0 if on else 0.0
-    v0, tgt, t0 = st.get(key, (target, target, now - PILL_EASE_S))
-    k = min(1.0, (now - t0) / PILL_EASE_S)
+    if key not in st:
+        if not on:                                    # never pointed at: nothing to ease
+            return 0.0
+        st[key] = (0.0, 0.0, 0.0)                     # (settled at rest; it eases up from here)
+    v0, tgt, t0 = st[key]
+    # (Settled values are kept with t0 = 0: "now - (now - 0.2)" can round to a hair under 0.2,
+    # which kept every pill asking for a redraw 60 times a second, forever.)
+    k = 1.0 if t0 == 0.0 else min(1.0, (now - t0) / PILL_EASE_S)
+    if k >= 1.0 and t0 != 0.0:
+        st[key] = (tgt, tgt, 0.0)
     v = v0 + (tgt - v0) * (1 - (1 - k) ** 3)
     if not windows_animations_on():
-        st[key] = (target, target, now - PILL_EASE_S)
+        st[key] = (target, target, 0.0)
         return target
     if tgt != target:
         st[key] = (v, target, now)
@@ -19916,6 +19924,7 @@ class BlackHoleWelcome(tk.Canvas):
         self.go = [1.0] * n                                        # its speed (stops when pointed at)
         self.zoom, self.zoom_v = 0.0, 0.0                          # the view closing in (spring)
         self.focus = None                                          # the planet it closes in on
+        self.clock, self._still = 0.0, False                       # animation time (stops while paused)
         self._t0 = self._last = time.perf_counter()
         self._job, self._spots = None, []
         self._img = AAImage(self)
@@ -19970,21 +19979,34 @@ class BlackHoleWelcome(tk.Canvas):
             vis = bool(self.winfo_viewable())
         except tk.TclError:
             return
+        # Pointing at a planet pauses everything (orbits, the swirling disc, the stars) while
+        # the view closes in; once it has, nothing is redrawn until the pointer moves away.
+        paused = self.hover is not None
         for i in range(len(HOLE_PLANETS)):
-            want = 0.0 if i == self.hover else 1.0
-            self.go[i] += (want - self.go[i]) * min(1.0, dt * 5)
+            want = 0.0 if paused else 1.0
+            self.go[i] += (want - self.go[i]) * min(1.0, dt * 6)
+            if self.go[i] < 0.005 and paused:
+                self.go[i] = 0.0
             if anim:
                 self.ang[i] += dt * self.go[i] * 0.42 / (1 + 0.55 * i)   # the outer ones go round slower
-        if self.hover is not None:
+        if anim:
+            self.clock += dt * self.go[0]                   # the disc and stars' own time, paused with them
+        if paused:
             self.focus = self.hover
-        target = 1.0 if self.hover is not None else 0.0
+        target = 1.0 if paused else 0.0
         if anim:                                            # a soft spring, no overshoot
             self.zoom_v += ((target - self.zoom) * 40 - self.zoom_v * 12) * dt
             self.zoom = max(0.0, min(1.0, self.zoom + self.zoom_v * dt))
+            if paused and abs(1.0 - self.zoom) < 0.002 and abs(self.zoom_v) < 0.01:
+                self.zoom, self.zoom_v = 1.0, 0.0
         else:
             self.zoom = target
-        if vis:
+        settled = paused and self.zoom == 1.0 and not any(self.go)
+        if vis and not (settled and self._still):
             self._draw()
+            self._still = settled                           # (one last frame at rest, then none)
+        if settled and self._still:
+            return                                          # paused: no frames until the pointer moves
         if self.shown and vis and anim:
             spent = int((time.perf_counter() - now) * 1000)
             self._job = self.after(max(1, self.FRAME_MS - spent), self._tick)
@@ -20011,7 +20033,7 @@ class BlackHoleWelcome(tk.Canvas):
         px, bg = self.px, c["bg"]
         self.configure(bg=bg)
         dark = _luma(bg) < 0.5
-        t = time.perf_counter() - self._t0 if windows_animations_on() else 0.0
+        t = self.clock
         U = min(W * 0.10, H * 0.165)
         C = (W / 2, H * 0.56)
         ca, sa = math.cos(ORBIT_TILT), math.sin(ORBIT_TILT)
