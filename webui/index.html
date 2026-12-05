@@ -568,6 +568,35 @@ if (BAKE) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     return cv.toDataURL("image/png");
   };
+  // bakeMap(file, cloudFile, w, h, gain): a planet's flat map, w x h, as base64 RGB bytes (in
+  // window.mapOut when done), for the app's turning planets. The Earth gets its clouds laid on.
+  window.bakeMap = (file, cloudFile, w, h, gain) => {
+    window.mapOut = null;
+    const load = f => new Promise((ok, bad) => { const im = new Image(); im.onload = () => ok(im);
+      im.onerror = bad; im.src = "maps/" + f; });
+    const shrink = im => {                       // halve step by step down to w x h (sharp, no shimmer)
+      let src = im, sw = im.width, shh = im.height;
+      while (sw / 2 >= w) {
+        const c2 = document.createElement("canvas"); c2.width = sw / 2; c2.height = shh / 2;
+        const x = c2.getContext("2d"); x.imageSmoothingQuality = "high"; x.drawImage(src, 0, 0, sw / 2, shh / 2);
+        src = c2; sw /= 2; shh /= 2; }
+      const c3 = document.createElement("canvas"); c3.width = w; c3.height = h;
+      const x3 = c3.getContext("2d"); x3.imageSmoothingQuality = "high"; x3.drawImage(src, 0, 0, w, h);
+      return x3.getImageData(0, 0, w, h).data; };
+    Promise.all([load(file), cloudFile ? load(cloudFile) : null]).then(([im, cl]) => {
+      const d = shrink(im), c = cl ? shrink(cl) : null;
+      let s = "";
+      for (let i = 0; i < w * h; i++) {
+        let r = d[i * 4] / 255, g = d[i * 4 + 1] / 255, b = d[i * 4 + 2] / 255;
+        if (c) { const k = (c[i * 4 + 3] / 255) * (c[i * 4] / 255) * .95;
+          r += (.93 - r) * k; g += (.93 - g) * k; b += (.94 - b) * k; }
+        s += String.fromCharCode(Math.min(255, Math.round(r * gain * 255)), Math.min(255, Math.round(g * gain * 255)),
+                                 Math.min(255, Math.round(b * gain * 255)));
+      }
+      window.mapOut = btoa(s);
+    }).catch(() => { window.mapOut = "ERROR"; });
+    return true;
+  };
 } else {
   go("clean", true);
   requestAnimationFrame(frame);
