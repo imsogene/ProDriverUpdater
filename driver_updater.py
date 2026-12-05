@@ -379,7 +379,12 @@ def make_borderless(win):
 
 
 def set_titlebar_dark(win, dark):
-    """Dark/light title bar on Windows 10 (2004+) and 11. Silently ignored elsewhere."""
+    """Dark/light title bar on Windows 10 (2004+) and 11. Silently ignored elsewhere.
+    Only when it changes: its update_idletasks makes the whole window finish every pending
+    redraw first, which made each section switch stall for ~0.4 s."""
+    if getattr(win, "_titlebar_dark", None) == bool(dark):
+        return
+    win._titlebar_dark = bool(dark)
     try:
         win.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
@@ -1158,6 +1163,29 @@ class AALayer:
         return 0
 
 
+_AA_DEFERRED = {}               # (canvas, method name) -> (drawing call, args, kw), held while hidden
+
+
+def aa_flush():
+    """Paint the deferred drawings of every canvas that is on screen now (see aa_drawn)."""
+    for key, (fn, args, kw) in list(_AA_DEFERRED.items()):
+        cv = key[0]
+        try:
+            if not cv.winfo_exists():
+                _AA_DEFERRED.pop(key, None)
+                continue
+            if not cv.winfo_viewable():
+                continue
+        except tk.TclError:
+            _AA_DEFERRED.pop(key, None)
+            continue
+        _AA_DEFERRED.pop(key, None)
+        try:
+            fn(cv, *args, **kw)
+        except tk.TclError:
+            pass
+
+
 def aa_drawn(method):
     """Decorator for a canvas's drawing method: the shapes it draws are anti-aliased (see
     AALayer), in one picture per canvas. Inside another anti-aliased drawing of the same
@@ -1168,6 +1196,19 @@ def aa_drawn(method):
     def wrapper(self, *args, **kw):
         if "create_oval" in self.__dict__:      # already inside a layer on this canvas
             return method(self, *args, **kw)
+        # Not on screen (a page that isn't open): don't paint now, just remember to; it is
+        # painted when it shows (see aa_flush). Repainting every hidden page made each
+        # section switch, which recolours the whole app, stall for most of a second.
+        try:
+            hidden = not self.winfo_viewable()
+        except tk.TclError:
+            return None
+        if hidden:
+            _AA_DEFERRED[(self, method.__name__)] = (wrapper, args, kw)
+            if not self.__dict__.get("_aa_map_bound"):
+                self._aa_map_bound = True
+                self.bind("<Map>", lambda _e: aa_flush(), add="+")
+            return None
         img = self.__dict__.get("_aa_image")
         if img is None:
             img = self._aa_image = AAImage(self)
@@ -9831,6 +9872,28 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self._sb_init()
 
     # ---- what is shown --------------------------------------------------------------------------
+    _run_cache = (0.0, frozenset())
+
+    def _running(self):
+        """The running programs (for 'Close Chrome to...'): asking Windows takes ~0.2 s, so the
+        answer is read in the background at most every 5 s, never while drawing."""
+        t, procs = CleanSheet._run_cache
+        now = time.perf_counter()
+        if now - t > 5.0 and not getattr(CleanSheet, "_run_busy", False):
+            CleanSheet._run_busy = True
+
+            def work():
+                try:
+                    got = frozenset(running_processes())
+                except Exception:
+                    got = procs
+                CleanSheet._run_cache = (time.perf_counter(), got)
+                CleanSheet._run_busy = False
+                if got != procs:
+                    self.app.ui(self.redraw)
+            threading.Thread(target=work, daemon=True).start()
+        return procs
+
     def _cats(self):
         """The categories with something in them (or that couldn't be read), in order."""
         out = []
@@ -9976,7 +10039,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         total = sum(it["bytes"] for t in cats if not tab.data[t["id"]].get("error")
                     for it in tab.data[t["id"]]["items"])
         head = "Ready to clean" if cats else "Nothing to clean"
-        running = running_processes() if cats else set()
+        running = self._running() if cats else set()
         busy = []
         for exe, nm in (("chrome.exe", "Chrome"), ("msedge.exe", "Edge")):
             if exe in running and any(PROCESS_FOR.get(t["id"]) == exe for t in cats):
@@ -10679,12 +10742,14 @@ class PlanetSpin:
         key = (name, int(size))
         sp = cls._made.get(key)
         if sp is None:
-            if len(cls._made) > 8:                    # (sizes change with the window: keep a few)
+            if len(cls._made) > 12:                   # (sizes change with the window: keep a few)
                 for k in list(cls._made)[:4]:
                     cls._made.pop(k)
             sp = cls._made[key] = PlanetSpin(master, name, int(size))
-        if sp._pending is not None:
-            sp._finish()
+        if not sp.ready and not sp.failed:
+            sp._work_for(0.004)                        # a slice of the setup, between frames
+            if sp._pending is not None:
+                sp._finish()
         return sp if sp.ready else None
 
     def __init__(self, master, name, size):
@@ -10695,9 +10760,22 @@ class PlanetSpin:
         self._pending = None
         self.turn = self.START.get(name, 0.0)          # radians
         self._shift = None
-        threading.Thread(target=self._prepare, daemon=True).start()
+        self._gen = self._prepare()
+
+    def _work_for(self, budget):
+        """Run the setup for about `budget` seconds (it is done a few rows at a time on the UI
+        thread: a background thread took the interpreter for long stretches and froze the UI)."""
+        end = time.perf_counter() + budget
+        try:
+            while time.perf_counter() < end:
+                next(self._gen)
+        except StopIteration:
+            pass
+        except Exception:
+            self.failed = True
 
     def _prepare(self):
+        """The setup, as a generator: it yields every few rows."""
         try:
             import pdu_maps
             W, H = pdu_maps.MAP_W, pdu_maps.MAP_H
@@ -10713,7 +10791,10 @@ class PlanetSpin:
             air, air_k, gain = {"ocean": ((0.16, 0.36, 0.85), 0.45, 1.3), "ice": ((0.42, 0.78, 0.9), 0.6, 1.35),
                                 "rust": ((0.85, 0.5, 0.3), 0.28, 1.35)}.get(self.name, ((0, 0, 0), 0.0, 1.35))
             idx, shade = [], bytearray()
+            yield
             for j in range(S):
+                if j % 3 == 0:
+                    yield                              # (a few rows at a time)
                 idx.append(1)                          # each PNG row starts with its filter byte
                 dy = (j - off) / R
                 for i in range(S):
@@ -10746,9 +10827,16 @@ class PlanetSpin:
                     shade += bytes((min(255, int(add[0] / a * 255)), min(255, int(add[1] / a * 255)),
                                     min(255, int(add[2] / a * 255)), min(255, int(a * 255))))
             import operator
+            yield
             self._get = operator.itemgetter(*idx)
-            self._rows = [[rgb[(r * W + x) * 3:(r * W + x) * 3 + 3] + b"\xff" for x in range(W)] for r in range(H)]
+            rows = []
+            for r in range(H):
+                if r % 16 == 0:
+                    yield
+                rows.append([rgb[(r * W + x) * 3:(r * W + x) * 3 + 3] + b"\xff" for x in range(W)])
+            self._rows = rows
             self._W, self._S = W, S
+            yield
             shade_png = base64.b64encode(png_rgba_encode(S, S, shade))
         except Exception:
             self.failed = True
@@ -11081,7 +11169,8 @@ class ScanOrb(tk.Canvas):
         elif self.mode == "finish" and now - self.fin_t >= (self.FINISH_S if anim else 0.9):
             self.lift_away()
         # the planet turns while the page works, easing up to speed and back down
-        want = 2 * math.pi / 7.0 if self.mode in ("scan", "clean", "finish") else 0.0
+        # (one turn a minute at rest, one every 7 s while it works)
+        want = 2 * math.pi / (7.0 if self.mode in ("scan", "clean", "finish") else 60.0)
         self.turn_v = getattr(self, "turn_v", 0.0)
         self.turn_v += (want - self.turn_v) * (min(1.0, dt * 1.8) if anim else 1.0)
         if anim:
@@ -11255,30 +11344,17 @@ class ScanOrb(tk.Canvas):
         pc = cy + bob
         size = int(2 * R / 0.84)
         photo = planet_photo(self, self.PLANET, size)
-        # the moon's orbit: a tilted ellipse round the planet, behind it on the far half
-        speed = 1.0 + 2.2 * self.hov + (1.5 if busy else 0.0)
-        self.orbit = getattr(self, "orbit", 0.0) + (speed * (now - getattr(self, "_orbit_t", now)) if anim else 0.0)
-        self._orbit_t = now
-        ang = self.orbit * 2 * math.pi / 16.0 + 0.9
-        mx, my = cx + R * 1.62 * math.cos(ang), pc + R * 0.38 * math.sin(ang) - R * 0.22 * math.cos(ang)
-        front = math.sin(ang) > 0
-        moon_name = "rock" if self.PLANET == "moon" else "moon"
-        moon = planet_photo(self, moon_name, max(12, int(size * 0.22)))
         if photo is None:                               # (no picture: the painted sprite instead)
             with AALayer(self, self._aa_orb, bg) as p:
                 p.sprite(("planet_" + self.PLANET, "art"), cx - size / 2, pc - size / 2, size)
-        if moon is not None and not front:
-            self.create_image(mx, my, image=moon)
-        if photo is not None:
+        else:
+            # The still picture, with the turning planet over it once that is ready (it turns
+            # slowly at rest and speeds up while the page works; see _tick).
             self.create_image(cx, pc, image=photo)
-            # once it has turned, the turning planet stays over the still picture
-            spin = PlanetSpin.get(self, self.PLANET, size)    # (made ahead, in the background)
-            if busy or getattr(self, "turn_a", 0.0) > 0:
-                if spin is not None:
-                    spin.turn = PlanetSpin.START.get(self.PLANET, 0.0) + getattr(self, "turn_a", 0.0)
-                    spin.draw(self, cx, pc)
-        if moon is not None and front:
-            self.create_image(mx, my, image=moon)
+            spin = PlanetSpin.get(self, self.PLANET, size)
+            if spin is not None:
+                spin.turn = PlanetSpin.START.get(self.PLANET, 0.0) + getattr(self, "turn_a", 0.0)
+                spin.draw(self, cx, pc)
         self._circle = (cx, pc, R)
         f_big = self._font("d3big", px(30))
         f_meta = self._font("d3meta", px(13), bold=False)
@@ -21709,6 +21785,10 @@ class App(tk.Tk):
         self._hires_timer(True)
         self._hires_keep = True
         self.top_nb = top
+        # drawings put off while hidden (aa_drawn) are painted when they show: an inner tab
+        # opening, or the window coming back from the taskbar
+        self.bind_all("<<NotebookTabChanged>>", lambda _e: self.after_idle(aa_flush), add="+")
+        self.bind("<Map>", lambda e: self.after_idle(aa_flush) if e.widget is self else None, add="+")
         self.side_nav = SideNav(side, top, px, headers={2: "SOFTWARE", 7: "TOOLS"}, skip=("Settings",))
         self.side_nav.grad = ("sidebar", "sidebar2")    # the list carries the purple-to-pink fade
         self.side_nav.pack(fill="both", expand=True)    # takes what is left; scrolls if short
@@ -22202,6 +22282,8 @@ class App(tk.Tk):
     def _on_nav_change(self, _event=None):
         """Keep the page heading in step with the selected sidebar item."""
         self._nav_changes += 1
+        self.after_idle(aa_flush)               # (also after this handler: whatever it redraws)
+        aa_flush()                              # the page now open paints what it put off while hidden
         try:
             title = self.top_nb.tab(self.top_nb.select(), "text")
         except tk.TclError:
