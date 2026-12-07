@@ -20968,9 +20968,8 @@ class OrbitMenu(tk.Toplevel):
             ("stetho", "Check Everything", lambda: (app.open_page_named("Dashboard"), app.dashboard.check_all()), None),
             ("history", "Activity History", app.show_history, None),
             None,
-            ("gear", "Settings", lambda: app.open_page_named("Settings"), None),
-            ("refresh", "Check for Updates",
-             lambda: (app.open_page_named("Settings"), app.settings_tab.update_panel.check()), None),
+            ("gear", "Settings", app.show_settings, None),
+            ("refresh", "Check for Updates", lambda: (app.show_settings(), app.settings_tab.update_panel.check()), None),
             ("info", f"About {APP_NAME}", app.show_about, None),
         ]
 
@@ -21208,6 +21207,371 @@ class AboutPanel(tk.Canvas):
                              fill=blend(panel, c["text"], 0.5))
         y += px(40)
         self._max_off = max(0.0, (y + self.offset) - hi)
+
+
+AUTOSTART_TASK = APP_NAME + " at sign-in"
+
+
+def autostart_command():
+    """What the sign-in task runs: this exe, or (from source) pythonw with this script."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{pyw if os.path.exists(pyw) else sys.executable}" "{os.path.abspath(sys.argv[0])}"'
+
+
+def autostart_on():
+    try:
+        rc, _o, _e = run_cmd(["schtasks", "/Query", "/TN", AUTOSTART_TASK], timeout=10)
+        return rc == 0
+    except Exception:
+        return False
+
+
+def set_autostart(on):
+    """Start Orbit when you sign in (a Task Scheduler task, so it starts elevated without a
+    prompt), or stop doing so. Returns (ok, message)."""
+    if on:
+        rc, out, err = run_cmd(["schtasks", "/Create", "/TN", AUTOSTART_TASK, "/TR", autostart_command(),
+                                "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"], timeout=20)
+    else:
+        rc, out, err = run_cmd(["schtasks", "/Delete", "/TN", AUTOSTART_TASK, "/F"], timeout=20)
+    return rc == 0, (err or out or "").strip()
+
+
+def draw_toggle(cv, x0, cy, w, h, pos, c, bg, dim=False):
+    """A small switch (as on the Startup page): green with a white knob when on."""
+    dark = _luma(bg) < 0.5
+    off_track = blend(bg, c["text"], 0.12 if dark else 0.16)
+    off_knob = blend(bg, c["text"], 0.45) if dark else "#ffffff"
+    track, knob = blend(off_track, STARTUP_ON, pos), blend(off_knob, "#ffffff", pos)
+    if dim:
+        track, knob = blend(bg, track, 0.45), blend(bg, knob, 0.55)
+    r = h / 2
+    k = r - max(2.0, h * 0.15)
+    kx = x0 + r + (w - 2 * r) * pos
+    cv.create_line(x0 + r, cy, x0 + w - r, cy, fill=track, width=h, capstyle="round")
+    cv.create_oval(kx - k, cy - k, kx + k, cy + k, fill=knob, outline="")
+
+
+class SettingsPanel(tk.Canvas):
+    """Settings, over the whole window (opened from the Orbit menu): General / Cleaning /
+    Alerts along the top, then one row per setting: what it is, a line on what it does, and
+    a switch, a choice (click for a menu) or a button on the right. Every change is saved at
+    once. Close with the x, Esc or a click outside the panel."""
+
+    TABS = ("General", "Cleaning", "Alerts")
+
+    def __init__(self, app):
+        super().__init__(app, highlightthickness=0, bd=0, takefocus=1)
+        self.app, self.px = app, app.px
+        self.tab, self.hover, self._hits = "General", None, []
+        self.t0, self._job = time.perf_counter(), None
+        self.autostart, self._busy_row = None, None
+        self.menu = tk.Menu(self, tearoff=0)
+        self.f_tab = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
+        self.f_title = tkfont.Font(root=self, family=HEAD, size=12, weight="bold")
+        self.f_sub = tkfont.Font(root=self, family=FONT, size=10)
+        self.f_ctl = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
+        self.place(x=0, y=0, relwidth=1, relheight=1)
+        tk.Misc.lift(self)
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Button-1>", self._click)
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Escape>", lambda _e: self.close())
+        self.focus_set()
+        threading.Thread(target=self._read_autostart, daemon=True).start()
+        self._tick()
+
+    def _read_autostart(self):
+        on = autostart_on()
+        self.app.ui(lambda: (setattr(self, "autostart", on), self.redraw()))
+
+    def _tick(self):
+        """Redraw while it opens, and now and then after (an update check's progress)."""
+        self._job = None
+        if not self.winfo_exists():
+            return
+        self.redraw()
+        opening = windows_animations_on() and time.perf_counter() - self.t0 < 0.3
+        self._job = self.after(16 if opening else 500, self._tick)
+
+    def close(self):
+        if self._job:
+            self.after_cancel(self._job)
+        self.app._settings_panel = None
+        self.destroy()
+
+    # ---- the rows ------------------------------------------------------------------------------
+    def _alerts(self):
+        return dict(ALERT_DEFAULTS, **self.app.settings.get("alerts", {}))
+
+    def rows(self):
+        """[(title, sub, control)] for the open tab. control: ('switch', on, fn),
+        ('choice', label, [(label, fn, chosen)]) or ('button', label, fn or None)."""
+        app, s = self.app, self.app.settings
+        if self.tab == "General":
+            plan = s.get("check_plan")
+            up = app.settings_tab.update_panel
+            ust = up.state
+            ver = (up.rel or {}).get("version", "")
+            usub = {"checking": "Looking for a newer version…",
+                    "current": f"You have the newest version ({APP_VERSION})",
+                    "available": f"Version {ver} is ready to download",
+                    "downloading": f"Downloading version {ver}…  {int(up.p * 100)}%",
+                    "ready": f"Version {ver} is downloaded: restart to finish",
+                    "error": "Couldn't reach GitHub just now. Try again later",
+                    "none": "No releases are published yet"}.get(ust, f"Version {APP_VERSION}")
+            ulabel = {"available": "Update", "downloading": None, "ready": "Restart", "checking": None}.get(ust, "Check now")
+            admin = is_admin()
+            return [
+                ("Appearance", "Dark or light, for the whole app",
+                 ("choice", app.theme.title(), [(t.title(), lambda t=t: app.set_theme(t), app.theme == t)
+                                                for t in ("dark", "light")])),
+                ("Start with Windows", "Orbit opens when you sign in, without asking again",
+                 ("switch", bool(self.autostart), self._toggle_autostart if self.autostart is not None else None)),
+                ("Minimise to the notification area", "Orbit waits beside the clock instead of the taskbar",
+                 ("switch", self._alerts()["tray"], lambda: self._set_alert("tray", not self._alerts()["tray"]))),
+                ("Keep screen on", "The screen and PC stay awake while Orbit is open",
+                 ("switch", getattr(app, "_keep_awake", False), app.toggle_keep_awake)),
+                ("Automatic check", "Runs Check everything on its own, even when Orbit is closed",
+                 ("choice", CHECK_PLANS[plan][1].capitalize() if plan else "Off",
+                  [("Off", lambda: app.dashboard._set_plan(None), not plan)] +
+                  [(lab, lambda k=k: app.dashboard._set_plan(k), k == plan) for k, (lab, _s, _a) in CHECK_PLANS.items()])),
+                ("Administrator", "Every tool can make changes" if admin else
+                 "Orbit is running without administrator rights: some tools can only scan",
+                 ("button", None, None) if admin else ("button", "Restart as admin", self._restart_admin)),
+                ("Updates", usub, ("button", ulabel, up._primary if ulabel else None)),
+                (f"About {APP_NAME}", "The planets, their poems and the credits", ("button", "Open", self._about)),
+            ]
+        if self.tab == "Cleaning":
+            sec = s.get("cleanup_section", 0)
+            return [
+                ("Back up drivers before updating", "A copy of each driver being replaced, so it can be put back",
+                 ("switch", s.get("driver_backup", True), lambda: self._set("driver_backup", not s.get("driver_backup", True)))),
+                ("Cleanup opens with", "Quick clean empties caches; Deep scan looks for clutter on your drives",
+                 ("choice", ("Quick clean", "Deep scan")[sec],
+                  [(lab, lambda i=i: self._set_section(i), sec == i) for i, lab in enumerate(("Quick clean", "Deep scan"))])),
+                ("Hide desktop icons", "Windows' own 'Show desktop icons', switched over",
+                 ("switch", not desktop_icons_shown(), toggle_desktop_icons)),
+                ("Activity history", "Everything Orbit changed, with Undo", ("button", "Open", self._history)),
+            ]
+        cfg = self._alerts()
+        on = cfg["on"]
+
+        def pick(key, opts, unit):
+            return ("choice", f"{cfg[key]}{unit}",
+                    [(f"{v}{unit}", lambda v=v: self._set_alert(key, v), cfg[key] == v) for v in opts])
+        return [
+            ("PC alerts", "Watches the processor, memory, heat and drives in the background",
+             ("switch", on, lambda: self._set_alert("on", not on))),
+            ("Windows notifications", "Tells you about an alert even when Orbit is hidden (at most hourly)",
+             ("switch", cfg["popup"], lambda: self._set_alert("popup", not cfg["popup"]))),
+            ("Processor busy", "Warns when it stays above this for 5 minutes", pick("cpu", (70, 80, 90, 95), "%")),
+            ("Memory full", "Warns when memory use stays above this for 5 minutes", pick("mem", (70, 80, 90, 95), "%")),
+            ("Processor temperature", "Warns when the processor gets hotter than this",
+             pick("cpu_temp", (80, 85, 90, 95), " °C")),
+            ("Graphics card temperature", "Warns when the graphics card gets hotter than this",
+             pick("gpu_temp", (80, 83, 87, 90), " °C")),
+        ]
+
+    # ---- what the rows do ----------------------------------------------------------------------
+    def _set(self, key, value):
+        self.app.settings[key] = value
+        save_settings(self.app.settings)
+        self.redraw()
+
+    def _set_alert(self, key, value):
+        self.app.settings_tab._set_alert(key, value)
+        self.redraw()
+
+    def _set_section(self, i):
+        self._set("cleanup_section", i)
+        cp = self.app.cleanup
+        cp.nb.select(cp.cleaner if i == 0 else cp.junk)
+
+    def _toggle_autostart(self):
+        want = not self.autostart
+        self.autostart = want                       # (shown at once; put back if Windows refuses)
+        self.redraw()
+
+        def work():
+            ok, msg = set_autostart(want)
+            self.app.ui(lambda: done(ok, msg))
+
+        def done(ok, msg):
+            if not ok:
+                self.autostart = not want
+                messagebox.showerror("Start with Windows", f"Windows Task Scheduler didn't accept it:\n\n{msg}",
+                                     parent=self.app)
+            else:
+                self.app.log("Start with Windows: " + ("on" if want else "off"))
+            if self.winfo_exists():
+                self.redraw()
+        threading.Thread(target=work, daemon=True).start()
+
+    def _restart_admin(self):
+        if relaunch_as_admin():
+            self.app.close_app()
+
+    def _about(self):
+        self.close()
+        self.app.show_about()
+
+    def _history(self):
+        self.close()
+        self.app.show_history()
+
+    # ---- the pointer ---------------------------------------------------------------------------
+    def _hit(self, x, y):
+        for x0, y0, x1, y1, what in reversed(self._hits):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return what
+        return None
+
+    def _set_hover(self, h):
+        key = lambda v: v[:2] if v else None      # noqa: E731  (kind and row: the actions are made afresh)
+        if key(h) != key(self.hover):
+            self.hover = h
+            self.configure(cursor="hand2" if h and h[0] != "panel" else "")
+            self.redraw()
+
+    def _motion(self, e):
+        self._set_hover(self._hit(e.x, e.y))
+
+    def _click(self, e):
+        what = self._hit(e.x, e.y)
+        if what is None:
+            self.close()                            # outside the panel
+            return
+        kind = what[0]
+        if kind == "close":
+            self.close()
+        elif kind == "tab":
+            self.tab = what[1]
+            self.redraw()
+        elif kind == "switch" or kind == "button":
+            fn = what[2]
+            if fn:
+                fn()
+                if self.winfo_exists():
+                    self.redraw()
+        elif kind == "choice":
+            c, m = self.app.c, self.menu
+            m.delete(0, "end")
+            m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
+                        activeforeground=c["text"], bd=0, font=(FONT, 10))
+            for label, fn, chosen in what[2]:
+                m.add_command(label=("✓  " if chosen else "     ") + label,
+                              command=lambda f=fn: (f(), self.redraw() if self.winfo_exists() else None))
+            m.tk_popup(e.x_root, e.y_root + self.px(10))
+
+    # ---- drawing ---------------------------------------------------------------------------------
+    @aa_drawn
+    def redraw(self):
+        self.delete("all")
+        c = self.app.c
+        W, H = self.winfo_width(), self.winfo_height()
+        if W < 200 or H < 200:
+            return
+        px, bg = self.px, c["bg"]
+        self._hits = []
+        dark = _luma(bg) < 0.5
+        k = min(1.0, (time.perf_counter() - self.t0) / 0.3) if windows_animations_on() else 1.0
+        e = 1 - (1 - k) ** 3
+        back = blend(bg, "#000000", (0.35 if dark else 0.12) * e)
+        self.configure(bg=back)
+        rows = self.rows()
+        rh = px(60)
+        pw = min(W - px(40), px(700))
+        x0, x1 = (W - pw) / 2, (W + pw) / 2
+        ph = px(104) + 8 * rh + px(20)            # (the same size on every tab)
+        y0 = max(px(20), (H - ph) / 2) + (1 - e) * px(16)
+        y1 = min(H - px(20), y0 + ph)
+        panel = blend(bg, c["text"], 0.07) if dark else "#ffffff"
+        round_rect(self, x0, y0, x1, y1, px(26), fill=panel, outline=blend(panel, c["text"], 0.06))
+        self._hits.append((x0, y0, x1, y1, ("panel",)))
+        ink, dim = c["text"], blend(panel, c["text"], 0.66)
+        # the tabs: a tray of pills, the open one white
+        ty = y0 + px(42)
+        pad, tw = px(20), [self.f_tab.measure(t) + 2 * px(20) for t in self.TABS]
+        tray_w = sum(tw) + px(8)
+        tx = (x0 + x1) / 2 - tray_w / 2
+        tph = px(34)
+        round_rect(self, tx, ty - tph / 2 - px(4), tx + tray_w, ty + tph / 2 + px(4), tph / 2 + px(4),
+                   fill=blend(panel, c["text"], 0.06), outline="")
+        x = tx + px(4)
+        for t, w in zip(self.TABS, tw):
+            on = t == self.tab
+            if on:
+                round_rect(self, x, ty - tph / 2, x + w, ty + tph / 2, tph / 2,
+                           fill="#ffffff" if dark else "#1c1b22", outline="")
+            elif self.hover == ("tab", t):
+                round_rect(self, x, ty - tph / 2, x + w, ty + tph / 2, tph / 2,
+                           fill=blend(panel, c["text"], 0.08), outline="")
+            col = ("#141414" if dark else "#ffffff") if on else (ink if self.hover == ("tab", t) else dim)
+            self.create_text(x + w / 2, ty, text=t, font=self.f_tab, fill=col)
+            self._hits.append((x, ty - tph / 2, x + w, ty + tph / 2, ("tab", t)))
+            x += w
+        # the close button
+        xc, yc, r = x1 - px(40), ty, px(16)
+        hot = self.hover == ("close",)
+        self.create_oval(xc - r, yc - r, xc + r, yc + r, fill=blend(panel, c["text"], 0.14 if hot else 0.08), outline="")
+        q = r * 0.34
+        for sgn in (-1, 1):
+            self.create_line(xc - q, yc - q * sgn, xc + q, yc + q * sgn, fill=ink, width=max(1.5, px(1.8)),
+                             capstyle="round")
+        self._hits.append((xc - r, yc - r, xc + r, yc + r, ("close",)))
+        # the rows
+        L, R = x0 + px(46), x1 - px(46)
+        y = y0 + px(88)
+        green, green_fill = ("#4fd1a0" if dark else "#11845a"), blend(panel, STARTUP_ON, 0.16 if dark else 0.12)
+        for i, (title, sub, ctl) in enumerate(rows):
+            if y + rh > y1 - px(8):
+                break
+            cy = y + rh / 2
+            if i:
+                self.create_line(L, y, R, y, fill=blend(panel, c["text"], 0.07))
+            kind = ctl[0]
+            # the control on the right
+            right = R
+            if kind == "switch":
+                on, fn = ctl[1], ctl[2]
+                sw, sh = px(42), px(24)
+                draw_toggle(self, R - sw, cy, sw, sh, 1.0 if on else 0.0, c, panel, dim=fn is None)
+                right = R - sw - px(16)
+                if fn:
+                    self._hits.append((R - sw - px(6), cy - sh, R + px(6), cy + sh, ("switch", i, fn)))
+            elif kind == "choice":
+                label, opts = ctl[1], ctl[2]
+                bw = self.f_ctl.measure(label) + px(48)
+                bh = px(34)
+                hot = self.hover is not None and self.hover[:2] == ("choice", i)
+                round_rect(self, R - bw, cy - bh / 2, R, cy + bh / 2, px(10),
+                           fill=blend(panel, c["text"], 0.11 if hot else 0.07), outline="")
+                self.create_text(R - bw + px(16), cy, text=label, anchor="w", font=self.f_ctl, fill=ink)
+                ax = R - px(20)
+                for sgn in (-1, 1):                             # the up/down chevrons
+                    self.create_line(ax - px(4), cy + sgn * px(2), ax, cy + sgn * px(6), ax + px(4), cy + sgn * px(2),
+                                     fill=dim, width=max(1.2, px(1.5)), capstyle="round", joinstyle="round")
+                right = R - bw - px(16)
+                self._hits.append((R - bw, cy - bh / 2, R, cy + bh / 2, ("choice", i, opts)))
+            elif kind == "button" and ctl[1]:
+                label, fn = ctl[1], ctl[2]
+                bw, bh = self.f_ctl.measure(label) + px(40), px(34)
+                hot = self.hover is not None and self.hover[:2] == ("button", i)
+                round_rect(self, R - bw, cy - bh / 2, R, cy + bh / 2, bh / 2,
+                           fill=blend(green_fill, green, 0.12) if hot else green_fill, outline="")
+                self.create_text(R - bw / 2, cy, text=label, font=self.f_ctl, fill=green)
+                right = R - bw - px(16)
+                if fn:
+                    self._hits.append((R - bw, cy - bh / 2, R, cy + bh / 2, ("button", i, fn)))
+            self.create_text(L, cy - px(10), text=fit_text(title, self.f_title, right - L), anchor="w",
+                             font=self.f_title, fill=ink)
+            self.create_text(L, cy + px(12), text=fit_text(sub, self.f_sub, right - L), anchor="w",
+                             font=self.f_sub, fill=dim)
+            y += rh
 
 
 class SectionBar(tk.Canvas):
@@ -25089,6 +25453,10 @@ class App(tk.Tk):
         top.bind("<Escape>", lambda _e: top.destroy())
         top.focus_force()
         top.grab_set()
+
+    def show_settings(self):
+        if getattr(self, "_settings_panel", None) is None:
+            self._settings_panel = SettingsPanel(self)
 
     def show_about(self):
         if getattr(self, "_about", None) is None:
