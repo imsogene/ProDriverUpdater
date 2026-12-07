@@ -15,7 +15,7 @@ MAP_W, MAP_H = 512, 256
 # app name: (map, clouds or None, brightness). ocean = Earth, ice = Uranus, rust = Mars, rock = Mercury
 MAPS = {"ocean": ("earth_atmos_2048.jpg", "earth_clouds_2048.png", 1.0), "ice": ("uranus_2k.jpg", None, 1.0),
         "moon": ("moon_2k.jpg", None, 1.0), "rust": ("mars_2k.jpg", None, 1.0), "rock": ("mercury_2k.jpg", None, 1.0),
-        "sun": ("sun_2k.jpg", None, 1.38)}
+        "sun": ("sun_2k.jpg", None, 1.38), "jupiter": ("jupiter_2k.jpg", None, 1.0)}
 
 import webview  # noqa: E402
 

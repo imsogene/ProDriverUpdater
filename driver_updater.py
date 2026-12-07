@@ -11173,7 +11173,8 @@ class PlanetSpin:
             ct, st = math.cos(self.TILT), math.sin(self.TILT)
             inner = (R - 0.7) / R                      # the still picture's own soft edge shows round it
             air, air_k, gain = {"ocean": ((0.16, 0.36, 0.85), 0.45, 1.3), "ice": ((0.42, 0.78, 0.9), 0.6, 1.35),
-                                "rust": ((0.85, 0.5, 0.3), 0.28, 1.35)}.get(self.name, ((0, 0, 0), 0.0, 1.35))
+                                "rust": ((0.85, 0.5, 0.3), 0.28, 1.35),
+                                "jupiter": ((0.95, 0.85, 0.7), 0.25, 1.35)}.get(self.name, ((0, 0, 0), 0.0, 1.35))
             idx, shade = [], bytearray()
             yield
             for j in range(S):
@@ -11411,6 +11412,45 @@ class ScanOrb(tk.Canvas):
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
         self.bind("<Button-1>", self._on_click)
+        # design three: the planet can be grabbed and turned, or flicked to spin
+        self._grab = None                        # (last x, last time) while the planet is held
+        self._flick = []                         # recent (time, radians moved) while held
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_drop)
+
+    def _in_planet(self, x, y):
+        cx, cy, rr = self._circle
+        r = rr / 0.84                            # (the picture is a little bigger than the ring)
+        return DESIGN_THREE and rr > 0 and (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+    def _on_drag(self, e):
+        if self._grab is None:
+            return
+        x0, _t0 = self._grab
+        now = time.perf_counter()
+        rr = max(1.0, self._circle[2] / 0.84)
+        d = -(e.x - x0) / rr                     # the surface follows the pointer (sideways)
+        self.turn_a = getattr(self, "turn_a", 0.0) + d
+        self.turn_v = 0.0
+        self._grab = (e.x, now)
+        self._flick = [(t, m) for t, m in self._flick if now - t < 0.09] + [(now, d)]
+        if windows_animations_on():
+            self.kick()
+        else:
+            self._draw()
+
+    def _on_drop(self, _e):
+        if self._grab is None:
+            return
+        now = time.perf_counter()
+        recent = [(t, m) for t, m in self._flick if now - t < 0.09]
+        self._grab, self._flick = None, []
+        self.configure(cursor="hand2")
+        if recent and now - recent[-1][0] < 0.05:  # let go while moving: it keeps spinning
+            span = max(0.016, now - recent[0][0])
+            v = sum(m for _t, m in recent) / span
+            self.turn_v = max(-40.0, min(40.0, v))
+        self.kick()
 
     def _on_leave(self, _e):
         if self.abort_hover:
@@ -11556,13 +11596,18 @@ class ScanOrb(tk.Canvas):
         # (one turn every 12 s at rest, one every 4 s while it works)
         want = 2 * math.pi / (4.0 if self.mode in ("scan", "clean", "finish") else 12.0)
         self.turn_v = getattr(self, "turn_v", 0.0)
-        self.turn_v += (want - self.turn_v) * (min(1.0, dt * 1.8) if anim else 1.0)
+        if getattr(self, "_grab", None) is not None:
+            self.turn_v = 0.0                    # held: it turns only with the pointer
+        else:                                    # (a fast flick slows down slowly, like a globe)
+            rate = 0.7 if abs(self.turn_v) > 2 * want else 1.8
+            self.turn_v += (want - self.turn_v) * (min(1.0, dt * rate) if anim else 1.0)
         if anim:
             self.turn_a = getattr(self, "turn_a", 0.0) + self.turn_v * dt
         visible = self.winfo_viewable()
         if visible:
             self._draw()
-        if self.mode in ("scan", "finish", "clean") or (anim and self.turn_v > 0.01):
+        if self.mode in ("scan", "finish", "clean") or (anim and abs(self.turn_v) > 0.01) \
+                or getattr(self, "_grab", None) is not None:
             self._job = self.after(frame_delay(self.t0, self.FRAME_MS) if visible else 200, self._tick)
         elif self.mode == "idle" and (anim or self.busy_here()):
             self._job = self.after(frame_delay(self.t0, self.FRAME_MS) if visible else 500, self._tick)
@@ -11701,7 +11746,8 @@ class ScanOrb(tk.Canvas):
         # page is short (the planet shrinks first, down to its smallest)
         fixed = 2 * px(56) * 1.22 + px(20) + px(40) + px(6) + px(40) + px(14) + px(46) + px(30) + px(28)
         room = int((h - fixed) // px(21))
-        want_n = len(self.steps()) if self.mode != "clean" else self.LOG_LINES
+        want_n = (sum(1 for key, _t in self.steps() if self.step_tick(key) is not False)
+                  if self.mode != "clean" else self.LOG_LINES)
         self._log_n = max(2, min(self.LOG_LINES, want_n, room))
         chips_h = lift * (self._log_box_h() + px(6))  # (no step chips; while working, the log box)
         R = max(px(56), min(px(124), w * 0.12, (h - chips_h - px(212)) / 2.44))
@@ -11788,8 +11834,11 @@ class ScanOrb(tk.Canvas):
             cta = ("solid", self.START_LABEL, self._can_scan())
         elif self.mode == "scan":
             big = SCAN_TITLES.get(self.pkey(), "Scanning")
-            meta = ("•  " + (steps[rev][1] if rev < len(steps) else "Finishing up")
-                    + f"  ·  {min(rev + 1, len(steps))} / {len(steps)}" + (f"  ·  {self.note}" if self.note else ""))
+            runs = [k for k, (key, _t) in enumerate(steps) if self.step_tick(key) is not False]   # (unticked: skipped)
+            cur = next((k for k in runs if k >= rev), None)
+            meta = ("•  " + (steps[cur][1] if cur is not None else "Finishing up")
+                    + f"  ·  {min(len(runs), sum(1 for k in runs if k < rev) + 1)} / {len(runs)}"
+                    + (f"  ·  {self.note}" if self.note else ""))
             cta = ("outline", "Stop scan", True)
         elif self.mode == "clean":
             big = "Cleaning"
@@ -11856,8 +11905,9 @@ class ScanOrb(tk.Canvas):
             log.append((text, res[0] if res else "", now, True))
             seen.add(text)
         out = list(log)
-        if self.mode == "scan" and rev < len(steps):
-            out.append((steps[rev][1], "", self.__dict__.setdefault("_cur_t", {}).setdefault(steps[rev][1], now), False))
+        cur = next((k for k in range(rev, len(steps)) if self.step_tick(steps[k][0]) is not False), None)
+        if self.mode == "scan" and cur is not None:
+            out.append((steps[cur][1], "", self.__dict__.setdefault("_cur_t", {}).setdefault(steps[cur][1], now), False))
         return out
 
     def _log_box(self, c, w, cx, y0, lift, now, anim):
@@ -12128,6 +12178,8 @@ class ScanOrb(tk.Canvas):
         b = getattr(self, "_cta", None) if self.mode == "idle" else None
         if b is not None and b[0] <= x <= b[2] and b[1] <= y <= b[3]:
             return True
+        if DESIGN_THREE:                         # (the planet is for grabbing, not a button)
+            return False
         return rr > 0 and (x - cx) ** 2 + (y - cy) ** 2 <= rr * rr
 
     def _set_hover(self, on):
@@ -12147,7 +12199,10 @@ class ScanOrb(tk.Canvas):
             over_abort = b is not None and b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]
         chip = self.mode == "idle" and self.page_enabled() and any(
             x0 <= e.x <= x1 and y0 <= e.y <= y1 for x0, y0, x1, y1, _t in self._hits)
-        self.configure(cursor="hand2" if (on and self._can_scan()) or chip or over_abort else "")
+        if self._grab is not None:
+            return
+        grab = self._in_planet(e.x, e.y)
+        self.configure(cursor="hand2" if (on and self._can_scan()) or chip or over_abort or grab else "")
         if over_abort != self.abort_hover:
             self.abort_hover = over_abort
             self._draw()
@@ -12156,6 +12211,12 @@ class ScanOrb(tk.Canvas):
     def _on_click(self, e):
         if self._in_abort(e.x, e.y):
             self.request_abort()
+            return
+        if self._in_planet(e.x, e.y) and not self._in_orb(e.x, e.y):     # grab the planet
+            self._grab, self._flick = (e.x, time.perf_counter()), []
+            self.turn_v = 0.0
+            self.configure(cursor="fleur")
+            self.kick()
             return
         if self._in_orb(e.x, e.y):
             if self._can_scan():
@@ -20401,18 +20462,19 @@ class WelcomePage(tk.Canvas):
 # tints the whole window its own colour. The logo chip opens Welcome, the gear Settings.
 DESIGN_THREE = True
 SECTIONS = (    # section, its pages (the page notebook's tab names) in segment order
-    ("Clean", ("Cleanup", "Analyze", "Purge", "Installers")),
+    ("Clean", ("Cleanup", "Purge", "Installers")),
     ("Apps", ("Uninstaller", "Programs", "Startup Apps", "Python", ".NET", "VC++")),
     ("Drivers", ("Drivers",)),
-    ("Optimize", ("Maintenance", "Shutdown Scheduler")),
-    ("Status", ("Status", "Dashboard")),
+    ("Optimize", ("Analyze", "Maintenance", "Shutdown Scheduler")),
+    ("Status", ("Status",)),
 )
 SECTION_OF = {page: name for name, pages in SECTIONS for page in pages}
-SECTION_OF["Monitor"] = "Status"        # (the old Monitor page: still there, reached from the palette)
+# (the old Monitor and Dashboard pages: no tabs any more, still reached from the palette and tray)
+SECTION_OF["Monitor"] = SECTION_OF["Dashboard"] = "Status"
 SUB_LABELS = {"Uninstaller": "Uninstall", "Startup Apps": "Startup", "Shutdown Scheduler": "Shutdown"}
 SECTION_TINTS = {   # section (None: Welcome, Settings): (dark, light) page colour
     "Clean": ("#1b2338", "#e8edf7"), "Apps": ("#2a1b1b", "#f6ecea"), "Drivers": ("#112a2c", "#e4f1f1"),
-    "Optimize": ("#222121", "#efeeec"), "Status": ("#2b2619", "#f4efe1"), None: ("#16151b", "#f3f2f7"),
+    "Optimize": ("#3a2618", "#f5ece3"), "Status": ("#2b2619", "#f4efe1"), None: ("#16151b", "#f3f2f7"),
 }
 
 
@@ -20495,7 +20557,7 @@ HOLE_PLANETS = (   # Welcome's planets: section, its planet, one line on what it
     ("Clean", "ocean", "Free up space: caches, temp files and old installers"),
     ("Apps", "rust", "Uninstall programs, keep them up to date and choose what starts with Windows"),
     ("Drivers", "ice", "Check your hardware's drivers"),
-    ("Optimize", "moon", "Maintenance and the shutdown timer"),
+    ("Optimize", "moon", "See what fills your drives, maintenance and the shutdown timer"),
     ("Status", "sun", "Your PC live: health, processor, memory, drives and programs"),
 )
 
@@ -20770,9 +20832,387 @@ class BlackHoleWelcome(tk.Canvas):
                              font=self._font("sub", px(13), FONT, False), fill=blend(bg, c["muted"], a))
 
 
+# ---- design three: the Orbit logo's menu (right-click) and the About panel -----------------------
+def serif_font(master, size_px, bold=False):
+    """The poems' serif (Sitka Text, else Georgia), sized in pixels."""
+    fams = set(tkfont.families(master))
+    fam = next((x for x in ("Sitka Text", "Georgia", "Cambria") if x in fams), FONT)
+    return tkfont.Font(root=master, family=fam, size=-int(size_px), weight="bold" if bold else "normal")
+
+
+def draw_menu_icon(cv, kind, cx, cy, s, col):
+    """The line icons of the Orbit menu."""
+    w, r = max(1.2, s * 0.085), s * 0.42
+    line = lambda *pts: cv.create_line(*pts, fill=col, width=w, capstyle="round", joinstyle="round")  # noqa: E731
+    if kind == "cup":                                          # a cup with a handle and steam
+        line(cx - r * 0.8, cy - r * 0.1, cx - r * 0.8, cy + r * 0.55, cx + r * 0.45, cy + r * 0.55,
+             cx + r * 0.45, cy - r * 0.1, cx - r * 0.8, cy - r * 0.1)
+        cv.create_arc(cx + r * 0.25, cy - r * 0.02, cx + r * 0.95, cy + r * 0.45, start=-90, extent=180,
+                      style="arc", outline=col, width=w)
+        for dx in (-0.45, -0.05):
+            line(cx + r * dx, cy - r * 0.35, cx + r * (dx + 0.12), cy - r * 0.6, cx + r * dx, cy - r * 0.85)
+    elif kind == "wipe":                                       # a squeegee over a screen
+        line(cx - r * 0.9, cy - r * 0.75, cx + r * 0.9, cy - r * 0.75, cx + r * 0.9, cy - r * 0.05,
+             cx - r * 0.9, cy - r * 0.05, cx - r * 0.9, cy - r * 0.75)
+        line(cx, cy - r * 0.05, cx, cy + r * 0.25)
+        line(cx - r * 0.25, cy + r * 0.25, cx + r * 0.25, cy + r * 0.25, cx + r * 0.18, cy + r * 0.9,
+             cx - r * 0.18, cy + r * 0.9, cx - r * 0.25, cy + r * 0.25)
+    elif kind == "monitor":
+        line(cx - r * 0.95, cy - r * 0.7, cx + r * 0.95, cy - r * 0.7, cx + r * 0.95, cy + r * 0.4,
+             cx - r * 0.95, cy + r * 0.4, cx - r * 0.95, cy - r * 0.7)
+        line(cx, cy + r * 0.4, cx, cy + r * 0.8)
+        line(cx - r * 0.4, cy + r * 0.8, cx + r * 0.4, cy + r * 0.8)
+    elif kind == "stetho":                                     # check everything: a stethoscope
+        line(cx - r * 0.7, cy - r * 0.9, cx - r * 0.7, cy - r * 0.1)
+        line(cx + r * 0.1, cy - r * 0.9, cx + r * 0.1, cy - r * 0.1)
+        cv.create_arc(cx - r * 0.7, cy - r * 0.5, cx + r * 0.1, cy + r * 0.3, start=180, extent=180,
+                      style="arc", outline=col, width=w)
+        line(cx - r * 0.3, cy + r * 0.3, cx - r * 0.3, cy + r * 0.55)
+        cv.create_arc(cx - r * 0.3, cy + r * 0.2, cx + r * 0.55, cy + r * 0.9, start=180, extent=180,
+                      style="arc", outline=col, width=w)
+        cv.create_oval(cx + r * 0.4, cy - r * 0.05, cx + r * 0.9, cy + r * 0.45, outline=col, width=w)
+    elif kind == "history":                                    # a clock with an arrow going back
+        cv.create_arc(cx - r, cy - r, cx + r, cy + r, start=200, extent=-300, style="arc", outline=col, width=w)
+        line(cx - r * 0.95, cy - r * 0.62, cx - r * 0.95, cy - r * 0.22, cx - r * 0.55, cy - r * 0.22)
+        line(cx, cy - r * 0.5, cx, cy, cx + r * 0.38, cy + r * 0.25)
+    elif kind == "gear":
+        draw_gear_glyph(cv, cx, cy, s, col, w)
+    elif kind == "refresh":
+        draw_info_icon(cv, "refresh", cx, cy, s, col)
+    elif kind == "info":
+        cv.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w)
+        line(cx, cy - r * 0.05, cx, cy + r * 0.5)
+        d = w * 0.75
+        cv.create_oval(cx - d, cy - r * 0.42 - d, cx + d, cy - r * 0.42 + d, fill=col, outline="")
+
+
+def keep_screen_on(on):
+    """Keep the display (and the PC) awake while Orbit runs, or let them sleep again."""
+    ES_CONTINUOUS, ES_SYSTEM, ES_DISPLAY = 0x80000000, 0x00000001, 0x00000002
+    flags = ES_CONTINUOUS | (ES_SYSTEM | ES_DISPLAY if on else 0)
+    ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
+
+
+def _desktop_views():
+    """(SHELLDLL_DefView, its icon list) of the desktop, or (None, None)."""
+    u = ctypes.windll.user32
+    u.FindWindowW.restype = u.FindWindowExW.restype = ctypes.c_void_p
+    u.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
+    found = [None]
+    view = u.FindWindowExW(u.FindWindowW("Progman", None), None, "SHELLDLL_DefView", None)
+    if not view:                                         # (after a wallpaper slideshow it moves to a WorkerW)
+        w = None
+        while True:
+            w = u.FindWindowExW(None, w, "WorkerW", None)
+            if not w:
+                break
+            v = u.FindWindowExW(w, None, "SHELLDLL_DefView", None)
+            if v:
+                view = v
+                break
+    if view:
+        found[0] = u.FindWindowExW(view, None, "SysListView32", None)
+    return view, found[0]
+
+
+def desktop_icons_shown():
+    _v, lv = _desktop_views()
+    return bool(lv) and bool(ctypes.windll.user32.IsWindowVisible(ctypes.c_void_p(lv)))
+
+
+def toggle_desktop_icons():
+    """Windows' own 'Show desktop icons' (desktop right-click > View), switched over."""
+    view, _lv = _desktop_views()
+    if view:
+        u = ctypes.windll.user32
+        u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        u.SendMessageW(view, 0x0111, 0x7402, 0)          # WM_COMMAND: Show desktop icons
+
+
+class OrbitMenu(tk.Toplevel):
+    """The menu that drops from the Orbit logo on a right-click: a few handy switches, the
+    checks, Settings, updates and About. A rounded dark panel; any click outside closes it."""
+
+    def __init__(self, app, x, y):
+        super().__init__(app)
+        self.app, self.px = app, app.px
+        px = self.px
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.items = self._items()
+        self.f = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
+        self.f_state = tkfont.Font(root=self, family=FONT, size=9)
+        rh, sep = px(42), px(17)
+        h = px(12) * 2 + sum(sep if it is None else rh for it in self.items)
+        w = px(300)
+        self.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
+        self.cv = tk.Canvas(self, width=w, height=h, highlightthickness=0, bd=0)
+        self.cv.pack(fill="both", expand=True)
+        self.hover, self.rows = None, []
+        self.cv.bind("<Motion>", self._motion)
+        self.cv.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.cv.bind("<ButtonRelease-1>", self._click)
+        self.bind("<Escape>", lambda _e: self.close())
+        self.bind("<FocusOut>", lambda _e: self.after(60, self._maybe_close))
+        self._rounded()
+        self._draw()
+        self.after(10, self.focus_force)
+
+    def _items(self):
+        app = self.app
+        return [
+            ("cup", "Keep Screen On", app.toggle_keep_awake, lambda: getattr(app, "_keep_awake", False)),
+            ("wipe", "Clean Screen", app.clean_screen, None),
+            ("monitor", "Hide Desktop Icons", toggle_desktop_icons, lambda: not desktop_icons_shown()),
+            None,
+            ("stetho", "Check Everything", lambda: (app.open_page_named("Dashboard"), app.dashboard.check_all()), None),
+            ("history", "Activity History", app.show_history, None),
+            None,
+            ("gear", "Settings", lambda: app.open_page_named("Settings"), None),
+            ("refresh", "Check for Updates",
+             lambda: (app.open_page_named("Settings"), app.settings_tab.update_panel.check()), None),
+            ("info", f"About {APP_NAME}", app.show_about, None),
+        ]
+
+    def _rounded(self):
+        """Round the window's corners: cut it to a rounded rectangle."""
+        try:
+            self.update_idletasks()
+            u, g = ctypes.windll.user32, ctypes.windll.gdi32
+            u.GetParent.restype = ctypes.c_void_p
+            hwnd = u.GetParent(self.winfo_id()) or self.winfo_id()
+            g.CreateRoundRectRgn.restype = ctypes.c_void_p
+            r = self.px(28)
+            rgn = g.CreateRoundRectRgn(0, 0, self.winfo_width() + 1, self.winfo_height() + 1, r, r)
+            u.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+            u.SetWindowRgn(ctypes.c_void_p(hwnd), ctypes.c_void_p(rgn), True)
+        except Exception:
+            pass
+
+    def _maybe_close(self):
+        try:
+            if self.focus_displayof() is None:
+                self.close()
+        except (tk.TclError, KeyError):
+            self.close()
+
+    def close(self):
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        if getattr(self.app, "_orbit_menu", None) is self:
+            self.app._orbit_menu = None
+            self.app.section_bar._draw()
+
+    def _row_at(self, y):
+        return next((i for i, y0, y1 in self.rows if y0 <= y <= y1), None)
+
+    def _motion(self, e):
+        self._set_hover(self._row_at(e.y))
+
+    def _set_hover(self, i):
+        if i != self.hover:
+            self.hover = i
+            self.cv.configure(cursor="hand2" if i is not None else "")
+            self._draw()
+
+    def _click(self, e):
+        i = self._row_at(e.y)
+        if i is None:
+            return
+        action = self.items[i][2]
+        self.close()
+        try:
+            action()
+        except Exception:
+            self.app.report_error("the Orbit menu", *sys.exc_info())
+
+    @aa_drawn
+    def _draw(self):
+        cv, c, px = self.cv, self.app.c, self.px
+        cv.delete("all")
+        W, H = self.winfo_width() or cv.winfo_reqwidth(), self.winfo_height() or cv.winfo_reqheight()
+        bg = c["bg"]
+        dark = _luma(bg) < 0.5
+        panel = blend(bg, c["text"], 0.09) if dark else "#ffffff"
+        cv.configure(bg=panel)
+        self.configure(bg=panel)
+        rh, sep = px(42), px(17)
+        y = px(12)
+        self.rows = []
+        ink, dim = c["text"], blend(panel, c["text"], 0.8)
+        for i, it in enumerate(self.items):
+            if it is None:
+                cv.create_line(px(22), y + sep / 2, W - px(22), y + sep / 2, fill=blend(panel, c["text"], 0.1))
+                y += sep
+                continue
+            icon, label, _act, state = it
+            if self.hover == i:
+                round_rect(cv, px(8), y + px(2), W - px(8), y + rh - px(2), px(10),
+                           fill=blend(panel, c["text"], 0.08), outline="")
+            cy = y + rh / 2
+            draw_menu_icon(cv, icon, px(34), cy, px(19), dim)
+            cv.create_text(px(62), cy, text=label, anchor="w", font=self.f, fill=ink)
+            if state is not None:
+                try:
+                    on = bool(state())
+                except Exception:
+                    on = False
+                tag = "On" if on else "Off"
+                tw = self.f_state.measure(tag) + px(14)
+                x1 = W - px(18)
+                round_rect(cv, x1 - tw, cy - px(10), x1, cy + px(10), px(10),
+                           fill=blend(panel, STARTUP_ON, 0.85) if on else blend(panel, c["text"], 0.08), outline="")
+                cv.create_text(x1 - tw / 2, cy, text=tag, font=self.f_state,
+                               fill="#ffffff" if on else blend(panel, c["text"], 0.6))
+            self.rows.append((i, y, y + rh))
+            y += rh
+
+
+ABOUT_PLANETS = (   # the About panel: planet (PLANET_ART), its name, its colour, its poem
+    ("ocean", "Earth", "#5b9bd8", "cleanup"), ("ice", "Uranus", "#7cc9d4", "drivers"),
+    ("rust", "Mars", "#cf6448", "uninstall"), ("rock", "Mercury", "#a3a09b", "programs"),
+    ("moon", "Moon", "#c7c3bb", "startup"), ("jupiter", "Jupiter", "#d6a06c", "analyze"),
+    ("sun", "Sun", "#e8b54a", "status"),
+)
+ABOUT_TAGLINE = "A small world turning, calm and true;\na quiet keeper watching over you."
+ABOUT_CREDITS = ("Planet maps: Solar System Scope (solarsystemscope.com), CC BY 4.0, from NASA data. "
+                 "Earth: NASA Blue Marble.")
+
+
+class AboutPanel(tk.Canvas):
+    """About Orbit, over the whole window: the logo, the name and version with a two-line
+    tagline, then every planet with its name and its poem, and the map credits. Close with
+    the x, Esc or a click outside the panel."""
+
+    def __init__(self, app):
+        super().__init__(app, highlightthickness=0, bd=0, takefocus=1)
+        self.app, self.px = app, app.px
+        self.offset, self.t0, self._job, self.hover_x = 0.0, time.perf_counter(), None, False
+        self.f_title = serif_font(self, app.px(32), bold=True)
+        self.f_name = serif_font(self, app.px(17), bold=True)
+        self.f_poem = serif_font(self, app.px(13.5))
+        self.f_ver = tkfont.Font(root=self, family=MONO, size=-app.px(13))
+        self.f_cred = tkfont.Font(root=self, family=FONT, size=-app.px(11))
+        self.place(x=0, y=0, relwidth=1, relheight=1)
+        tk.Misc.lift(self)
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Button-1>", self._click)
+        self.bind("<Motion>", self._motion)
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Escape>", lambda _e: self.close())
+        self.focus_set()
+        self._tick()
+
+    def _tick(self):
+        self._job = None
+        self.redraw()
+        if windows_animations_on() and time.perf_counter() - self.t0 < 0.3:
+            self._job = self.after(16, self._tick)
+
+    def close(self):
+        if self._job:
+            self.after_cancel(self._job)
+        self.app._about = None
+        self.destroy()
+
+    def _panel(self):
+        W, H = self.winfo_width(), self.winfo_height()
+        px = self.px
+        pw = min(W - px(40), px(640))
+        x0 = (W - pw) / 2
+        y0, y1 = px(24), H - px(24)
+        return x0, y0, x0 + pw, y1
+
+    def _click(self, e):
+        x0, y0, x1, y1 = self._panel()
+        xc, yc, r = getattr(self, "_xbtn", (0, 0, 0))
+        if (e.x - xc) ** 2 + (e.y - yc) ** 2 <= r * r or not (x0 <= e.x <= x1 and y0 <= e.y <= y1):
+            self.close()
+
+    def _motion(self, e):
+        xc, yc, r = getattr(self, "_xbtn", (0, 0, 0))
+        on = (e.x - xc) ** 2 + (e.y - yc) ** 2 <= r * r
+        self.configure(cursor="hand2" if on else "")
+        if on != self.hover_x:
+            self.hover_x = on
+            self.redraw()
+
+    def _wheel(self, e):
+        self.offset = max(0.0, min(getattr(self, "_max_off", 0.0), self.offset - e.delta / 120 * self.px(60)))
+        self.redraw()
+
+    @aa_drawn
+    def redraw(self):
+        self.delete("all")
+        c = self.app.c
+        W, H = self.winfo_width(), self.winfo_height()
+        if W < 200 or H < 200:
+            return
+        px, bg = self.px, c["bg"]
+        dark = _luma(bg) < 0.5
+        k = min(1.0, (time.perf_counter() - self.t0) / 0.3) if windows_animations_on() else 1.0
+        e = 1 - (1 - k) ** 3
+        back = blend(bg, "#000000", 0.35 * e) if dark else blend(bg, "#000000", 0.12 * e)
+        self.configure(bg=back)
+        x0, y0, x1, y1 = self._panel()
+        rise = (1 - e) * px(16)
+        y0 += rise
+        panel = blend(bg, c["text"], 0.07) if dark else "#ffffff"
+        round_rect(self, x0, y0, x1, y1, px(26), fill=panel, outline=blend(panel, c["text"], 0.06))
+        ink, dim = c["text"], blend(panel, c["text"], 0.78)
+        # the close button
+        xc, yc, r = x1 - px(34), y0 + px(34), px(15)
+        self._xbtn = (xc, yc, r)
+        self.create_oval(xc - r, yc - r, xc + r, yc + r, fill=blend(panel, c["text"], 0.14 if self.hover_x else 0.08),
+                         outline="")
+        q = r * 0.34
+        for s in (-1, 1):
+            self.create_line(xc - q, yc - q * s, xc + q, yc + q * s, fill=ink, width=max(1.5, px(1.8)),
+                             capstyle="round")
+        # the content scrolls inside the panel if the window is short
+        top = y0 + px(30) - self.offset
+        lx, tx = x0 + px(46), x0 + px(46) + px(92) + px(28)
+        # the logo: Orbit's mark in a white disc
+        R = px(46)
+        lo, hi = y0 + px(8), y1 - px(8)            # (only what fits inside the panel is drawn)
+
+        def fits(a, b):
+            return a >= lo and b <= hi
+        lc = (lx + R, top + R)
+        if fits(top, top + 2 * R):
+            self.create_oval(lc[0] - R, lc[1] - R, lc[0] + R, lc[1] + R, fill="#f6f2ea", outline="")
+            draw_orbit_glyph(self, lc[0], lc[1], R * 1.25, "#2a211b", max(2.0, px(3.2)), hole="#2a211b")
+            self.create_text(tx, top + px(24), text=APP_NAME, anchor="w", font=self.f_title, fill=ink)
+            self.create_text(tx + self.f_title.measure(APP_NAME) + px(14), top + px(30), text=f"v{APP_VERSION}",
+                             anchor="w", font=self.f_ver, fill=dim)
+            self.create_text(tx, top + px(52), text=ABOUT_TAGLINE, anchor="nw", font=self.f_poem, fill=dim)
+        y = top + 2 * R + px(34)
+        rh, ps = px(64), px(48)
+        for name, title, col, key in ABOUT_PLANETS:
+            cy = y + rh / 2
+            if not fits(y, y + rh):
+                y += rh
+                continue
+            photo = planet_photo(self, name, int(ps / 0.84))
+            if photo is not None:
+                self.create_image(lx + R, cy, image=photo)
+            ncol = col if dark else blend(col, "#000000", 0.25)
+            self.create_text(tx, cy - px(20), text=title, anchor="w", font=self.f_name, fill=ncol)
+            self.create_text(tx, cy - px(9), text=PLANET_POEMS.get(key, ""), anchor="nw", font=self.f_poem, fill=dim)
+            y += rh
+        y += px(6)
+        if fits(y, y + px(34)):
+            self.create_text(tx, y, text=ABOUT_CREDITS, anchor="nw", font=self.f_cred, width=x1 - tx - px(40),
+                             fill=blend(panel, c["text"], 0.5))
+        y += px(40)
+        self._max_off = max(0.0, (y + self.offset) - hi)
+
+
 class SectionBar(tk.Canvas):
-    """The pill tab bar across the top: the Orbit mark (Welcome), the five sections, and a
-    gear (Settings). The open one is a solid white pill with dark text. When the section
+    """The pill tab bar across the top: the Orbit mark (Welcome; right-click it for the Orbit
+    menu, which holds Settings) and the five sections. The open one is a solid white pill with dark text. When the section
     changes the pill glides across (its front edge leading, the back catching up, so it
     stretches a little on the way) and the bar fades into the new section's colour."""
 
@@ -20792,6 +21232,14 @@ class SectionBar(tk.Canvas):
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", lambda _e: self._set_hover(None))
         self.bind("<Button-1>", self._click)
+        self.bind("<Button-3>", self._menu)
+
+    def _menu(self, e):
+        if self._hit(e.x, e.y) != "Welcome":
+            return None
+        a = next((x0 for k, x0, _y0, _x1, _y1 in self.items if k == "Welcome"), e.x)
+        self.app.show_orbit_menu(self.winfo_rootx() + a - self.px(4), self.winfo_rooty() + self.winfo_height() - self.px(4))
+        return "break"
 
     def set_colors(self, c):
         old = self.c["bg"] if self.c else None
@@ -20881,7 +21329,7 @@ class SectionBar(tk.Canvas):
         pad, gap, ph = px(18), px(2), px(36)
         ws = [self.f_tab.measure(n) + 2 * pad for n in names]
         chip = px(36)
-        inner = chip + px(6) + sum(ws) + gap * (len(ws) - 1) + px(6) + chip
+        inner = chip + px(6) + sum(ws) + gap * (len(ws) - 1)
         x0 = (w - inner - px(8)) / 2
         cy = h / 2
         y0, y1 = cy - (ph + px(8)) / 2, cy + (ph + px(8)) / 2
@@ -20896,8 +21344,6 @@ class SectionBar(tk.Canvas):
         for n, tw in zip(names, ws):
             slots.append((n, x, x + tw, "tab"))
             x += tw + gap
-        x += px(6) - gap
-        slots.append(("Settings", x, x + chip, "disc"))
         self.items = [(k, a, cy - ph / 2, b, cy + ph / 2) for k, a, b, _kind in slots]
         # the white pill: glides from where it was to the open item
         target = next(((a, b) for k, a, b, _kind in slots if k == on), None)
@@ -20915,8 +21361,9 @@ class SectionBar(tk.Canvas):
         self._pill = pill
         pill_on, ink_on = ("#ffffff", "#141414") if dark else ("#1c1b22", "#ffffff")
         ink, ink_hi = blend(bg, c["text"], 0.70), c["text"]
+        menu_open = getattr(self.app, "_orbit_menu", None) is not None
         for k, a, b, _kind in slots:                      # hover glow under the others
-            hv = self.hov.get(k, 0.0)
+            hv = 1.0 if (k == "Welcome" and menu_open) else self.hov.get(k, 0.0)
             if hv > 0 and k != on:
                 round_rect(self, a, cy - ph / 2, b, cy + ph / 2, ph / 2,
                            fill=blend(track, c["text"], 0.08 * hv), outline="")
@@ -22406,11 +22853,459 @@ def protected_path(path):
         k and p == os.path.normcase(os.path.abspath(k)).rstrip("\\") for k in keep)
 
 
+def squarify(sizes, x, y, w, h):
+    """Squarified treemap: rectangles (x0, y0, x1, y1) for sizes (largest first), filling the
+    box, each as close to square as the row it is in allows."""
+    out: "list" = [None] * len(sizes)
+    total = float(sum(sizes))
+    if total <= 0 or w <= 0 or h <= 0:
+        return [(x, y, x, y)] * len(sizes)
+    scale = w * h / total
+    areas = [s * scale for s in sizes]
+    i, n = 0, len(areas)
+
+    def worst(row, side):
+        s = sum(row)
+        if s <= 0 or side <= 0:
+            return float("inf")
+        return max(max(side * side * r / (s * s), (s * s) / (side * side * r)) for r in row if r > 0)
+    while i < n:
+        side = min(w, h)
+        row = [areas[i]]
+        j = i + 1
+        while j < n and worst(row + [areas[j]], side) <= worst(row, side):
+            row.append(areas[j])
+            j += 1
+        s = sum(row)
+        if w >= h:                               # a column down the left
+            cw = s / h if h else 0
+            yy = y
+            for k, a in enumerate(row):
+                hh = a / cw if cw else 0
+                out[i + k] = (x, yy, x + cw, yy + hh)
+                yy += hh
+            x, w = x + cw, w - cw
+        else:                                    # a row along the top
+            rh = s / w if w else 0
+            xx = x
+            for k, a in enumerate(row):
+                ww = a / rh if rh else 0
+                out[i + k] = (xx, y, xx + ww, y + rh)
+                xx += ww
+            y, h = y + rh, h - rh
+        i = j
+    return out
+
+
+TREEMAP_TINTS = ("#a67d69", "#b3843f", "#c36643", "#8e6b56", "#bd955d", "#9c5a3c", "#c98a5a", "#7d6352",
+                 "#b0745a", "#a8915f", "#94523a", "#c2a172")
+
+
+class AnalyzeView(tk.Canvas):
+    """Analyze's result, as in the mockup: on the left Jupiter turning, how much is here, the
+    This Folder / Largest Files tabs and their list; on the right the folder's path, the
+    drive's use, and a treemap of what fills the folder (a block per folder or file, its area
+    its size). Click a folder (in the list or the treemap) to open it; the path goes back up.
+    Right-click anything for Explorer or the Recycle Bin."""
+
+    SPIN_MS, ZOOM_S = 40, 0.32
+
+    def __init__(self, tab):
+        tk.Canvas.__init__(self, tab, highlightthickness=0, bd=0, takefocus=1)
+        self.tab, self.app, self.px = tab, tab.app, tab.app.px
+        self.mode = "folder"                     # the left list: 'folder' or 'largest'
+        self.hover, self._hits, self.list_top = None, [], 0
+        self._spin, self._spin_job, self._turn = None, None, 0.0
+        self._largest = {}                        # node -> [(size, name, folder node)]
+        self._zoom = None                         # (start time, from rect) while a folder opens
+        self.f = {}
+        self.menu = tk.Menu(self, tearoff=0)
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+        self.bind("<Button-3>", self._right)
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<BackSpace>", lambda _e: self.go(self.tab.node.parent if self.tab.node else None))
+        self.bind("<Map>", lambda _e: self._spin_tick(), add="+")
+
+    def _font(self, key, size, bold=True, family=HEAD):
+        f = self.f.get(key)
+        if f is None:
+            f = self.f[key] = tkfont.Font(root=self, family=family, size=size, weight="bold" if bold else "normal")
+        return f
+
+    # ---- the planet turns slowly (only its picture changes) ----------------------------------
+    def _spin_tick(self):
+        if self._spin_job:
+            return
+        self._spin_job = None
+        if not self.winfo_viewable():
+            return
+        size = getattr(self, "_planet_size", 0)
+        if self._spin is None and size:
+            sp = PlanetSpin.get(self, self.tab.PLANET, size)
+            if sp is not None:
+                self._spin = sp
+                self.redraw()
+        if self._spin is not None and windows_animations_on():
+            self._turn += 2 * math.pi / 24 * self.SPIN_MS / 1000
+            self._spin.turn = PlanetSpin.START.get(self.tab.PLANET, 0.0) + self._turn
+            self._spin.frame()
+        self._spin_job = self.after(self.SPIN_MS, self._spin_again)
+
+    def _spin_again(self):
+        self._spin_job = None
+        self._spin_tick()
+
+    # ---- what is shown -----------------------------------------------------------------------
+    def items(self, node):
+        """Folders and files directly in node, largest first: [(size, name, kind, obj)]."""
+        out = [(k.size, k.name, "d", k) for k in node.kids if k.size > 0]
+        out += [(sz, name, "f", node) for sz, name in node.files if sz > 0]
+        out.sort(key=lambda t: -t[0])
+        return out
+
+    def largest(self, node):
+        """The biggest files anywhere under node (from what the scan kept of each folder)."""
+        got = self._largest.get(node)
+        if got is None:
+            import heapq
+            heap, stack = [], [node]
+            while stack:
+                n = stack.pop()
+                stack.extend(n.kids)
+                for sz, name in n.files:
+                    item = (sz, name, id(n), n)
+                    if len(heap) < 80:
+                        heapq.heappush(heap, item)
+                    elif sz > heap[0][0]:
+                        heapq.heapreplace(heap, item)
+            got = self._largest[node] = [(s, nm, n) for s, nm, _i, n in sorted(heap, key=lambda t: -t[0])]
+        return got
+
+    def reset(self):
+        self._largest.clear()
+        self.list_top = 0
+        self.redraw()
+
+    def go(self, node, from_rect=None):
+        """Open folder node (from_rect: the block it was, so the new view grows out of it)."""
+        if node is None or node is self.tab.node:
+            return
+        self.tab.node, self.list_top = node, 0
+        if from_rect and windows_animations_on():
+            self._zoom = (time.perf_counter(), from_rect)
+            self._zoom_step()
+        else:
+            self._zoom = (time.perf_counter(), None) if windows_animations_on() else None
+            self._zoom_step()
+
+    def _zoom_step(self):
+        self.redraw()
+        if self._zoom and time.perf_counter() - self._zoom[0] < self.ZOOM_S:
+            self.after(16, self._zoom_step)
+        else:
+            self._zoom = None
+            self.redraw()
+
+    # ---- the pointer --------------------------------------------------------------------------
+    def _hit(self, x, y):
+        for x0, y0, x1, y1, what in reversed(self._hits):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return what
+        return None
+
+    def _set_hover(self, h):
+        if h != self.hover:
+            self.hover = h
+            self.configure(cursor="hand2" if h and h[0] in ("tab", "crumb", "row", "tile", "drive", "rescan") else "")
+            self.redraw()
+
+    def _motion(self, e):
+        self._set_hover(self._hit(e.x, e.y))
+
+    def _wheel(self, e):
+        if e.x < getattr(self, "_left_w", 0):
+            self.list_top = max(0, self.list_top - int(e.delta / 120) * 2)
+            self.redraw()
+
+    def _click(self, e):
+        self.focus_set()
+        what = self._hit(e.x, e.y)
+        if not what:
+            return
+        kind, key = what[0], what[1]
+        if kind == "tab":
+            self.mode, self.list_top = key, 0
+            self.redraw()
+        elif kind == "crumb":
+            self.go(key)
+        elif kind in ("row", "tile"):
+            size, name, k, obj = key
+            if k == "d":
+                self.go(obj, what[2] if kind == "tile" else None)
+            elif k == "f":
+                path = os.path.join(obj.path, name)
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        elif kind == "drive":
+            self._drive_menu(e.x_root, e.y_root)
+        elif kind == "rescan":
+            self.tab.start_scan()
+
+    def _right(self, e):
+        what = self._hit(e.x, e.y)
+        if not what or what[0] not in ("row", "tile"):
+            return
+        size, name, k, obj = what[1]
+        if k == "more":
+            return
+        path = obj.path if k == "d" else os.path.join(obj.path, name)
+        c, m = self.app.c, self.menu
+        m.delete(0, "end")
+        m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
+                    activeforeground=c["text"], bd=0, font=(FONT, 10))
+        if k == "d":
+            m.add_command(label="Open", command=lambda: self.go(obj))
+        m.add_command(label="Show in Explorer",
+                      command=lambda: subprocess.Popen(["explorer", "/select,", os.path.normpath(path)]))
+        m.add_separator()
+        safe = not protected_path(path)
+        m.add_command(label="Move to Recycle Bin" if safe else "Windows needs this", state="normal" if safe else "disabled",
+                      command=lambda: self.tab.trash_item(path, size, obj if k == "d" else None,
+                                                          obj if k == "f" else None, name))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def _drive_menu(self, x, y):
+        c, m, tab = self.app.c, self.menu, self.tab
+        m.delete(0, "end")
+        m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
+                    activeforeground=c["text"], bd=0, font=(FONT, 10))
+        for d in tab.drives:
+            mark = "✓  " if d["letter"] == tab.drive else "     "
+            m.add_command(label=f"{mark}{d['letter']}  {d['label'] or 'Local Disk'}  ·  {fmt_disk(d['used'])} used",
+                          command=lambda k=d["letter"]: tab.scan_drive(k))
+        m.tk_popup(x, y)
+
+    # ---- drawing --------------------------------------------------------------------------------
+    def _glyph(self, kind, x, cy, s, col):
+        w = max(1.2, s * 0.08)
+        if kind == "d":
+            x0, x1, y0, y1 = x, x + s, cy - s * 0.36, cy + s * 0.38
+            self.create_line(x0, y0 - s * 0.08, x0 + s * 0.36, y0 - s * 0.08, x0 + s * 0.46, y0, x1, y0, x1, y1,
+                             x0, y1, x0, y0 - s * 0.08, fill=col, width=w, joinstyle="round")
+            self.create_line(x0, y0 + s * 0.12, x1, y0 + s * 0.12, fill=col, width=w)
+        else:
+            f = s * 0.24
+            x0, x1, y0, y1 = x + s * 0.14, x + s * 0.86, cy - s * 0.45, cy + s * 0.45
+            self.create_line(x0, y0, x1 - f, y0, x1, y0 + f, x1, y1, x0, y1, x0, y0, fill=col, width=w,
+                             joinstyle="round")
+            self.create_line(x1 - f, y0, x1 - f, y0 + f, x1, y0 + f, fill=col, width=w)
+
+    @aa_drawn
+    def redraw(self):
+        self.delete("all")
+        c = getattr(self.app, "c", None)
+        W, H = self.winfo_width(), self.winfo_height()
+        node = self.tab.node
+        if not c or W < 300 or H < 200 or node is None:
+            return
+        px, bg = self.px, c["bg"]
+        self.configure(bg=bg)
+        self._hits = []
+        lw = self._left_w = max(px(240), min(px(320), W * 0.24))
+        self._draw_left(c, bg, lw, H, node)
+        self._draw_right(c, bg, lw + px(14), W, H, node)
+
+    def _draw_left(self, c, bg, lw, H, node):
+        px = self.px
+        cx = lw / 2
+        size = int(min(px(150), lw * 0.55))
+        self._planet_size = size
+        pc = px(16) + size / 2
+        photo = planet_photo(self, self.tab.PLANET, size)
+        if photo is not None:
+            self.create_image(cx, pc, image=photo)
+        if self._spin is not None and self._spin.size == size:
+            self._spin.draw(self, cx, pc)
+        elif self._spin is not None:
+            self._spin = None
+        items = self.items(node)
+        ty = pc + size / 2 + px(26)
+        self.create_text(cx, ty, text=f"{plural(len(items), 'item')} · {fmt_disk(node.size)}",
+                         font=self._font("lsum", 12), fill=blend(bg, c["text"], 0.88))
+        tabs_y = ty + px(46)
+        x = px(16)
+        ft = self._font("ltab", 10)
+        for key, label in (("folder", "This Folder"), ("largest", "Largest Files")):
+            on = self.mode == key
+            hot = self.hover == ("tab", key)
+            self.create_text(x, tabs_y, text=label, anchor="w", font=ft,
+                             fill=c["text"] if on or hot else blend(bg, c["text"], 0.55))
+            wdt = ft.measure(label)
+            self._hits.append((x - px(4), tabs_y - px(12), x + wdt + px(4), tabs_y + px(12), ("tab", key)))
+            x += wdt + px(18)
+        # the list
+        rows = [(s, n, k, o) for s, n, k, o in items] if self.mode == "folder" else \
+            [(s, n, "f", o) for s, n, o in self.largest(node)]
+        rh, top, bottom = px(56), tabs_y + px(22), H - px(40)
+        fit = max(1, int((bottom - top) // rh))
+        self.list_top = max(0, min(self.list_top, len(rows) - fit))
+        fn, fs = self._font("lname", 11), self._font("lsize", 10, False, FONT)
+        for i, r in enumerate(rows[self.list_top:self.list_top + fit]):
+            size_, name, k, obj = r
+            y0 = top + i * rh
+            cy = y0 + rh / 2
+            hot = self.hover is not None and self.hover[0] == "row" and self.hover[1] == r
+            if hot:
+                round_rect(self, px(6), y0 + px(3), lw - px(6), y0 + rh - px(3), px(10),
+                           fill=blend(bg, c["text"], 0.06), outline="")
+            ink = blend(bg, c["text"], 0.62)
+            self._glyph(k, px(18), cy, px(20), ink)
+            tx = px(52)
+            room = lw - px(40) - tx
+            self.create_text(tx, cy - px(9), text=fit_text(name, fn, room), anchor="w", font=fn, fill=c["text"])
+            sub = fmt_disk(size_)
+            if self.mode == "largest" and obj is not node:
+                rel = os.path.relpath(obj.path, node.path)
+                sub += "  ·  " + rel
+            self.create_text(tx, cy + px(11), text=fit_text(sub, fs, room), anchor="w", font=fs, fill=ink)
+            if k == "d":
+                ax, ay, s = lw - px(24), cy, px(5)
+                self.create_line(ax - s * 0.5, ay - s, ax + s * 0.5, ay, ax - s * 0.5, ay + s, fill=ink,
+                                 width=max(1.4, px(1.6)), capstyle="round", joinstyle="round")
+            self._hits.append((px(6), y0, lw - px(6), y0 + rh, ("row", r)))
+        if not rows:
+            self.create_text(cx, top + px(40), text="Nothing here takes up space.", font=fs,
+                             fill=blend(bg, c["text"], 0.5))
+        self.create_text(px(16), H - px(18), text="Right-click to move to the Recycle Bin", anchor="w",
+                         font=self._font("lfoot", 9, False, FONT), fill=blend(bg, c["text"], 0.5))
+
+    def _draw_right(self, c, bg, x0, W, H, node):
+        px, tab = self.px, self.tab
+        hy = px(20)
+        # the path: the drive, then each folder down to this one (click one to go back up)
+        chain, n = [], node
+        while n is not None:
+            chain.append(n)
+            n = n.parent
+        chain.reverse()
+        fc = self._font("crumb", 11)
+        dim = blend(bg, c["text"], 0.55)
+        x = x0 + px(10)
+        if len(chain) > 4:
+            chain = chain[:1] + [None] + chain[-3:]
+        for i, n in enumerate(chain):
+            if n is None:
+                label = "…"
+            elif n.parent is None:
+                d = next((d for d in tab.drives if d["letter"] == tab.drive), None)
+                label = "Whole Disk" if d is None else f"{tab.drive}  {d['label'] or 'Local Disk'}"
+            else:
+                label = n.name
+            last = i == len(chain) - 1
+            hot = n is not None and self.hover == ("crumb", n)
+            label = fit_text(label, fc, px(200))
+            self.create_text(x, hy, text=label, anchor="w", font=fc,
+                             fill=c["text"] if last or hot else dim)
+            wdt = fc.measure(label)
+            if n is not None and not last:
+                self._hits.append((x - px(3), hy - px(12), x + wdt + px(3), hy + px(12), ("crumb", n)))
+            x += wdt
+            if not last:
+                self.create_text(x + px(9), hy, text="›", font=fc, fill=dim)
+                x += px(18)
+        # on the right: the drive's use, a drive picker and scan again
+        rx = W - px(6)
+        rr = px(9)
+        hot = self.hover == ("rescan", None)
+        draw_info_icon(self, "refresh", rx - rr, hy, px(18), c["text"] if hot else blend(bg, c["text"], 0.75))
+        self._hits.append((rx - 2 * rr - px(4), hy - px(12), rx + px(2), hy + px(12), ("rescan", None)))
+        rx -= 2 * rr + px(18)
+        fd = self._font("drive", 10)
+        lab = "Change drive" if len(tab.drives) > 1 else ""
+        if lab:
+            hot = self.hover == ("drive", None)
+            self.create_text(rx, hy, text=lab, anchor="e", font=fd, fill=c["text"] if hot else blend(bg, c["text"], 0.85))
+            self._hits.append((rx - fd.measure(lab) - px(4), hy - px(12), rx + px(4), hy + px(12), ("drive", None)))
+            rx -= fd.measure(lab) + px(16)
+        d = next((d for d in tab.drives if d["letter"] == tab.drive), None)
+        fs = self._font("dstat", 10, False, FONT)
+        if d:
+            stat = f"Files {fmt_disk(node.size)}  ·  Used {fmt_disk(d['used'])} / {fmt_disk(d['total'])}"
+            self.create_text(rx, hy, text=stat, anchor="e", font=fs, fill=blend(bg, c["text"], 0.62))
+            rx -= fs.measure(stat) + px(16)
+            if rx - px(110) > x + px(20):
+                bw, bh = px(110), px(5)
+                self.create_line(rx - bw + bh / 2, hy, rx - bh / 2, hy, fill=blend(bg, c["text"], 0.1), width=bh,
+                                 capstyle="round")
+                f = min(1.0, d["used"] / d["total"]) if d["total"] else 0
+                self.create_line(rx - bw + bh / 2, hy, rx - bw + bh / 2 + (bw - bh) * f, hy,
+                                 fill=blend(bg, "#c88a5a", 0.9), width=bh, capstyle="round")
+        # the treemap
+        tx0, ty0, tx1, ty1 = x0, px(42), W - px(2), H - px(6)
+        items = self.items(node)
+        shown = items[:28]
+        rest = items[28:]
+        if rest:
+            shown = shown + [(sum(t[0] for t in rest), f"{len(rest)} smaller items", "more", node)]
+        rects = squarify([t[0] for t in shown], tx0, ty0, tx1 - tx0, ty1 - ty0)
+        e = 1.0
+        zfrom = None
+        if self._zoom:
+            t = min(1.0, (time.perf_counter() - self._zoom[0]) / self.ZOOM_S)
+            e, zfrom = 1 - (1 - t) ** 3, self._zoom[1]
+        gap = px(3)
+        dark = _luma(bg) < 0.5
+        fname, fsize = self._font("tname", 11), self._font("tsize", 10, True, MONO)
+        if not shown:
+            self.create_text((tx0 + tx1) / 2, (ty0 + ty1) / 2, text="This folder is empty.",
+                             font=self._font("tempty", 12), fill=blend(bg, c["text"], 0.5))
+        for i, (t, r) in enumerate(zip(shown, rects)):
+            ax0, ay0, ax1, ay1 = r[0] + gap, r[1] + gap, r[2] - gap, r[3] - gap
+            if ax1 - ax0 < 2 or ay1 - ay0 < 2:
+                continue
+            if zfrom:                                      # grows out of the block that was clicked
+                fx0, fy0, fx1, fy1 = zfrom
+                kx0, ky0 = (fx0 - tx0) / (tx1 - tx0), (fy0 - ty0) / (ty1 - ty0)
+                kx1, ky1 = (fx1 - tx0) / (tx1 - tx0), (fy1 - ty0) / (ty1 - ty0)
+
+                def inner(x, y):
+                    return fx0 + (x - tx0) * (kx1 - kx0), fy0 + (y - ty0) * (ky1 - ky0)
+                sx0, sy0 = inner(ax0, ay0)
+                sx1, sy1 = inner(ax1, ay1)
+                ax0, ay0 = sx0 + (ax0 - sx0) * e, sy0 + (ay0 - sy0) * e
+                ax1, ay1 = sx1 + (ax1 - sx1) * e, sy1 + (ay1 - sy1) * e
+            col = TREEMAP_TINTS[i % len(TREEMAP_TINTS)] if t[2] != "more" else blend(bg, c["text"], 0.16)
+            if not dark and t[2] != "more":
+                col = blend(col, "#ffffff", 0.12)
+            hot = self.hover is not None and self.hover[0] == "tile" and self.hover[1] == t
+            if hot:
+                col = blend(col, "#ffffff", 0.14)
+            if e < 1:
+                col = blend(bg, col, 0.35 + 0.65 * e)
+            round_rect(self, ax0, ay0, ax1, ay1, min(px(10), (ax1 - ax0) / 3, (ay1 - ay0) / 3), fill=col, outline="")
+            bw, bhh = ax1 - ax0, ay1 - ay0
+            ink = "#fbf4ec" if t[2] != "more" else c["text"]
+            if bw > px(70) and bhh > px(44) and e > 0.6:
+                cxm, cym = (ax0 + ax1) / 2, (ay0 + ay1) / 2
+                name = fit_text(t[1], fname, bw - px(44))
+                nw = fname.measure(name)
+                gx = cxm - (nw + px(24)) / 2
+                if t[2] in ("d", "f"):
+                    self._glyph(t[2], gx, cym - px(9), px(16), ink)
+                else:
+                    gx -= px(12)
+                self.create_text(gx + px(24), cym - px(9), text=name, anchor="w", font=fname, fill=ink)
+                self.create_text(cxm, cym + px(12), text=fmt_disk(t[0]), font=fsize, fill=blend(col, ink, 0.85))
+            self._hits.append((ax0, ay0, ax1, ay1, ("tile", t, (ax0, ay0, ax1, ay1))))
+
+
 class AnalyzeTab(ToolTab):
     """Where the space went: pick a drive, then walk its folders, biggest first. A folder or
     file can go to the Recycle Bin (never Windows' own folders)."""
 
-    PLANET, HERO, START_LABEL = "sun", "See what fills your drives", "Analyze"
+    PLANET, HERO, START_LABEL = "jupiter", "See what fills your drives", "Analyze"
     HINT = "Pick a drive, then walk through its folders, biggest first. Nothing is removed unless you choose it."
     FINISH_HINT = "Here's where the space went"
     MIN_SCAN_S, ACTION = 2.6, "Up one level"
@@ -22420,10 +23315,82 @@ class AnalyzeTab(ToolTab):
             self.drives = list_drives()
         except Exception:
             self.drives = []
-        self.drive = self.drives[0]["letter"] if self.drives else "C:"
+        sysd = os.environ.get("SystemDrive", "C:").upper()
+        self.drive = next((d["letter"] for d in self.drives if d["letter"] == sysd),
+                          self.drives[0]["letter"] if self.drives else "C:")
         self.node, self._files, self._bytes = None, 0, 0
         super().__init__(app, parent)
         GradientButton(self.extra, text="Open in Explorer", command=self._explore).pack(side="left")
+        self.view = None
+        if DESIGN_THREE:                              # the mockup's layout instead of the list
+            for w in self.pack_slaves():
+                w.pack_forget()
+            self.view = AnalyzeView(self)
+            self.view.pack(fill="both", expand=True)
+            tk.Misc.lift(self.orb)                     # (Canvas.lift is for its items)
+
+    def refresh(self, keep=False):
+        if self.view is None:
+            super().refresh(keep)
+            return
+        if not keep:
+            self.view.reset()
+        else:
+            self.view._largest.clear()
+            self.view.redraw()
+
+    def apply_colors(self, c):
+        if self.view is not None:
+            self.view.redraw()
+        super().apply_colors(c)
+
+    def scan_drive(self, letter):
+        """Analyze another drive (from the drive menu)."""
+        if self.scanning or self.app.busy:
+            return
+        self.drive = letter
+        self.start_scan()
+
+    def trash_item(self, path, size, kid=None, folder=None, fname=None):
+        """Move a folder (kid, a DiskNode) or a file (fname in folder) to the Recycle Bin, after
+        asking; the sizes above it shrink to match."""
+        if protected_path(path):
+            return
+        if not messagebox.askyesno("Move to Recycle Bin",
+                                   f"Move this to the Recycle Bin?\n\n{path}\n{fmt_disk(size)}\n\n"
+                                   "You can restore it from the Recycle Bin.", parent=self.app):
+            return
+
+        def done(out):
+            if isinstance(out, Exception):
+                messagebox.showerror("Move to Recycle Bin", f"It couldn't be moved:\n{out}", parent=self.app)
+                return
+            add_history(f"Moved to the Recycle Bin: {os.path.basename(path)}", f"{path} ({fmt_disk(size)})",
+                        kind="clean", undo={"type": "recycle", "path": path})
+            if kid is not None and kid.parent is not None:
+                parent = kid.parent
+                parent.kids = [k for k in parent.kids if k is not kid]
+                if self.node is kid or self._inside(self.node, kid):
+                    self.node = parent
+            else:
+                parent = folder
+                if parent is not None:
+                    parent.files = [f for f in parent.files if f[1] != fname]
+                    parent.nfiles -= 1
+            p = parent
+            while p is not None:                          # every folder above gets smaller
+                p.size -= size
+                p = p.parent
+            self.refresh(keep=True)
+        self.run_job(lambda: recycle(path), done)
+
+    @staticmethod
+    def _inside(node, top):
+        while node is not None:
+            if node is top:
+                return True
+            node = node.parent
+        return False
 
     def steps(self):
         return [(d["letter"], f"{d['letter']}  {d['label'] or 'Local Disk'} · {fmt_disk(d['used'])} used")
@@ -24069,6 +25036,64 @@ class App(tk.Tk):
         self.after(50, self.win_controls._draw)
 
     # ---- activity history --------------------------------------------------
+    # ---- the Orbit menu (right-click the logo) and what it does ------------------------------
+    def show_orbit_menu(self, x, y):
+        old = getattr(self, "_orbit_menu", None)
+        if old is not None:
+            old.close()
+        self._orbit_menu = OrbitMenu(self, x, y)
+        self.section_bar._draw()                       # (the logo stays lit while its menu is open)
+
+    def toggle_keep_awake(self):
+        self._keep_awake = not getattr(self, "_keep_awake", False)
+        keep_screen_on(self._keep_awake)
+        self.log("Keep screen on: " + ("on (until you turn it off or close Orbit)" if self._keep_awake else "off"))
+
+    def clean_screen(self):
+        """A black screen over the monitor Orbit is on, for wiping it clean; Esc brings Orbit back."""
+        class MI(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", ctypes.c_long * 4),
+                        ("rcWork", ctypes.c_long * 4), ("dwFlags", ctypes.c_ulong)]
+        u = ctypes.windll.user32
+        x, y, w, h = 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+        try:
+            u.MonitorFromPoint.restype = ctypes.c_void_p
+            mon = u.MonitorFromPoint(_wt.POINT(self.winfo_rootx() + self.winfo_width() // 2,
+                                               self.winfo_rooty() + self.winfo_height() // 2), 2)
+            mi = MI()
+            mi.cbSize = ctypes.sizeof(MI)
+            if u.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
+                x, y = mi.rcMonitor[0], mi.rcMonitor[1]
+                w, h = mi.rcMonitor[2] - x, mi.rcMonitor[3] - y
+        except Exception:
+            pass
+        top = tk.Toplevel(self, bg="#000000", cursor="none")
+        top.overrideredirect(True)
+        top.geometry(f"{w}x{h}+{x}+{y}")
+        top.attributes("-topmost", True)
+        cv = tk.Canvas(top, bg="#000000", highlightthickness=0, bd=0, cursor="none")
+        cv.pack(fill="both", expand=True)
+        msg = cv.create_text(w / 2, h / 2, text="Wipe away.\nPress Esc when you're done.", justify="center",
+                             font=serif_font(cv, self.px(22)), fill="#8a8a8a")
+        t0 = time.perf_counter()
+
+        def fade():
+            k = min(1.0, max(0.0, (time.perf_counter() - t0 - 2.0) / 1.5))   # the words fade after 2 s
+            try:
+                cv.itemconfigure(msg, fill=blend("#8a8a8a", "#000000", k))
+            except tk.TclError:
+                return
+            if k < 1:
+                top.after(40, fade)
+        fade()
+        top.bind("<Escape>", lambda _e: top.destroy())
+        top.focus_force()
+        top.grab_set()
+
+    def show_about(self):
+        if getattr(self, "_about", None) is None:
+            self._about = AboutPanel(self)
+
     def show_history(self):
         d = getattr(self, "_history_dlg", None)
         try:
@@ -25699,16 +26724,17 @@ PLANET_POEMS = {
     "python": "The serpent sheds its weathered skin:\na newer coat, the same within.",
     "dotnet": "Quiet frameworks hold the walls;\nkeep them sound and nothing falls.",
     "vcredist": "The smallest stones bear the greatest weight;\nkeep them current, keep them straight.",
-    "analyze": "The sun looks into every hall;\nnow see what fills them, great and small.",
+    "analyze": "The giant's storms are wide and slow;\nfind what has grown, and let it go.",
     "purge": "The house is built, the scaffolds stay;\nlet the frost and wind take them away.",
     "installers": "The crates remain long after the move;\nlet them go: there's nothing left to prove.",
     "maintenance": "Oil the gears and sweep the floor;\nthe old machine runs as before.",
     "shutdown": "The moon keeps watch across the night;\nat the hour you choose, it dims the light.",
+    "status": "One steady light that never sleeps;\nit shows the pulse your PC keeps.",
 }
 SCAN_TITLES = {   # design three: the line under the planet while a page works
     "cleanup": "Looking for clutter", "drivers": "Checking your drivers", "uninstall": "Reading your programs",
     "startup": "Checking startup apps", "programs": "Looking for updates", "python": "Checking Python",
-    "dotnet": "Checking .NET", "vcredist": "Checking Visual C++", "analyze": "Measuring your drives",
+    "dotnet": "Checking .NET", "vcredist": "Checking Visual C++", "analyze": "Measuring your drive",
     "purge": "Finding project leftovers", "installers": "Finding old installers", "maintenance": "Running maintenance",
 }
 CleanerScanOrb.PKEY, DriverScanOrb.PKEY, StartupScanOrb.PKEY, UninstallScanOrb.PKEY = (

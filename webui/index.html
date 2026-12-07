@@ -199,7 +199,7 @@ const VS = `attribute vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
 const DERIVS = !!gl.getExtension("OES_standard_derivatives");
 const FS = (DERIVS ? "#extension GL_OES_standard_derivatives : enable\n#define DERIV(x) fwidth(x)\n" : "#define DERIV(x) 0.\n") + `
 precision highp float;
-uniform sampler2D eDay, eCloud, eLights, eSpec, eNorm, pMars, pMoon, pSun, pUranus, pMercury; uniform float baked, cloudOff;
+uniform sampler2D eDay, eCloud, eLights, eSpec, eNorm, pMars, pMoon, pSun, pUranus, pMercury, pJupiter; uniform float baked, cloudOff;
 uniform vec2 res; uniform float t, spin, tilt, mixK, hover, scanK;
 uniform int kindA, kindB; uniform vec3 bg; uniform vec2 ctr; uniform float rad;
 float h3(vec3 p){ p = fract(p * .3183099 + .1); p *= 17.; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
@@ -302,12 +302,13 @@ vec3 shade(int k, vec3 n, vec3 p, vec3 pc, vec3 L, float ang){
     c += vec3(1., .5, .12) * m3 * .7;
     return sqrt(clamp(c, 0., 1.));
   }
-  vec3 c = (k == 1 ? tex(pUranus, uv) : k == 2 ? tex(pMoon, uv) : k == 3 ? tex(pMars, uv) : tex(pMercury, uv)).rgb;
+  vec3 c = (k == 1 ? tex(pUranus, uv) : k == 2 ? tex(pMoon, uv) : k == 3 ? tex(pMars, uv) :
+            k == 6 ? tex(pJupiter, uv) : tex(pMercury, uv)).rgb;
   c *= c;                                          // photo colours to linear light
   vec3 lit = c * (.008 + 1.35 * lam);
   float rim = m * m * (.6 + .4 * m);
-  float airK = k == 1 ? .6 : k == 3 ? .28 : 0.;   // Uranus: thick haze; Mars: thin dust; Moon, Mercury: none
-  vec3 air = k == 1 ? vec3(.42, .78, .9) : vec3(.85, .5, .3);
+  float airK = k == 1 ? .6 : k == 3 ? .28 : k == 6 ? .25 : 0.;   // Uranus: thick haze; Mars: thin dust;
+  vec3 air = k == 1 ? vec3(.42, .78, .9) : k == 6 ? vec3(.95, .85, .7) : vec3(.85, .5, .3);   // Jupiter: warm haze
   lit = lit * (1. - rim * airK * .5) + air * rim * airK * (.08 + .9 * lam);
   return sqrt(clamp(lit, 0., 1.));
 }
@@ -388,7 +389,7 @@ gl.linkProgram(prog); gl.useProgram(prog);
 gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
 const loc = gl.getAttribLocation(prog, "p"); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-const U = {}; ["sprite", "noise", "res", "t", "spin", "tilt", "mixK", "hover", "scanK", "kindA", "kindB", "bg", "ctr", "rad", "eDay", "eCloud", "eLights", "eSpec", "eNorm", "pMars", "pMoon", "pSun", "pUranus", "pMercury", "baked", "cloudOff"].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+const U = {}; ["sprite", "noise", "res", "t", "spin", "tilt", "mixK", "hover", "scanK", "kindA", "kindB", "bg", "ctr", "rad", "eDay", "eCloud", "eLights", "eSpec", "eNorm", "pMars", "pMoon", "pSun", "pUranus", "pMercury", "pJupiter", "baked", "cloudOff"].forEach(n => U[n] = gl.getUniformLocation(prog, n));
 const noiseTex = (() => {               // random values; G = R taken 37 right and 17 down (see gn)
   let seed = 1234567; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
   const R = new Uint8Array(256 * 256); for (let i = 0; i < R.length; i++) R[i] = rnd() * 256;
@@ -406,7 +407,7 @@ const EARTH = { eDay: ["earth_atmos_2048.jpg", 0], eCloud: ["earth_clouds_2048.p
                 eSpec: ["earth_specular_2048.jpg", 4], eNorm: ["earth_normal_2048.jpg", 5],
                 // the other planets: Solar System Scope maps (CC BY 4.0, from NASA data)
                 pMars: ["mars_2k.jpg", 6], pMoon: ["moon_2k.jpg", 7], pSun: ["sun_2k.jpg", 8],
-                pUranus: ["uranus_2k.jpg", 9], pMercury: ["mercury_2k.jpg", 10] };
+                pUranus: ["uranus_2k.jpg", 9], pMercury: ["mercury_2k.jpg", 10], pJupiter: ["jupiter_2k.jpg", 11] };
 const aniso = gl.getExtension("EXT_texture_filter_anisotropic");
 const earthTex = {}; let baked = false, loadedN = 0;
 for (const [name, [file]] of Object.entries(EARTH)) {

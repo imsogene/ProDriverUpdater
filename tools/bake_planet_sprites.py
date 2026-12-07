@@ -16,7 +16,8 @@ WEB = os.path.join(ROOT, "webui")
 OUT = os.path.join(ROOT, "art", "planets")
 SIZE = 384
 # app name: (shader kind, turn in radians). ocean = Earth, ice = Uranus, rust = Mars, rock = Mercury
-PLANETS = {"ocean": (0, 0.0), "ice": (1, 0.0), "moon": (2, 0.0), "rust": (3, 0.0), "rock": (5, 1.57), "sun": (4, 0.0)}
+PLANETS = {"ocean": (0, 0.0), "ice": (1, 0.0), "moon": (2, 0.0), "rust": (3, 0.0), "rock": (5, 1.57), "sun": (4, 0.0),
+           "jupiter": (6, 0.0)}
 
 import webview  # noqa: E402
 
@@ -45,7 +46,7 @@ def write_table():
     head = "\n".join(lines) + "\n"
     note = ("\n# --------------------------------------------------------------------------\n"
             "# Design three's planets, rendered by tools/bake_planet_sprites.py from real maps: the Earth from\n"
-            "# NASA Blue Marble (public domain); Mars, the Moon, Mercury, the Sun and Uranus from Solar System\n"
+            "# NASA Blue Marble (public domain); Mars, the Moon, Mercury, the Sun, Uranus and Jupiter from Solar System\n"
             "# Scope (CC BY 4.0, from NASA data). The disc is 0.42 of the square; the rest is its glow.\n"
             "# --------------------------------------------------------------------------\n")
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
