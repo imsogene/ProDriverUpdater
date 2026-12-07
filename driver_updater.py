@@ -3942,7 +3942,8 @@ class CleanupPage(ttk.Frame):
         self.seg = SegmentedTabs(bar, self.nb, px)
         self.seg.pack(side="left")
         self.hint = ttk.Label(bar, text="", style="Muted.TLabel")
-        self.hint.pack(side="left", padx=(px(16), 0))
+        if not DESIGN_THREE:                    # (design three: no explanation, just the switch)
+            self.hint.pack(side="left", padx=(px(16), 0))
         self.nb.pack(fill="both", expand=True)
         self.cleaner = CleanerTab(app, self.nb)
         self.nb.add(self.cleaner, text="Quick clean")
@@ -7545,6 +7546,231 @@ class StartupToast(tk.Canvas):
         self.create_text(bx + s + px(14), H / 2 + px(12), text=self.sub, anchor="w", font=(FONT, 9), fill=c["muted"])
 
 
+STARTUP_ON = "#34b27b"                     # design three's switch, on (the green in the mockup)
+
+
+class StartupSheet(DragScrollbar, tk.Canvas):
+    """Design three's Startup page (in Apps): 'Allow in the background' and how many, then one
+    row per app: its icon, its name with a short line under it, and a switch that turns it on
+    or off straight away. Right-click an app for Open file location and a later start. The
+    refresh button, Filter and search sit on the segment row above (see SubTabs)."""
+
+    ROW_H, HEAD_H = 58, 46
+    SWITCH_S = 0.18
+
+    def __init__(self, parent, tab):
+        tk.Canvas.__init__(self, parent, highlightthickness=0, bd=0)
+        self.tab, self.app, self.px = tab, tab.app, tab.app.px
+        self.offset, self.hover = 0.0, None
+        self.order = []          # app ids as shown: fixed at each scan, so a row never jumps when switched
+        self._hits, self._imgs, self._anim, self._job = [], {}, {}, None
+        self.f_head = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
+        self.f_count = tkfont.Font(root=self, family=HEAD, size=10)
+        self.f_title = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
+        self.f_sub = tkfont.Font(root=self, family=FONT, size=10)
+        self.f_empty = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+        self.bind("<Button-3>", self._menu)
+        self._sb_init()
+
+    # ---- what is shown --------------------------------------------------------------------------
+    def set_order(self, resort):
+        """Apps that start now first, then the rest, each by name. Kept between quiet scans
+        (after a change) so nothing moves under the pointer; new apps join at the end."""
+        ents = self.tab.entries
+        key = lambda i: (not ents[i]["enabled"], ents[i]["name"].lower())      # noqa: E731
+        if resort or not self.order:
+            self.order = sorted(ents, key=key)
+        else:
+            known = [i for i in self.order if i in ents]
+            self.order = known + sorted((i for i in ents if i not in set(known)), key=key)
+        self.offset = 0.0 if resort else self.offset
+
+    def shown(self):
+        tab = self.tab
+        q = tab.query.strip().lower()
+        out = []
+        for iid in self.order:
+            e = tab.entries.get(iid)
+            if e is None or not tab._matches(e, tab.filter):
+                continue
+            if q and q not in e["name"].lower() and q not in (e["publisher"] or "").lower():
+                continue
+            out.append(e)
+        return out
+
+    def _content_h(self):
+        return self.px(self.HEAD_H) + len(self.shown()) * self.px(self.ROW_H) + self.px(16)
+
+    def _clamp(self):
+        self.offset = max(0.0, min(self.offset, self._content_h() - self.winfo_height()))
+
+    def _wheel(self, e):
+        self.offset -= e.delta / 120 * self.px(70)
+        self._clamp()
+        self.redraw()
+
+    # ---- the switches slide ------------------------------------------------------------------
+    def animate(self, iid, want):
+        """Slide an app's switch to want (from where it is now)."""
+        if not windows_animations_on():
+            self._anim.pop(iid, None)
+            self.redraw()
+            return
+        e = self.tab.entries.get(iid)
+        start = self._pos(e) if e else (0.0 if want else 1.0)
+        self._anim[iid] = (time.perf_counter(), start, 1.0 if want else 0.0)
+        if self._job is None:
+            self._job = self.after(16, self._tick)
+
+    def _tick(self):
+        self._job = None
+        now = time.perf_counter()
+        self._anim = {k: v for k, v in self._anim.items() if now - v[0] < self.SWITCH_S}
+        self.redraw()
+        if self._anim:
+            self._job = self.after(16, self._tick)
+
+    def _pos(self, e):
+        a = self._anim.get(e["id"])
+        if a:
+            t = min(1.0, (time.perf_counter() - a[0]) / self.SWITCH_S)
+            t = 1 - (1 - t) ** 3
+            return a[1] + (a[2] - a[1]) * t
+        return 1.0 if self.tab._wanted(e) else 0.0
+
+    # ---- the pointer ---------------------------------------------------------------------------
+    def _hit(self, x, y):
+        for x0, y0, x1, y1, what in reversed(self._hits):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return what
+        return None
+
+    def _set_hover(self, h):
+        if h != self.hover:
+            self.hover = h
+            self.configure(cursor="hand2" if h and h[0] == "switch" else "")
+            self.redraw()
+
+    def _motion(self, e):
+        if self._sb_drag is not None:
+            return
+        self._set_hover(None if self._sb_set_hover(e.x) else self._hit(e.x, e.y))
+
+    def _click(self, e):
+        if self._sb_press(e):
+            return
+        what = self._hit(e.x, e.y)
+        if what and what[0] == "switch":
+            self.tab.flip(what[1])
+
+    def _menu(self, e):
+        what = self._hit(e.x, e.y)
+        ent = self.tab.entries.get(what[1]) if what else None
+        if ent is not None:
+            self.tab.row_menu(ent, e.x_root, e.y_root)
+
+    # ---- drawing ---------------------------------------------------------------------------------
+    def _icon(self, e, x, cy, s, bg):
+        rgba = self.tab.icons.get(e["id"])
+        if rgba:
+            key = (e["id"], bg)
+            img = self._imgs.get(key)
+            if img is None:
+                img = self._imgs[key] = rgba_to_photo(self, rgba, self.tab.icon_px, bg)
+            self.create_image(x + s / 2, cy, image=img)
+            return
+        col = _TILE_COLOURS[sum(map(ord, e["name"])) % len(_TILE_COLOURS)]
+        round_rect(self, x, cy - s / 2, x + s, cy + s / 2, s * 0.26, fill=col, outline="")
+        first = next((ch for ch in e["name"] if ch.isalnum()), "?")
+        self.create_text(x + s / 2, cy, text=first.upper(), fill="#ffffff", font=self.f_title)
+
+    def _switch(self, x0, cy, w, h, pos, c, bg, dim):
+        """A small switch: green with a white knob when on, a faint track with a grey knob when off."""
+        dark = _luma(bg) < 0.5
+        off_track = blend(bg, c["text"], 0.10 if dark else 0.16)
+        off_knob = blend(bg, c["text"], 0.42) if dark else "#ffffff"
+        track, knob = blend(off_track, STARTUP_ON, pos), blend(off_knob, "#ffffff", pos)
+        if dim:
+            track, knob = blend(bg, track, 0.45), blend(bg, knob, 0.55)
+        r = h / 2
+        k = r - max(2.0, h * 0.15)
+        kx = x0 + r + (w - 2 * r) * pos
+        p = self._aa_p
+        if p is not None:
+            p.line((x0 + r, cy, x0 + w - r, cy), track, h, cap="round")
+            if not dark and pos < 0.5:
+                p.oval(kx - k, cy - k + 1, kx + k, cy + k + 1, fill="#000000", alpha=0.14)
+            p.oval(kx - k, cy - k, kx + k, cy + k, fill=knob)
+        else:
+            self.create_line(x0 + r, cy, x0 + w - r, cy, fill=track, width=h, capstyle="round")
+            self.create_oval(kx - k, cy - k, kx + k, cy + k, fill=knob, outline="")
+
+    def _sub(self, e):
+        if e["id"] in self.tab.inflight:
+            return "Turning on…" if self.tab._wanted(e) else "Turning off…"
+        if e["verify_kind"] == "bad":
+            return "Not verified"
+        if e["enabled"] and e.get("delay"):
+            return f"Starts {fmt_delay(e['delay'])} after sign-in"
+        return "App"
+
+    @aa_drawn
+    def redraw(self):
+        self.delete("all")
+        c = getattr(self.app, "c", None)
+        W, H = self.winfo_width(), self.winfo_height()
+        if not c or W < 200 or H < 60:
+            return
+        px, tab, bg = self.px, self.tab, c["bg"]
+        self.configure(bg=bg)
+        self._hits = []
+        rows = self.shown()
+        self._clamp()
+        L, R = px(14), W - px(24)
+        top = -self.offset
+        head = {"on": "Starting with Windows", "off": "Not starting with Windows",
+                "risk": "Needs a look"}.get(tab.filter, "Allow in the background")
+        hy = top + px(22)
+        self.create_text(L, hy, anchor="w", text=head, font=self.f_head, fill=blend(bg, c["text"], 0.86))
+        self.create_text(L + self.f_head.measure(head) + px(12), hy, anchor="w", text=str(len(rows)),
+                         font=self.f_count, fill=blend(bg, c["text"], 0.6))
+        if not rows:
+            msg = ("No apps match your search." if tab.query.strip() else
+                   "No apps here." if tab.entries else "No startup apps found.")
+            self.create_text(W / 2, top + px(120), text=msg, font=self.f_empty, fill=c["muted"])
+        busy = not tab.enabled or tab.scanning
+        sw, sh, isz = px(36), px(20), px(32)
+        ink_sub = blend(bg, c["text"], 0.62)
+        y = top + px(self.HEAD_H)
+        for e in rows:
+            rh = px(self.ROW_H)
+            if y + rh >= 0 and y <= H:
+                cy = y + rh / 2
+                self._icon(e, L, cy, isz, bg)
+                tx = L + isz + px(14)
+                room = R - sw - px(24) - tx
+                self.create_text(tx, cy - px(9), anchor="w", text=fit_text(e["name"], self.f_title, room),
+                                 font=self.f_title, fill=c["text"])
+                self.create_text(tx, cy + px(11), anchor="w", text=fit_text(self._sub(e), self.f_sub, room),
+                                 font=self.f_sub, fill=ink_sub)
+                dim = busy or e["id"] in tab.inflight
+                hot = self.hover == ("switch", e["id"]) and not dim
+                self._switch(R - sw, cy, sw, sh, self._pos(e), c, bg, dim)
+                if hot:                                   # a faint ring under the pointer
+                    round_rect(self, R - sw - px(3), cy - sh / 2 - px(3), R + px(3), cy + sh / 2 + px(3),
+                               sh / 2 + px(3), fill="", outline=blend(bg, c["text"], 0.18), width=1)
+                self._hits.append((L, y, R, y + rh, ("row", e["id"])))
+                if not dim:
+                    self._hits.append((R - sw - px(10), y + px(6), R + px(10), y + rh - px(6), ("switch", e["id"])))
+            y += rh
+        self._sb_draw(c, W, H)
+
+
 class StartupTab(ttk.Frame):
     """Startup apps: verify each one (file present, publisher, signature) and choose which
     ones run when you sign in. Changes are staged (the pending bar), then applied.
@@ -7553,21 +7779,36 @@ class StartupTab(ttk.Frame):
 
     def __init__(self, app, parent):
         px = app.px
-        super().__init__(parent, style="App.TFrame", padding=(0, px(14), 0, 0))
+        super().__init__(parent, style="App.TFrame", padding=(0, 0 if DESIGN_THREE else px(14), 0, 0))
         self.app, self.enabled, self.scanned, self.scanning = app, True, False, False
         self.entries, self.pending = {}, {}          # pending: id -> wanted on/off
+        self.inflight = set()                        # design three: apps being switched right now
+        self.query, self.search_open, self._resort = "", False, True
+        self.sheet = None
         self.impact_info = None                      # file time of the measurement, or why there is none
         self.filter = "all"
-        self.icons, self.icon_px, self._icon_job = {}, px(28), None
+        self.icons, self.icon_px, self._icon_job = {}, px(32 if DESIGN_THREE else 28), None
         self._before = None                          # sign-in load before Apply, for the toast
 
         self.summary = StartupSummary(self, self)
-        self.summary.pack(fill="x", pady=(0, px(14)))
         # The results panel (as in the mockup): the apps grouped by state, each with a switch.
         # The older filter bar, list and details below are still built but not shown.
+        # Design three shows StartupSheet instead (switches that apply at once).
         self.view, self.sel_key = 0, None
         self.panel = ResultsPanel(self, app, self, "Startup apps", self._tabs(), placeholder="Search apps")
-        self.panel.pack(fill="both", expand=True)
+        if DESIGN_THREE:
+            self.sheet = StartupSheet(self, self)
+            self.sheet.pack(fill="both", expand=True)
+            box = self.seg_entry = tk.Frame(app.sub_tabs, bd=0, highlightthickness=0)
+            self._q = tk.StringVar()
+            self.q_entry = tk.Entry(box, textvariable=self._q, relief="flat", bd=0, highlightthickness=0,
+                                    font=(FONT, 10))
+            self.q_entry.pack(fill="both", expand=True)
+            self._q.trace_add("write", lambda *_a: self._on_query())
+            self.q_entry.bind("<Escape>", lambda _e: self._close_search())
+        else:
+            self.summary.pack(fill="x", pady=(0, px(14)))
+            self.panel.pack(fill="both", expand=True)
         bar = ttk.Frame(self, style="App.TFrame")
         self.btn_scan = GradientButton(bar, text="Scan again", command=self.start_scan)
         self.btn_scan.pack(side="right")
@@ -7604,6 +7845,14 @@ class StartupTab(ttk.Frame):
             self.hint.place(x=self.app.px(8), rely=0.5, anchor="w")
 
     def configure_tags(self, c):
+        if self.sheet is not None:
+            self.sheet._imgs.clear()                 # icons are blended onto the old colours
+            self.sheet.redraw()
+            fill = blend(c["bg"], c["text"], 0.07)
+            self.seg_entry.configure(bg=fill)
+            self.q_entry.configure(bg=fill, fg=c["text"], insertbackground=c["text"])
+            self.orb._draw()
+            return
         self.panel.apply_colors(c)
         self.area.configure(bg=c["bg"])
         try:
@@ -7629,6 +7878,11 @@ class StartupTab(ttk.Frame):
         self.pending_bar.sync()
 
     def _render(self):
+        if self.sheet is not None:
+            self.sheet.redraw()
+            if self.app.sub_tabs.owner is self:
+                self.app.sub_tabs._draw()
+            return
         self.filters.redraw()
         self.list.rebuild()
         self.summary.redraw()
@@ -7639,6 +7893,128 @@ class StartupTab(ttk.Frame):
             self.sel_key = None
         self.panel.set_tabs(self._tabs(), self.view)
         self.panel.refresh()
+
+    # ---- design three: the segment row's tools (see SubTabs), switches that apply at once -------
+    FILTERS = (("all", "All apps"), ("on", "Starting with Windows"), ("off", "Not starting"),
+               ("risk", "Needs a look"))
+
+    def seg_tools(self):
+        if not self.scanned:
+            return None                              # (the planet screen covers the page)
+        ready = self.enabled and not self.scanning and not self.app.busy
+        return {"refresh": ready, "filter": "Filter", "filter_on": self.filter != "all",
+                "search": self.search_open}
+
+    def seg_click(self, kind, e):
+        if kind == "refresh":
+            self._resort = True
+            self.start_scan(quiet=True)
+        elif kind == "filter":
+            c, m = self.app.c, self.menu
+            m.delete(0, "end")
+            m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
+                        activeforeground=c["text"], bd=0, font=(FONT, 10))
+            for k, label in self.FILTERS:
+                mark = "✓  " if self.filter == k else "     "
+                m.add_command(label=f"{mark}{label}  ({self.filter_count(k)})", command=lambda k=k: self._set_filter3(k))
+            m.tk_popup(e.x_root, e.y_root + self.app.px(14))
+        elif kind == "search":
+            if self.search_open:
+                self._close_search()
+            else:
+                self.search_open = True
+                self.app.sub_tabs._draw()
+                self.q_entry.focus_set()
+
+    def _set_filter3(self, k):
+        self.filter = k
+        self.sheet.offset = 0.0
+        self._render()
+
+    def _on_query(self):
+        self.query = self._q.get()
+        self.sheet.offset = 0.0
+        self.sheet.redraw()
+
+    def _close_search(self):
+        self.search_open = False
+        if self._q.get():
+            self._q.set("")
+        self.seg_entry.place_forget()
+        self.app.sub_tabs._draw()
+        self.sheet.focus_set()
+
+    def seg_hide(self):
+        """The page closed: its search box goes with it (the text stays for next time)."""
+        self.seg_entry.place_forget()
+
+    def flip(self, iid):
+        """Design three's switch: turn an app on or off now (the switch slides at once; if
+        Windows refuses, it slides back and says why)."""
+        e = self.entries.get(iid)
+        if e is None or not self.enabled or self.scanning or self.app.busy or iid in self.inflight:
+            return
+        want = not e["enabled"]
+        self.sheet.animate(iid, want)
+        self.pending[iid] = want
+        self.inflight.add(iid)
+        threading.Thread(target=self._flip_worker, args=(e, want), daemon=True).start()
+        self.sheet.redraw()
+
+    def _flip_worker(self, e, want):
+        app, err = self.app, None
+        try:
+            if not want and e.get("delay"):           # a delayed start switched off: its task goes too
+                set_startup_delay(e, 0)
+            set_startup_enabled(e, want)
+            app.log(f"[OK]     {e['name']} will {'start' if want else 'no longer start'} with Windows")
+            add_history(f"{e['name']} {'will start' if want else 'no longer starts'} with Windows",
+                        e.get("source", ""), "startup", {"type": "startup", "id": e["id"], "enabled": not want})
+        except PermissionError:
+            err = "admin"
+        except Exception as exc:
+            err = str(exc) or exc.__class__.__name__
+        if err:
+            app.log(f"[FAILED] {e['name']}: {err}")
+        app.ui(lambda: self._flip_done(e, want, err))
+
+    def _flip_done(self, e, want, err):
+        iid = e["id"]
+        self.inflight.discard(iid)
+        self.pending.pop(iid, None)
+        if err:
+            self.sheet.animate(iid, not want)
+            msg = (f"Windows needs administrator rights to change {e['name']}, because it starts for "
+                   "every user of this PC. Run Orbit as administrator to change it."
+                   if err == "admin" else f"Couldn't change {e['name']}: {err}")
+            messagebox.showwarning("Startup apps", msg, parent=self.app)
+        else:
+            if not want:
+                e["delay"] = 0
+            on = sum(1 for x in self.entries.values() if x["enabled"])
+            bad = any(x["verify_kind"] == "bad" for x in self.entries.values())
+            self.app.set_nav_badge(self, str(on) if self.entries else None, "warn" if bad else "muted")
+            self.app.dash_record("startup", apps=len(self.entries), enabled=on, err=False,
+                                 unverified=sum(1 for x in self.entries.values() if x["verify_kind"] == "bad"))
+        self.sheet.redraw()
+
+    def row_menu(self, e, x, y):
+        """Right-click an app: open where its file is, or start it a little after sign-in."""
+        c, m = self.app.c, self.menu
+        m.delete(0, "end")
+        m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
+                    activeforeground=c["text"], bd=0, font=(FONT, 10))
+        m.add_command(label="     Open file location", command=lambda: self.open_location(e))
+        ready = self.enabled and not self.scanning and not self.app.busy and e["id"] not in self.inflight
+        m.add_separator()
+        for secs, text in self.DELAYS:
+            mark = "✓  " if e.get("delay") == secs else "     "
+            m.add_command(label=f"{mark}Start {text} after sign-in", command=lambda s=secs: self._delay(e, s),
+                          state="normal" if ready else "disabled")
+        if e.get("delay"):
+            m.add_command(label="     Start straight away", command=lambda: self._delay(e, 0),
+                          state="normal" if ready else "disabled")
+        m.tk_popup(x, y)
 
     # ---- the results panel's questions (see ResultsPanel) ---------------------------------------
     TABS = (("all", "All", "apps"), ("on", "On", "power"), ("off", "Off", "x"), ("risk", "Needs a look", "alert"))
@@ -7911,6 +8287,7 @@ class StartupTab(ttk.Frame):
         self.app.set_nav_badge(self, "…", "muted")
         self.scanning, self._abort = True, False
         if not quiet:
+            self._resort = True
             self._steps = {}
             self.orb.begin_scan()
         self.app._set_busy(True, "Scanning startup apps...")      # (redraws the page, greyed)
@@ -7970,6 +8347,10 @@ class StartupTab(ttk.Frame):
         self.entries = {e["id"]: e for e in entries}
         self.pending = {k: v for k, v in self.pending.items()
                         if k in self.entries and self.entries[k]["enabled"] != v}
+        if self.sheet is not None:
+            self.inflight.clear()
+            self.sheet.set_order(self._resort)
+            self._resort = False
         self._render()
         todo = [(e["id"], e.get("target", "")) for e in entries if e["id"] not in self.icons and e.get("target")]
         if todo:
@@ -8010,6 +8391,9 @@ class StartupTab(ttk.Frame):
 
     def _icons_paint(self):
         self._icon_job = None
+        if self.sheet is not None:
+            self.sheet.redraw()
+            return
         self.list.redraw()
         self.details.redraw()
 
@@ -11293,15 +11677,33 @@ class ScanOrb(tk.Canvas):
 
     # ---- design three: a planet, a big line under it and one white pill button ----------
     PLANET: str = "ocean"          # this page's planet in PLANET_ART (planet_<name>)
-    HERO: str = "Ready when you are"   # the big line under the planet before a scan
+    HERO: str = "Ready when you are"   # (older design: the big line under the planet)
+    PKEY: str = ""                 # this page in PLANET_POEMS and SCAN_TITLES
 
-    def _layout_three(self, w, h):
+    def pkey(self):
+        return self.PKEY
+
+    def poem(self):
+        return PLANET_POEMS.get(self.pkey(), "")
+
+    LOG_LINES = 7                     # lines the scan log box shows
+
+    def _log_box_h(self):
+        return self.__dict__.get("_log_n", self.LOG_LINES) * self.px(21) + self.px(22)
+
+    def _layout_three(self, w, h, lift=0.0):
         px = self.px
         n = max(1, len(self.steps()))
         cols = min(n, 2) if w <= px(700) else (5 if n == 5 and w > px(1000) else (3 if n == 5 else min(n, 4)))
         rows = math.ceil(n / cols)
         chip_h, gap = px(42), px(10)
-        chips_h = rows * chip_h + (rows - 1) * gap
+        # the log box: as many lines as the page has steps, at most LOG_LINES, fewer if the
+        # page is short (the planet shrinks first, down to its smallest)
+        fixed = 2 * px(56) * 1.22 + px(20) + px(40) + px(6) + px(40) + px(14) + px(46) + px(30) + px(28)
+        room = int((h - fixed) // px(21))
+        want_n = len(self.steps()) if self.mode != "clean" else self.LOG_LINES
+        self._log_n = max(2, min(self.LOG_LINES, want_n, room))
+        chips_h = lift * (self._log_box_h() + px(6))  # (no step chips; while working, the log box)
         R = max(px(56), min(px(124), w * 0.12, (h - chips_h - px(212)) / 2.44))
         reach = R * 1.22
         total = 2 * reach + px(20) + px(40) + px(6) + px(40) + px(14) + px(46) + px(30) + chips_h
@@ -11309,7 +11711,7 @@ class ScanOrb(tk.Canvas):
         cy = top + reach
         big_y = cy + reach + px(20) + px(40)          # the big line's baseline side (anchored below)
         meta_y = big_y + px(6)                        # the small lines hang under it
-        cta_y = meta_y + px(40) + px(14)
+        cta_y = meta_y + px(40) + px(14) + chips_h
         return R, cy, big_y, meta_y, cta_y, cta_y + px(46) + px(30), cols, chip_h, gap
 
     def _draw_three(self, c, w, h):
@@ -11317,12 +11719,21 @@ class ScanOrb(tk.Canvas):
         dark = self.app.theme == "dark"
         anim = windows_animations_on()
         now = time.perf_counter()
-        R, cy, big_y, meta_y, cta_y, chips_y, cols, chip_h, gap = self._layout_three(w, h)
+        # while it works the planet rises to make room for the log box (and settles back after)
+        want = 1.0 if self.mode in ("scan", "clean", "finish") else 0.0
+        last = self.__dict__.get("_lift_t", now)
+        self._lift_t = now
+        lv = self.__dict__.get("_lift", want)
+        step = (now - last) / 0.5 if anim else 1.0
+        lv = min(want, lv + step) if want > lv else max(want, lv - step)
+        self._lift = lv
+        lift = lv * lv * (3 - 2 * lv)
+        R, cy, big_y, meta_y, cta_y, chips_y, cols, chip_h, gap = self._layout_three(w, h, lift)
         cx = w / 2
         busy = self.mode in ("scan", "finish", "clean")
         t = self.t if anim else 0.0
-        # ---- the sky: faint stars twinkling (dark theme), placed once per size --------------
-        if dark:
+        # ---- the sky: plain (the stars that twinkled here are gone: just the planet) ---------
+        if False:
             if getattr(self, "_stars_for", None) != (w, h, R):
                 rnd = random.Random(self.PLANET)
                 stars = []
@@ -11360,26 +11771,30 @@ class ScanOrb(tk.Canvas):
         f_meta = self._font("d3meta", px(13), bold=False)
         rev, steps = self._revealed(), self.steps()
         cta = None
+        note = ""
         if self.mode == "idle":
-            big = self.HERO
+            big, meta = "", ""                         # (the poem instead; a short note under the button)
             if self.busy_here():
-                meta = "Stopping the scan..."
+                note = "Stopping the scan..."
             elif self.app.busy and not self._can_scan():
-                meta = "Another task is running. You can scan when it finishes."
+                note = "Another task is running. You can scan when it finishes."
             elif self.note:
-                meta = f"{self.note}."
-            else:
-                meta = self.idle_hint()
+                note = f"{self.note}."
+            poem = self.poem()
+            if poem:
+                f_poem = self._poem_font(px(17))
+                self.create_text(cx, (big_y - px(40) + cta_y - px(14)) / 2, text=poem, font=f_poem,
+                                 fill=blend(bg, c["text"], 0.84), justify="center", anchor="center")
             cta = ("solid", self.START_LABEL, self._can_scan())
         elif self.mode == "scan":
-            big = f"{int(self.disp * 100)}%"
-            meta = (steps[rev][1] if rev < len(steps) else "Finishing up") + \
-                (f"  ·  {self.note}" if self.note else "")
+            big = SCAN_TITLES.get(self.pkey(), "Scanning")
+            meta = ("•  " + (steps[rev][1] if rev < len(steps) else "Finishing up")
+                    + f"  ·  {min(rev + 1, len(steps))} / {len(steps)}" + (f"  ·  {self.note}" if self.note else ""))
             cta = ("outline", "Stop scan", True)
         elif self.mode == "clean":
-            big = f"{int(self.disp * 100)}%"
+            big = "Cleaning"
             what = self.clean_progress()[1]
-            meta = f"Cleaning {what[0].lower() + what[1:]}…" if what else "Cleaning…"
+            meta = ("•  " + what + f"  ·  {int(self.disp * 100)}%") if what else "Cleaning…"
         else:
             total, failed = self.final or (0, False)
             b, small = self.finish_lines(total, failed)
@@ -11390,6 +11805,8 @@ class ScanOrb(tk.Canvas):
         self.create_text(cx, big_y, text=big, font=f_big, fill=c["text"], anchor="s")
         self.create_text(cx, meta_y, text=meta, font=f_meta, fill=c["muted"], justify="center", anchor="n",
                          width=min(w - px(80), px(560)))
+        if lift > 0.01:
+            self._log_box(c, w, cx, meta_y + px(40), lift, now, anim)
         self._abort = self._cta = None
         if cta:
             kind, label, ok = cta
@@ -11412,9 +11829,104 @@ class ScanOrb(tk.Canvas):
             self._cta = (x0, y0, x0 + bw, y0 + bh)
             if self.mode == "scan":
                 self._abort = self._cta
-        if self.mode != "clean":
-            with AALayer(self, self._aa_chips, bg):
-                self._chips(c, w, chips_y, cols, chip_h, gap)
+        if note:
+            self.create_text(cx, cta_y + px(46) + px(18), text=note, font=f_meta, fill=c["muted"],
+                             justify="center", anchor="n", width=min(w - px(80), px(560)))
+
+    def _log_lines(self, now):
+        """The log's lines: [(text, result or '', added at, done)]; steps join as they finish
+        (the one being worked on is last, not done). Started afresh with each scan or clean."""
+        tag = (self.mode == "clean", getattr(self, "scan_t0", 0.0))
+        if self.__dict__.get("_log_tag") != tag:
+            self._log_tag, self._log, self._log_first, self._cur_t = tag, [], 0.0, {}
+        log = self._log
+        if self.mode == "clean":
+            what = self.clean_progress()[1]
+            if what and (not log or log[-1][0] != what):
+                if log:
+                    log[-1] = (log[-1][0], "", log[-1][2], True)
+                log.append((what, "", now, False))
+            return log
+        steps, rev = self.steps(), self._revealed()
+        seen = {t for t, *_r in log}
+        for k, (key, text) in enumerate(steps):
+            if k >= rev or text in seen or self.step_tick(key) is False:
+                continue
+            res = self.step_result(key)
+            log.append((text, res[0] if res else "", now, True))
+            seen.add(text)
+        out = list(log)
+        if self.mode == "scan" and rev < len(steps):
+            out.append((steps[rev][1], "", self.__dict__.setdefault("_cur_t", {}).setdefault(steps[rev][1], now), False))
+        return out
+
+    def _log_box(self, c, w, cx, y0, lift, now, anim):
+        """The scan log: a soft box under the step line, one line per step in the mono font
+        with a tick when done. New lines fade in and rise into place; when the box is full the
+        oldest slide up and fade away."""
+        px, bg = self.px, c["bg"]
+        lines = self._log_lines(now)
+        n, mx = len(lines), self.__dict__.get("_log_n", self.LOG_LINES)
+        target = max(0.0, n - mx)
+        first = self.__dict__.get("_log_first", target)
+        first = first + (target - first) * (min(1.0, 0.18 * 60 * 0.033) if anim else 1.0)
+        if abs(target - first) < 0.01:
+            first = target
+        self._log_first = first
+        bw = min(w - px(80), px(560))
+        bh, lh = self._log_box_h(), px(21)
+        x0, x1 = cx - bw / 2, cx + bw / 2
+        fill = blend(bg, c["text"], 0.035 * lift)
+        f = self.__dict__.get("_f_log")
+        if f is None:
+            f = self._f_log = tkfont.Font(root=self, family=MONO, size=-px(13))
+        img = self.__dict__.get("_aa_log")
+        if img is None:
+            img = self._aa_log = AAImage(self)
+        with AALayer(self, img, bg):
+            round_rect(self, x0, y0, x1, y0 + bh, px(12), fill=fill,
+                       outline=blend(bg, c["text"], 0.06 * lift))
+            top = y0 + px(11) + lh / 2
+            for i, (text, res, t0, done) in enumerate(lines):
+                r = i - first                               # its slot in the box (0 = top)
+                if r < -1 or r > mx - 1 + 0.5:
+                    continue
+                a = min(1.0, (now - t0) / 0.4) if anim else 1.0          # fades in...
+                rise = (1 - a) * px(6)
+                if r < 0:                                               # ...and out at the top
+                    a *= 1 + r
+                a *= lift
+                if a <= 0.01:
+                    continue
+                y = top + max(0.0, r) * lh + rise
+                ink = blend(fill, c["text"], (0.62 if done else 0.85) * a)
+                tx = x0 + px(26)
+                if done:
+                    k = px(4)
+                    self.create_line(tx - px(14), y, tx - px(14) + k * 0.8, y + k * 0.8, tx - px(14) + k * 2.1,
+                                     y - k * 0.9, fill=ink, width=max(1.4, px(1.8)), capstyle="round",
+                                     joinstyle="round")
+                else:                                                   # being worked on: a dot that breathes
+                    pulse = 0.55 + 0.45 * math.sin(now * 5.0) if anim else 1.0
+                    d = px(2.6)
+                    self.create_oval(tx - px(11) - d, y - d, tx - px(11) + d, y + d,
+                                     fill=blend(fill, c["text"], 0.8 * a * pulse), outline="")
+                room = x1 - px(18) - tx
+                if res:
+                    rw = f.measure(res)
+                    self.create_text(x1 - px(18), y, text=res, anchor="e", font=f,
+                                     fill=blend(fill, c["text"], 0.42 * a))
+                    room -= rw + px(16)
+                self.create_text(tx, y, text=fit_text(text, f, room), anchor="w", font=f, fill=ink)
+
+    def _poem_font(self, size_px):
+        """The poems' serif (Sitka Text, else Georgia), sized in pixels."""
+        f = self.__dict__.get("_f_poem")
+        if f is None or f.cget("size") != -int(size_px):
+            fams = set(tkfont.families(self))
+            fam = next((x for x in ("Sitka Text", "Georgia", "Cambria") if x in fams), FONT)
+            f = self._f_poem = tkfont.Font(root=self, family=fam, size=-int(size_px))
+        return f
 
     def _draw_info(self, c, w, y0, hh):
         """What a scan does: a headline and three short notes on the left, a picture on the right."""
@@ -13089,13 +13601,17 @@ class ShutdownView(tk.Canvas):
             kind, col, head = "clock", c["accent"], f"{noun} armed"
         else:
             kind, col, head = "shield", c["good"], "Ready to schedule"
-        tw = self.f_status.measure(head)
-        draw_info_icon(self, kind, cx - tw / 2 - px(14), y + px(14), px(19), col)
-        self.create_text(cx + px(10), y + px(14), text=head, font=self.f_status, fill=col)
         sub = (f"Your PC will {verb} {fmt_when(t.target)}. Disarm any time before then." if armed else
                "Pick what to do and when, then press Arm Schedule.")
-        self.create_text(cx, y + px(40), text=sub, font=self.f_sub, fill=c["muted"], width=W - px(40),
-                         justify="center")
+        if DESIGN_THREE and not armed:          # at rest: the poem instead of a status line
+            self.create_text(cx, y + px(28), text=PLANET_POEMS["shutdown"], font=ScanOrb._poem_font(self, px(17)),
+                             fill=blend(bg, c["text"], 0.84), justify="center")
+        else:
+            tw = self.f_status.measure(head)
+            draw_info_icon(self, kind, cx - tw / 2 - px(14), y + px(14), px(19), col)
+            self.create_text(cx + px(10), y + px(14), text=head, font=self.f_status, fill=col)
+            self.create_text(cx, y + px(40), text=sub, font=self.f_sub, fill=c["muted"], width=W - px(40),
+                             justify="center")
 
         anim = windows_animations_on()
         now = time.perf_counter()
@@ -13752,7 +14268,9 @@ class LiveCounters:
              "disk_write": r"\PhysicalDisk(_Total)\Disk Write Bytes/sec",
              "net_down": r"\Network Interface(*)\Bytes Received/sec",
              "net_up": r"\Network Interface(*)\Bytes Sent/sec",
-             "swap": r"\Paging File(_Total)\% Usage"}
+             "swap": r"\Paging File(_Total)\% Usage",
+             "disk_busy": r"\PhysicalDisk(_Total)\% Disk Time",
+             "gpu": r"\GPU Engine(*engtype_3D)\Utilization Percentage"}
     PDH_FMT_DOUBLE = 0x00000200
     PDH_MORE_DATA = 0x800007D2
 
@@ -19884,12 +20402,13 @@ class WelcomePage(tk.Canvas):
 DESIGN_THREE = True
 SECTIONS = (    # section, its pages (the page notebook's tab names) in segment order
     ("Clean", ("Cleanup", "Analyze", "Purge", "Installers")),
-    ("Apps", ("Uninstaller", "Programs", "Python", ".NET", "VC++")),
+    ("Apps", ("Uninstaller", "Programs", "Startup Apps", "Python", ".NET", "VC++")),
     ("Drivers", ("Drivers",)),
-    ("Optimize", ("Startup Apps", "Maintenance", "Shutdown Scheduler")),
-    ("Status", ("Dashboard", "Monitor")),
+    ("Optimize", ("Maintenance", "Shutdown Scheduler")),
+    ("Status", ("Status", "Dashboard")),
 )
 SECTION_OF = {page: name for name, pages in SECTIONS for page in pages}
+SECTION_OF["Monitor"] = "Status"        # (the old Monitor page: still there, reached from the palette)
 SUB_LABELS = {"Uninstaller": "Uninstall", "Startup Apps": "Startup", "Shutdown Scheduler": "Shutdown"}
 SECTION_TINTS = {   # section (None: Welcome, Settings): (dark, light) page colour
     "Clean": ("#1b2338", "#e8edf7"), "Apps": ("#2a1b1b", "#f6ecea"), "Drivers": ("#112a2c", "#e4f1f1"),
@@ -19974,10 +20493,10 @@ def draw_gear_glyph(cv, cx, cy, s, col, width):
 
 HOLE_PLANETS = (   # Welcome's planets: section, its planet, one line on what it holds
     ("Clean", "ocean", "Free up space: caches, temp files and old installers"),
-    ("Apps", "rust", "Uninstall programs and keep your apps up to date"),
+    ("Apps", "rust", "Uninstall programs, keep them up to date and choose what starts with Windows"),
     ("Drivers", "ice", "Check your hardware's drivers"),
-    ("Optimize", "moon", "Startup apps, maintenance and the shutdown timer"),
-    ("Status", "sun", "Your dashboard and the live system monitor"),
+    ("Optimize", "moon", "Maintenance and the shutdown timer"),
+    ("Status", "sun", "Your PC live: health, processor, memory, drives and programs"),
 )
 
 
@@ -20416,9 +20935,868 @@ class SectionBar(tk.Canvas):
                 self.create_text((a + b) / 2, cy, text=k, font=self.f_tab, fill=col)
 
 
+# ---- design three's Status page: eight live cards and every running program -------------------
+def process_path(pid):
+    """The full path of a process's program, or '' (no access, or it has gone)."""
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.OpenProcess.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
+    k.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, _wt.DWORD, ctypes.c_wchar_p, ctypes.POINTER(_wt.DWORD)]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k.OpenProcess(0x1000, False, pid)              # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf, n = ctypes.create_unicode_buffer(1024), _wt.DWORD(1024)
+        return buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else ""
+    finally:
+        k.CloseHandle(h)
+
+
+def exe_description(path):
+    """A program file's description from its version info ('Google Chrome'), or ''."""
+    try:
+        v = ctypes.windll.version
+        v.GetFileVersionInfoSizeW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+        v.GetFileVersionInfoW.argtypes = [ctypes.c_wchar_p, _wt.DWORD, _wt.DWORD, ctypes.c_void_p]
+        v.VerQueryValueW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p),
+                                     ctypes.POINTER(ctypes.c_uint)]
+        size = v.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        if not v.GetFileVersionInfoW(path, 0, size, buf):
+            return ""
+        p, n = ctypes.c_void_p(), ctypes.c_uint()
+        langs = []
+        if v.VerQueryValueW(buf, "\\VarFileInfo\\Translation", ctypes.byref(p), ctypes.byref(n)) and n.value >= 4:
+            arr = ctypes.cast(p, ctypes.POINTER(ctypes.c_ushort))
+            langs.append((arr[0], arr[1]))
+        langs += [(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)]
+        for lg in langs:
+            if v.VerQueryValueW(buf, "\\StringFileInfo\\%04x%04x\\FileDescription" % lg, ctypes.byref(p),
+                                ctypes.byref(n)) and n.value > 1 and p.value:
+                return ctypes.wstring_at(p.value, n.value).split("\0")[0].strip()
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+class _PowerStatus(ctypes.Structure):
+    _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte),
+                ("BatteryLifePercent", ctypes.c_ubyte), ("SystemStatusFlag", ctypes.c_ubyte),
+                ("BatteryLifeTime", _wt.DWORD), ("BatteryFullLifeTime", _wt.DWORD)]
+
+
+def battery_status():
+    """{pct, plugged, charging, secs_left} or None on a PC without a battery."""
+    s = _PowerStatus()
+    if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s)):
+        return None
+    if s.BatteryFlag & 128 or s.BatteryFlag == 255 or s.BatteryLifePercent > 100:
+        return None
+    return {"pct": s.BatteryLifePercent, "plugged": s.ACLineStatus == 1, "charging": bool(s.BatteryFlag & 8),
+            "secs_left": None if s.BatteryLifeTime == 0xFFFFFFFF else s.BatteryLifeTime}
+
+
+POWER_PLANS = (("Saver", "a1841308-3541-4fab-bc81-f71556f20b4a"),
+               ("Balanced", "381b4222-f694-41f0-9685-ff5bb260df2e"),
+               ("Best", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"))
+
+
+def read_power_plans():
+    """(active GUID, its name, {guid: name} of the plans on this PC), from powercfg."""
+    rc, out, _e = run_cmd(["powercfg", "/list"], timeout=10)
+    plans, active, name = {}, "", ""
+    for line in out.splitlines() if rc == 0 else []:
+        m = re.search(r"([0-9a-f]{8}-[0-9a-f-]{27})\s+\((.+?)\)(\s*\*)?", line, re.I)
+        if m:
+            plans[m.group(1).lower()] = m.group(2)
+            if m.group(3):
+                active, name = m.group(1).lower(), m.group(2)
+    return active, name, plans
+
+
+def split_rate(bps):
+    """('408', 'KB/s') for a byte rate."""
+    bps = float(bps or 0)
+    for unit in ("B/s", "KB/s", "MB/s", "GB/s"):
+        if bps < 1000 or unit == "GB/s":
+            return (f"{bps:.0f}" if bps >= 10 or unit == "B/s" else f"{bps:.1f}"), unit
+        bps /= 1024.0
+    return "0", "B/s"
+
+
+def fmt_up(secs):
+    secs = int(secs)
+    d, h, m = secs // 86400, secs % 86400 // 3600, secs % 3600 // 60
+    if d:
+        return f"up {d} day{'s' if d != 1 else ''}, {h} hr"
+    return f"up {h} hr, {m} min" if h else f"up {m} min"
+
+
+def draw_status_icon(cv, kind, cx, cy, s, col):
+    """The small line icons beside each Status card's title."""
+    w, r = max(1.2, s * 0.09), s * 0.42
+    if kind == "sun":
+        cv.create_oval(cx - r * 0.42, cy - r * 0.42, cx + r * 0.42, cy + r * 0.42, outline=col, width=w)
+        for k in range(8):
+            a = k * math.pi / 4
+            cv.create_line(cx + math.cos(a) * r * 0.68, cy + math.sin(a) * r * 0.68, cx + math.cos(a) * r,
+                           cy + math.sin(a) * r, fill=col, width=w, capstyle="round")
+    elif kind == "gpu":
+        round_rect(cv, cx - r, cy - r * 0.62, cx + r, cy + r * 0.62, r * 0.18, fill="", outline=col, width=w)
+        for dx in (-0.42, 0.42):
+            cv.create_oval(cx + r * dx - r * 0.26, cy - r * 0.26, cx + r * dx + r * 0.26, cy + r * 0.26,
+                           outline=col, width=w)
+    elif kind == "memory":
+        round_rect(cv, cx - r, cy - r * 0.55, cx + r, cy + r * 0.35, r * 0.12, fill="", outline=col, width=w)
+        for dx in (-0.6, -0.2, 0.2, 0.6):
+            cv.create_line(cx + r * dx, cy + r * 0.35, cx + r * dx, cy + r * 0.7, fill=col, width=w)
+    elif kind == "battery":
+        round_rect(cv, cx - r, cy - r * 0.5, cx + r * 0.8, cy + r * 0.5, r * 0.15, fill="", outline=col, width=w)
+        cv.create_line(cx + r * 0.98, cy - r * 0.2, cx + r * 0.98, cy + r * 0.2, fill=col, width=w * 1.4)
+        cv.create_rectangle(cx - r * 0.75, cy - r * 0.25, cx + r * 0.05, cy + r * 0.25, fill=col, outline="")
+    elif kind == "drive":
+        cv.create_oval(cx - r * 0.85, cy - r * 0.8, cx + r * 0.85, cy - r * 0.3, outline=col, width=w)
+        for y in (cy - r * 0.05, cy + r * 0.5):
+            cv.create_arc(cx - r * 0.85, y - r * 0.25, cx + r * 0.85, y + r * 0.25, start=180, extent=180,
+                          style="arc", outline=col, width=w)
+        cv.create_line(cx - r * 0.85, cy - r * 0.55, cx - r * 0.85, cy + r * 0.5, fill=col, width=w)
+        cv.create_line(cx + r * 0.85, cy - r * 0.55, cx + r * 0.85, cy + r * 0.5, fill=col, width=w)
+    elif kind == "power":
+        draw_info_icon(cv, "bolt", cx, cy, s, col)
+    else:
+        draw_info_icon(cv, kind, cx, cy, s, col)
+
+
+class StatusPage(tk.Canvas):
+    """Design three's Status page: eight cards in two rows (Health with the turning sun, CPU,
+    GPU, Memory; Battery or Disk, Free space, Network, Power plan), each with its number, a
+    small chart and a line under it, then every running program in a table (memory, CPU,
+    threads, PID, and a menu). Samples once a second, only while it is on screen; between
+    samples only the sun's picture changes."""
+
+    INTERVAL_MS = 1000
+    SPIN_MS = 40
+    COLS = (("name", "NAME"), ("mem", "MEM"), ("cpu", "% CPU"), ("thr", "THREADS"), ("pid", "PID"))
+    TINTS = {"health": "#56d3a1", "cpu": "#5cc08b", "gpu": "#e3955a", "memory": "#e6c27a", "battery": "#4fc48c",
+             "drive": "#4fc48c", "free": "#6e9be6", "net": "#5d93e6", "power": "#e3955a"}
+
+    def __init__(self, app, parent):
+        tk.Canvas.__init__(self, parent, highlightthickness=0, bd=0)
+        self.app, self.px = app, app.px
+        self.visible, self._job, self._spin_job = False, None, None
+        self.hover, self._hits, self._rows_by_pid = None, [], {}
+        self.cpu_hist, self.gpu_hist, self.mem_hist, self.net_hist, self.up_hist = [], [], [], [], []
+        self.io_hist, self.bat_hist = [], []
+        self.cores, self.cpu, self.gpu, self._prev_cpu, self._prev_cores = [], 0.0, None, None, None
+        self.cpu_avg = None
+        self.mem, self.rates, self.drive, self.battery = None, {}, None, None
+        self.sensors, self.specs = {}, {}
+        self.counters = None
+        self.net_name, self.ip = "", ""
+        self.plan = ("", "", {})                # active GUID, its name, the plans
+        self.procs, self._prev_snap, self._prev_t, self.nproc = [], None, 0.0, 0
+        self.paths, self.names, self.icons, self._imgs = {}, {}, {}, {}   # pid -> path; path -> name / rgba
+        self._looking = False
+        self.sort, self.desc, self.top_row = "mem", True, 0
+        self.query, self.search_open = "", False
+        self.turn, self._sun, self._sun_size = 0.0, None, 0
+        self.f = {}
+        self.menu = tk.Menu(self, tearoff=0)
+        box = self.q_box = tk.Frame(self, bd=0, highlightthickness=0)
+        self._q = tk.StringVar()
+        self.q_entry = tk.Entry(box, textvariable=self._q, relief="flat", bd=0, highlightthickness=0, font=(FONT, 10))
+        self.q_entry.pack(fill="both", expand=True)
+        self._q.trace_add("write", lambda *_a: self._on_query())
+        self.q_entry.bind("<Escape>", lambda _e: self._close_search())
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+        self.bind("<Map>", lambda _e: self._on_visible(True), add="+")
+        self.bind("<Unmap>", lambda _e: self._on_visible(False), add="+")
+
+    def _font(self, key, size, bold=True, family=HEAD):
+        f = self.f.get(key)
+        if f is None:
+            f = self.f[key] = tkfont.Font(root=self, family=family, size=size, weight="bold" if bold else "normal")
+        return f
+
+    def apply_colors(self, _c=None):
+        self._imgs.clear()                       # icons are blended onto the old colours
+        self.redraw()
+
+    # ---- on screen or not -----------------------------------------------------------------------
+    def _on_visible(self, shown):
+        if shown and not self.visible:
+            self.visible = True
+            self._prev_cpu = self._prev_cores = self._prev_snap = None
+            try:
+                self.counters = LiveCounters()
+            except Exception:
+                self.counters = None
+            w = getattr(self.app, "alerts", None)
+            if w is not None:
+                w.fast_sensors = True
+                w._sensor_at = 0.0
+            threading.Thread(target=self._slow_reads, daemon=True).start()
+            self._sample()
+            self._spin()
+        elif not shown and self.visible:
+            self.visible = False
+            w = getattr(self.app, "alerts", None)
+            if w is not None:
+                w.fast_sensors = False
+            for j in (self._job, self._spin_job):
+                if j:
+                    self.after_cancel(j)
+            self._job = self._spin_job = None
+            if self.counters:
+                self.counters.close()
+                self.counters = None
+
+    def _slow_reads(self):
+        """Things that take a moment (PowerShell, powercfg): read in the background."""
+        try:
+            plan = read_power_plans()
+        except Exception:
+            plan = ("", "", {})
+        net = ""
+        try:
+            _rc, out, _e = _powershell(
+                "(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null -and "
+                "$_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1).InterfaceAlias", timeout=20)
+            lines = (out or "").strip().splitlines()
+            net = lines[0].strip() if lines else ""
+        except Exception:
+            pass
+        specs = self.specs
+        if not specs:
+            try:
+                specs = read_system_specs()
+            except Exception:
+                specs = {}
+        ip = local_ip()
+
+        def done():
+            self.plan, self.specs, self.ip, self.net_name = plan, specs, ip, net
+            self.redraw()
+        self.app.ui(done)
+
+    def show_sensors(self, s):
+        self.sensors = s or {}
+
+    # ---- the sun turns between samples (only its picture changes, not the page) ----------------
+    def _spin(self):
+        self._spin_job = None
+        if not self.visible:
+            return
+        sp = self._sun
+        if sp is None and self._sun_size:
+            sp = PlanetSpin.get(self, "sun", self._sun_size)
+            if sp is not None:
+                self._sun = sp
+                self.redraw()
+        if sp is not None and windows_animations_on():
+            self.turn += 2 * math.pi / 30 * self.SPIN_MS / 1000
+            sp.turn = PlanetSpin.START.get("sun", 0.0) + self.turn
+            sp.frame()
+        self._spin_job = self.after(self.SPIN_MS, self._spin)
+
+    # ---- the 1-second tick -----------------------------------------------------------------------
+    def _sample(self):
+        self._job = None
+        if not self.visible:
+            return
+        try:
+            self._sample_once()
+        except Exception as exc:
+            self.app.log(f"Status page: couldn't read: {exc}")
+        self.redraw()
+        self._job = self.after(self.INTERVAL_MS, self._sample)
+
+    def _sample_once(self):
+        cur = cpu_times()
+        if self._prev_cpu is not None:
+            self.cpu = usage_from(self._prev_cpu, cur)
+            self.cpu_hist = (self.cpu_hist + [self.cpu])[-60:]
+            self.cpu_avg = self.cpu if self.cpu_avg is None else 0.85 * self.cpu_avg + 0.15 * self.cpu
+        self._prev_cpu = cur
+        cores = core_times()
+        if self._prev_cores is not None and len(self._prev_cores) == len(cores):
+            self.cores = [usage_from(a, b) for a, b in zip(self._prev_cores, cores)]
+        self._prev_cores = cores
+        self.rates = self.counters.collect() if self.counters else {}
+        self.mem = memory_status()
+        self.mem_hist = (self.mem_hist + [self.mem["pct"]])[-60:]
+        g = (self.sensors.get("gpus") or [None])[0]
+        gl = g.get("load") if g else None
+        if gl is None:
+            gl = self.rates.get("gpu")
+        self.gpu = None if gl is None else min(100.0, gl)
+        self.gpu_hist = (self.gpu_hist + [self.gpu or 0.0])[-40:]
+        self.net_hist = (self.net_hist + [self.rates.get("net_down") or 0.0])[-40:]
+        self.up_hist = (self.up_hist + [self.rates.get("net_up") or 0.0])[-40:]
+        io = (self.rates.get("disk_read") or 0.0) + (self.rates.get("disk_write") or 0.0)
+        self.io_hist = (self.io_hist + [io])[-40:]
+        self.battery = battery_status()
+        if self.battery:
+            self.bat_hist = (self.bat_hist + [self.battery["pct"]])[-40:]
+        if self.drive is None or int(time.time()) % 5 == 0:
+            sysd = os.environ.get("SystemDrive", "C:").upper()
+            ds = list_drives()
+            self.drive = next((d for d in ds if d["letter"] == sysd), ds[0] if ds else None)
+        self._sample_procs()
+
+    def _sample_procs(self):
+        snap = process_snapshot()
+        t = time.perf_counter()
+        ncpu = max(1, os.cpu_count() or 1)
+        prev, dt = self._prev_snap, t - self._prev_t
+        rows = []
+        for pid, (name, cpu, mem, thr, _hnd) in snap.items():
+            if pid == 0:
+                continue
+            pc = 0.0
+            if prev is not None and dt > 0:
+                old = prev.get(pid)
+                if old and old[0] == name:
+                    pc = max(0.0, min(100.0, 100.0 * (cpu - old[1]) / (dt * 1e7 * ncpu)))
+            rows.append({"pid": pid, "exe": name, "cpu": pc, "mem": mem, "thr": thr})
+        self._prev_snap = {pid: (v[0], v[1]) for pid, v in snap.items()}
+        self._prev_t = t
+        self.procs, self.nproc = rows, len(rows)
+        todo = [r["pid"] for r in rows if r["pid"] not in self.paths]
+        if todo and not self._looking:
+            self._looking = True
+            threading.Thread(target=self._look_up, args=(todo,), daemon=True).start()
+
+    def _look_up(self, pids):
+        """Each new process's program file, its friendly name and its icon (in the background)."""
+        found, names, icons = {}, {}, {}
+        size = self._icon_px()
+        for pid in pids:
+            path = process_path(pid)
+            found[pid] = path
+            if path and path not in self.names and path not in names:
+                d = exe_description(path)
+                names[path] = d if d and len(d) <= 48 else ""
+                try:
+                    icons[path] = extract_icon_rgba(path, 0, size)
+                except Exception:
+                    icons[path] = None
+
+        def done():
+            self._looking = False
+            self.paths.update(found)
+            self.names.update(names)
+            self.icons.update(icons)
+        self.app.ui(done)
+
+    def _icon_px(self):
+        return self.px(20)
+
+    def _label(self, r):
+        path = self.paths.get(r["pid"], "")
+        nm = self.names.get(path, "") if path else ""
+        exe = r["exe"]
+        return nm or (exe[:-4] if exe.lower().endswith(".exe") else exe)
+
+    # ---- the table's rows --------------------------------------------------------------------
+    def _rows(self):
+        q = self.query.strip().lower()
+        rows = [r for r in self.procs if not q or q in self._label(r).lower() or q in r["exe"].lower()
+                or q == str(r["pid"])]
+        k = self.sort
+        if k == "name":
+            rows.sort(key=lambda r: self._label(r).lower(), reverse=self.desc)
+        else:
+            rows.sort(key=lambda r: (r[k], r["mem"]), reverse=self.desc)
+        return rows
+
+    def _wheel(self, e):
+        self.top_row = max(0, self.top_row - int(e.delta / 120) * 3)
+        self.redraw()
+
+    def _on_query(self):
+        self.query, self.top_row = self._q.get(), 0
+        self.redraw()
+
+    def _close_search(self):
+        self.search_open = False
+        if self._q.get():
+            self._q.set("")
+        self.q_box.place_forget()
+        self.focus_set()
+        self.redraw()
+
+    # ---- the pointer -------------------------------------------------------------------------------
+    def _hit(self, x, y):
+        for x0, y0, x1, y1, what in reversed(self._hits):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return what
+        return None
+
+    def _set_hover(self, h):
+        if h != self.hover:
+            self.hover = h
+            self.configure(cursor="hand2" if h else "")
+            self.redraw()
+
+    def _motion(self, e):
+        self._set_hover(self._hit(e.x, e.y))
+
+    def _click(self, e):
+        what = self._hit(e.x, e.y)
+        if not what:
+            return
+        kind, key = what
+        if kind == "sort":
+            if self.sort == key:
+                self.desc = not self.desc
+            else:
+                self.sort, self.desc = key, key != "name"
+            self.top_row = 0
+            self.redraw()
+        elif kind == "search":
+            if self.search_open:
+                self._close_search()
+            else:
+                self.search_open = True
+                self.redraw()
+                self.q_entry.focus_set()
+        elif kind == "more":
+            r = self._rows_by_pid.get(key)
+            if r:
+                self._proc_menu(r, e.x_root, e.y_root)
+        elif kind == "plan":
+            self._set_plan(key)
+
+    def _proc_menu(self, r, x, y):
+        c, m = self.app.c, self.menu
+        m.delete(0, "end")
+        m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
+                    activeforeground=c["text"], bd=0, font=(FONT, 10))
+        path = self.paths.get(r["pid"], "")
+        m.add_command(label="Open file location", state="normal" if path else "disabled",
+                      command=lambda: subprocess.Popen(["explorer", "/select,", os.path.normpath(path)]))
+        m.add_separator()
+        m.add_command(label="End task", command=lambda: self._end_task(r))
+        m.tk_popup(x, y)
+
+    def _end_task(self, r):
+        name = self._label(r)
+        if not messagebox.askyesno("End task", f"End {name} (PID {r['pid']})?\n\nAnything unsaved in it is lost.",
+                                   parent=self.app):
+            return
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.OpenProcess.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
+        k.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k.OpenProcess(0x0001, False, r["pid"])          # PROCESS_TERMINATE
+        ok = bool(h) and bool(k.TerminateProcess(h, 1))
+        if h:
+            k.CloseHandle(h)
+        self.app.log(f"{'Ended' if ok else 'Could not end'} {name} (PID {r['pid']})")
+        if not ok:
+            messagebox.showwarning("End task", f"Windows wouldn't let {APP_NAME} end {name}. "
+                                   "It may belong to Windows or need administrator rights.", parent=self.app)
+
+    def _set_plan(self, guid):
+        active, _n, plans = self.plan
+        if guid == active or guid not in plans:
+            return
+        rc, out, err = run_cmd(["powercfg", "/setactive", guid], timeout=10)
+        if rc != 0:
+            messagebox.showwarning("Power plan", f"Windows didn't switch the power plan: {(err or out).strip()}",
+                                   parent=self.app)
+        else:
+            self.app.log(f"Power plan set to {plans[guid]}")
+        try:
+            self.plan = read_power_plans()
+        except Exception:
+            pass
+        self.redraw()
+
+    # ---- drawing --------------------------------------------------------------------------------------
+    def _tint(self, key, bg):
+        col = self.TINTS[key]
+        return col if _luma(bg) < 0.5 else blend(col, "#000000", 0.28)
+
+    def _spaced(self, x, y, text, font, fill, track):
+        """Capitals with a little space between them (Tk can't track text itself)."""
+        for ch in text:
+            self.create_text(x, y, text=ch, anchor="w", font=font, fill=fill)
+            x += font.measure(ch) + track
+        return x
+
+    def _chip(self, x1, cy, text, card, c):
+        if not text:
+            return
+        px, f = self.px, self._font("chip", 8, False)
+        w, h = f.measure(text) + px(12), px(20)
+        round_rect(self, x1 - w, cy - h / 2, x1, cy + h / 2, px(6), fill=blend(card, c["text"], 0.07), outline="")
+        self.create_text(x1 - w / 2, cy, text=text, font=f, fill=blend(card, c["text"], 0.72))
+
+    def _big(self, x, y, num, unit, card, c):
+        fb, fu = self._font("big", 21), self._font("unit", 11)
+        self.create_text(x, y, text=num, anchor="sw", font=fb, fill=c["text"])
+        if unit:
+            self.create_text(x + fb.measure(num) + self.px(6), y - self.px(5), text=unit, anchor="sw", font=fu,
+                             fill=blend(card, c["text"], 0.7))
+
+    def _area(self, x0, y0, x1, y1, vals, top, col, card, fill=True, width=None):
+        """A line chart of vals (scaled to top) between x0..x1, y1 the floor, with a soft fill."""
+        width = width or max(1.4, self.px(1.8))
+        if len(vals) < 2:
+            self.create_line(x0, y1, x1, y1, fill=col, width=width)
+            return
+        top = max(top, 1e-9)
+        n = len(vals)
+        pts = []
+        for i, v in enumerate(vals):
+            pts += [x0 + (x1 - x0) * i / (n - 1), y1 - (y1 - y0) * min(1.0, v / top)]
+        if fill:
+            self.create_polygon(x0, y1, *pts, x1, y1, fill=blend(card, col, 0.22), outline="")
+        self.create_line(*pts, fill=col, width=width, joinstyle="round", capstyle="round")
+
+    def _card_fill(self, c):
+        bg = c["bg"]
+        return blend(bg, c["text"], 0.045) if _luma(bg) < 0.5 else "#ffffff"
+
+    def _card(self, x0, y0, x1, y1, key, icon, title, chip, c, extra=None):
+        px, bg = self.px, c["bg"]
+        card = self._card_fill(c)
+        round_rect(self, x0, y0, x1, y1, px(14), fill=card, outline=blend(bg, c["text"], 0.07))
+        ty = y0 + px(24)
+        col = self._tint(key, bg)
+        draw_status_icon(self, icon, x0 + px(28), ty, px(15), col)
+        tcol = col if key == "health" else c["text"]
+        end = self._spaced(x0 + px(42), ty, title, self._font("ctitle", 9), tcol, px(1.6))
+        if extra:
+            self.create_text(end + px(12), ty, text=extra, anchor="w", font=self._font("extra", 10, False),
+                             fill=blend(card, c["text"], 0.72))
+        self._chip(x1 - px(16), ty, chip, card, c)
+        return card, col
+
+    def _by(self, y0, y1):
+        """The big number's baseline in a card from y0 to y1."""
+        return y0 + (y1 - y0) * 0.49
+
+    def _chart_y(self, y0, y1):
+        h = y1 - y0
+        return y0 + h * 0.60, y0 + h * 0.77
+
+    def _fy(self, y0, y1):
+        return y1 - (y1 - y0) * 0.12
+
+    def _foot(self, x, y, text, card, c, anchor="w"):
+        self.create_text(x, y, text=text, anchor=anchor, font=self._font("foot", 9, False),
+                         fill=blend(card, c["text"], 0.75))
+
+    @aa_drawn
+    def redraw(self):
+        self.delete("all")
+        c = getattr(self.app, "c", None)
+        W, H = self.winfo_width(), self.winfo_height()
+        if not c or W < 300 or H < 200:
+            return
+        px = self.px
+        self.configure(bg=c["bg"])
+        self._hits = []
+        gap = px(16)
+        cw = (W - 3 * gap) / 4
+        ch = max(px(140), min(px(200), (H - 2 * gap) * 0.27))
+        draw = (self._d_health, self._d_cpu, self._d_gpu, self._d_mem,
+                self._d_battery if self.battery else self._d_disk, self._d_free, self._d_net, self._d_power)
+        for i, fn in enumerate(draw):
+            x0, y0 = (i % 4) * (cw + gap), (i // 4) * (ch + gap)
+            fn(x0, y0, x0 + cw, y0 + ch, c)
+        self._d_table(0, 2 * (ch + gap), W, H - px(2), c)
+
+    def _d_health(self, x0, y0, x1, y1, c):
+        px = self.px
+        s = self.specs.get("cpu") or platform_cpu_name() or ""
+        m = re.search(r"\b((?:i[3579]|Ryzen \d|Ultra \d|Xeon|Athlon|Celeron|Pentium)[- ]?[\w-]*\d[\w-]*)", s)
+        chip = m.group(1) if m else (s.split()[-1] if s else "")
+        card, _col = self._card(x0, y0, x1, y1, "health", "sun", "HEALTH", chip, c)
+        score, label = self._health()
+        fb = self._font("big", 21)
+        by = self._by(y0, y1)
+        self.create_text(x0 + px(24), by, text=str(score), anchor="sw", font=fb, fill=c["text"])
+        self.create_text(x0 + px(24) + fb.measure(str(score)) + px(10), by - px(5), text=label, anchor="sw",
+                         font=self._font("hlabel", 11), fill=c["text"])
+        self._foot(x0 + px(24), self._fy(y0, y1), fmt_up(uptime_seconds()), card, c)
+        size = int(min((y1 - y0) * 0.56, (x1 - x0) * 0.30))
+        cx, cy = x1 - px(22) - size / 2, y0 + (y1 - y0) * 0.6
+        if size != self._sun_size:
+            self._sun_size, self._sun = size, None
+        photo = planet_photo(self, "sun", size)
+        if photo is not None:
+            self.create_image(cx, cy, image=photo)
+        if self._sun is not None:
+            self._sun.draw(self, cx, cy)
+
+    def _health(self):
+        score = 100.0
+        cpu = self.cpu_avg or 0.0
+        score -= 15 if cpu > 85 else 6 if cpu > 60 else 0
+        mp = self.mem["pct"] if self.mem else 0
+        score -= 20 if mp > 90 else 10 if mp > 80 else 4 if mp > 70 else 0
+        if self.drive:
+            dp = self.drive["pct"]
+            score -= 25 if dp > 95 else 15 if dp > 90 else 6 if dp > 80 else 0
+        t = self.sensors.get("cpu_temp")
+        if t is not None:
+            score -= 15 if t > 90 else 6 if t > 80 else 0
+        g = (self.sensors.get("gpus") or [None])[0]
+        if g and g.get("temp") is not None:
+            score -= 10 if g["temp"] > 85 else 0
+        score = int(max(0, min(100, round(score))))
+        return score, ("Excellent" if score >= 90 else "Good" if score >= 75 else "Fair" if score >= 55 else "Poor")
+
+    @staticmethod
+    def _state(v):
+        return "idle" if v < 10 else "busy" if v > 60 else "working"
+
+    def _d_cpu(self, x0, y0, x1, y1, c):
+        px = self.px
+        t = self.sensors.get("cpu_temp")
+        card, _col = self._card(x0, y0, x1, y1, "cpu", "chip", "CPU", f"{t:.0f}°C" if t is not None else "", c)
+        self._big(x0 + px(24), self._by(y0, y1), f"{self.cpu:.0f}", "%", card, c)
+        # one bar per logical processor: blue when busy, a green sliver when nearly idle
+        vals = self.cores or [0.0] * (os.cpu_count() or 4)
+        gx0, gx1 = x0 + px(24), x1 - px(24)
+        gy0, gy1 = self._chart_y(y0, y1)
+        n = len(vals)
+        step = (gx1 - gx0) / n
+        bw = max(1.0, step - max(1.0, min(px(4), step * 0.18)))
+        busy, calm = ("#3d82d6" if _luma(card) < 0.5 else "#2f6fc0"), self._tint("cpu", card)
+        for i, v in enumerate(vals):
+            bx = gx0 + i * step
+            h = max(px(2), (gy1 - gy0) * min(1.0, v / 60.0))
+            self.create_rectangle(bx, gy1 - h, bx + bw, gy1, fill=busy if v >= 12 else calm, outline="")
+        cores = self.specs.get("cores")
+        bits = [self._state(self.cpu), f"{cores} cores" if cores else f"{n} threads", f"{self.nproc} processes"]
+        self._foot(x0 + px(24), self._fy(y0, y1), " · ".join(bits), card, c)
+
+    def _d_gpu(self, x0, y0, x1, y1, c):
+        px = self.px
+        g = (self.sensors.get("gpus") or [None])[0]
+        temp = g.get("temp") if g else None
+        card, col = self._card(x0, y0, x1, y1, "gpu", "gpu", "GPU", f"{temp:.0f}°C" if temp is not None else "", c)
+        v = self.gpu
+        self._big(x0 + px(24), self._by(y0, y1), "—" if v is None else f"{v:.0f}", "" if v is None else "%", card, c)
+        self._area(x0 + px(24), *self._chart_y(y0, y1)[:1], x1 - px(24), self._chart_y(y0, y1)[1], self.gpu_hist, 100, col, card, fill=False)
+        name = (self.specs.get("gpus") or [""])[0]
+        name = re.sub(r"^(NVIDIA|AMD|Intel\(R\)|Intel)\s+(GeForce\s+)?", "", name).strip()
+        bits = [self._state(v or 0.0)]
+        if g and g.get("mem_used") is not None:
+            bits.append(f"{fmt_bytes(g['mem_used'] * 2 ** 20)} VRAM")
+        elif name:
+            bits.append(name)
+        self._foot(x0 + px(24), self._fy(y0, y1), " · ".join(bits), card, c)
+
+    def _d_mem(self, x0, y0, x1, y1, c):
+        px = self.px
+        m = self.mem
+        pct = m["pct"] if m else 0.0
+        chip = "Pressure normal" if pct < 75 else "Pressure high" if pct < 90 else "Pressure critical"
+        card, col = self._card(x0, y0, x1, y1, "memory", "memory", "MEMORY", chip if m else "", c)
+        self._big(x0 + px(24), self._by(y0, y1), f"{pct:.0f}", "%", card, c)
+        self._area(x0 + px(24), *self._chart_y(y0, y1)[:1], x1 - px(24), self._chart_y(y0, y1)[1], self.mem_hist, 100, col, card)
+        sw = self.rates.get("swap")
+        foot = fmt_bytes(m["used"]) if m else "…"
+        foot += f" · {sw:.0f}% swap" if sw is not None else ""
+        self._foot(x0 + px(24), self._fy(y0, y1), foot, card, c)
+
+    def _d_battery(self, x0, y0, x1, y1, c):
+        px, b = self.px, self.battery
+        card, col = self._card(x0, y0, x1, y1, "battery", "battery", "BATTERY",
+                               "Charging" if b["charging"] else "Plugged in" if b["plugged"] else "On battery", c)
+        self._big(x0 + px(24), self._by(y0, y1), str(b["pct"]), "%", card, c)
+        r, cx, cy = px(20), x1 - px(40), y0 + px(66)        # a ring round the battery, filled to the charge
+        self.create_oval(cx - r, cy - r, cx + r, cy + r, outline=blend(card, c["text"], 0.1), width=px(3))
+        self.create_arc(cx - r, cy - r, cx + r, cy + r, start=90, extent=-3.59 * b["pct"], style="arc",
+                        outline=col, width=px(3))
+        draw_status_icon(self, "battery", cx, cy, px(16), blend(card, c["text"], 0.7))
+        self._area(x0 + px(24), *self._chart_y(y0, y1)[:1], x1 - px(24), self._chart_y(y0, y1)[1], self.bat_hist, 100, col, card)
+        s = b["secs_left"]
+        left = f"{s // 3600}:{s % 3600 // 60:02d} left" if s else ("charging" if b["charging"] else "")
+        self._foot(x0 + px(24), self._fy(y0, y1), ("On battery" if not b["plugged"] else "Plugged in")
+                   + (f", {left}" if left else ""), card, c)
+
+    def _d_disk(self, x0, y0, x1, y1, c):
+        px = self.px
+        busy = self.rates.get("disk_busy")
+        card, col = self._card(x0, y0, x1, y1, "drive", "drive", "DISK",
+                               f"{min(100.0, busy):.0f}% busy" if busy is not None else "", c)
+        rd, wr = self.rates.get("disk_read") or 0.0, self.rates.get("disk_write") or 0.0
+        num, unit = split_rate(rd + wr)
+        self._big(x0 + px(24), self._by(y0, y1), num, unit, card, c)
+        self._area(x0 + px(24), *self._chart_y(y0, y1)[:1], x1 - px(24), self._chart_y(y0, y1)[1], self.io_hist,
+                   max(self.io_hist + [1024.0 * 1024]) * 1.15, col, card)
+        self._foot(x0 + px(24), self._fy(y0, y1), f"Read {fmt_rate(rd)} · Write {fmt_rate(wr)}", card, c)
+
+    def _d_free(self, x0, y0, x1, y1, c):
+        px, d = self.px, self.drive
+        card, col = self._card(x0, y0, x1, y1, "free", "drive", "FREE SPACE",
+                               self._gb(d["total"]) if d else "", c)
+        if not d:
+            return
+        num, unit = f"{d['free'] / 2 ** 30:,.0f}", "GB"
+        self._big(x0 + px(24), self._by(y0, y1), num, unit, card, c)
+        by, bx0, bx1 = self._chart_y(y0, y1)[1] - px(4), x0 + px(24), x1 - px(24)
+        h = px(10)
+        self.create_line(bx0 + h / 2, by, bx1 - h / 2, by, fill=blend(card, c["text"], 0.08), width=h,
+                         capstyle="round")
+        fx = bx0 + h / 2 + (bx1 - bx0 - h) * min(1.0, d["pct"] / 100)
+        self.create_line(bx0 + h / 2, by, fx, by, fill=col, width=h, capstyle="round")
+        self._foot(x0 + px(24), self._fy(y0, y1), f"{self._gb(d['used'])} used · {d['pct']:.0f}%", card, c)
+
+    @staticmethod
+    def _gb(n):
+        g = n / 2 ** 30
+        return f"{g:,.0f} GB" if g < 1000 else f"{g / 1024:.1f} TB"
+
+    def _d_net(self, x0, y0, x1, y1, c):
+        px = self.px
+        card, col = self._card(x0, y0, x1, y1, "net", "globe", "NETWORK", self.net_name, c)
+        num, unit = split_rate(self.rates.get("net_down"))
+        self._big(x0 + px(24), self._by(y0, y1), num, unit, card, c)
+        top = max(self.net_hist + self.up_hist + [64.0 * 1024]) * 1.15
+        self._area(x0 + px(24), *self._chart_y(y0, y1)[:1], x1 - px(24), self._chart_y(y0, y1)[1], self.net_hist, top, col, card)
+        self._area(x0 + px(24), *self._chart_y(y0, y1)[:1], x1 - px(24), self._chart_y(y0, y1)[1], self.up_hist, top,
+                   self._tint("health", c["bg"]), card, fill=False, width=max(1.2, px(1.3)))
+        self._foot(x0 + px(24), self._fy(y0, y1), f"Upload {fmt_rate(self.rates.get('net_up'))}", card, c)
+        if self.ip:
+            self._foot(x1 - px(24), self._fy(y0, y1), self.ip, card, c, anchor="e")
+
+    def _d_power(self, x0, y0, x1, y1, c):
+        px = self.px
+        active, name, plans = self.plan
+        b = self.battery
+        card, col = self._card(x0, y0, x1, y1, "power", "power", "POWER PLAN",
+                               ("On battery" if b and not b["plugged"] else "Plugged in"), c)
+        fb = self._font("big", 21)
+        short = {POWER_PLANS[0][1]: ("Saver", ""), POWER_PLANS[1][1]: ("Balanced", ""),
+                 POWER_PLANS[2][1]: ("Best", "performance"),
+                 "e9a42b02-d5df-448d-aa00-03f14749eb61": ("Ultimate", "performance")}
+        big, unit = short.get(active, (fit_text(name or "…", fb, x1 - x0 - px(48)), ""))
+        self._big(x0 + px(24), self._by(y0, y1), big, unit, card, c)
+        fpill = self._font("pill", 9)
+        bx, by, bh = x0 + px(24), sum(self._chart_y(y0, y1)) / 2 + px(2), px(28)
+        for label, guid in POWER_PLANS:
+            w = fpill.measure(label) + px(22)
+            if bx + w > x1 - px(16):
+                break
+            have, on = guid in plans, guid == active
+            hot = self.hover == ("plan", guid) and have and not on
+            fill = blend(card, col, 0.30) if on else blend(card, c["text"], 0.10 if hot else 0.06)
+            round_rect(self, bx, by - bh / 2, bx + w, by + bh / 2, bh / 2, fill=fill, outline="")
+            ink = c["text"] if (on or hot) else blend(card, c["text"], 0.75 if have else 0.3)
+            self.create_text(bx + w / 2, by, text=label, font=fpill, fill=ink)
+            if have and not on:
+                self._hits.append((bx, by - bh / 2, bx + w, by + bh / 2, ("plan", guid)))
+            bx += w + px(7)
+        self._foot(x0 + px(24), self._fy(y0, y1), "Managed by Windows", card, c)
+
+    def _d_table(self, x0, y0, x1, y1, c):
+        px, bg = self.px, c["bg"]
+        card = self._card_fill(c)
+        round_rect(self, x0, y0, x1, y1, px(14), fill=card, outline=blend(bg, c["text"], 0.07))
+        rows = self._rows()
+        self._rows_by_pid = {r["pid"]: r for r in rows}
+        L, R = x0 + px(28), x1 - px(40)
+        inner = R - L
+        # right edges of the number columns, as in the mockup
+        xs = {"mem": L + inner * 0.58, "cpu": L + inner * 0.77, "thr": L + inner * 0.875, "pid": L + inner * 0.975}
+        hy = y0 + px(24)
+        fh = self._font("thead", 9)
+        dim = blend(card, c["text"], 0.62)
+        for k, label in self.COLS:
+            text = f"{label} ({len(rows)})" if k == "name" else label
+            lit = self.sort == k
+            ink = c["text"] if lit or self.hover == ("sort", k) else dim
+            w = sum(fh.measure(ch) + px(1.6) for ch in text)
+            x = L + px(14) if k == "name" else xs[k] - w
+            self._spaced(x, hy, text, fh, ink, px(1.6))
+            self._hits.append((x - px(4), hy - px(12), x + w + px(4), hy + px(12), ("sort", k)))
+        sx = x1 - px(26)
+        draw_info_icon(self, "search", sx, hy, px(16), c["text"] if self.search_open or self.hover == ("search", None)
+                       else dim)
+        self._hits.append((sx - px(12), hy - px(12), sx + px(12), hy + px(12), ("search", None)))
+        if self.search_open:
+            bw, bh, r = px(220), px(28), px(14)
+            bx = xs["mem"] - px(120) - bw
+            fill = blend(card, c["text"], 0.07)
+            round_rect(self, bx, hy - bh / 2, bx + bw, hy + bh / 2, r, fill=fill, outline="")
+            self.q_box.configure(bg=fill)
+            self.q_entry.configure(bg=fill, fg=c["text"], insertbackground=c["text"])
+            self.q_box.place(x=bx + r * 0.75, y=hy - bh / 2 + px(3), width=bw - r * 1.5, height=bh - px(6))
+        else:
+            self.q_box.place_forget()
+        self.create_line(x0 + px(1), y0 + px(46), x1 - px(1), y0 + px(46), fill=blend(card, c["text"], 0.06))
+        rh = px(32)
+        top = y0 + px(50)
+        fit = max(1, int((y1 - top - px(6)) // rh))
+        self.top_row = max(0, min(self.top_row, len(rows) - fit))
+        fn, fv = self._font("pname", 10), self._font("pval", 10, False)
+        isz = self._icon_px()
+        if not rows:
+            self.create_text((x0 + x1) / 2, top + px(40), text="Reading programs…" if not self.procs else
+                             "No programs match your search.", font=fv, fill=dim)
+        for i, r in enumerate(rows[self.top_row:self.top_row + fit]):
+            cy = top + i * rh + rh / 2
+            self.create_line(L, cy - px(9), L, cy + px(9), fill=blend(card, c["text"], 0.12), width=max(1, px(2)))
+            path = self.paths.get(r["pid"], "")
+            rgba = self.icons.get(path) if path else None
+            ix = L + px(14)
+            if rgba:
+                key = (path, card)
+                img = self._imgs.get(key)
+                if img is None:
+                    if len(self._imgs) > 400:
+                        self._imgs.clear()
+                    img = self._imgs[key] = rgba_to_photo(self, rgba, isz, card)
+                self.create_image(ix + isz / 2, cy, image=img)
+            else:
+                round_rect(self, ix + px(2), cy - isz / 2 + px(2), ix + isz - px(2), cy + isz / 2 - px(2), px(4),
+                           fill=blend(card, c["text"], 0.14), outline="")
+            name = fit_text(self._label(r), fn, xs["mem"] - px(110) - (ix + isz + px(12)))
+            self.create_text(ix + isz + px(12), cy, text=name, anchor="w", font=fn, fill=c["text"])
+            self.create_text(xs["mem"], cy, text=fmt_bytes(r["mem"]), anchor="e", font=fv, fill=c["text"])
+            tw = px(64)                                   # the CPU bar, then its number
+            bx1 = xs["cpu"] - px(48)
+            self.create_line(bx1 - tw, cy, bx1, cy, fill=blend(card, c["text"], 0.1), width=px(5), capstyle="round")
+            frac = min(1.0, r["cpu"] / 25.0)
+            if frac > 0.01:
+                self.create_line(bx1 - tw, cy, bx1 - tw + max(px(2), tw * frac), cy,
+                                 fill=blend(card, c["text"], 0.72), width=px(5), capstyle="round")
+            self.create_text(xs["cpu"], cy, text=f"{r['cpu']:.1f}", anchor="e", font=fv, fill=c["text"])
+            self.create_text(xs["thr"], cy, text=str(r["thr"]), anchor="e", font=fv, fill=c["text"])
+            self.create_text(xs["pid"], cy, text=str(r["pid"]), anchor="e", font=fv, fill=c["text"])
+            mx = x1 - px(26)
+            hot = self.hover == ("more", r["pid"])
+            if hot:
+                round_rect(self, mx - px(13), cy - px(11), mx + px(13), cy + px(11), px(8),
+                           fill=blend(card, c["text"], 0.08), outline="")
+            rr = max(1.2, px(1.6))
+            for dx in (-px(6), 0, px(6)):
+                self.create_oval(mx + dx - rr, cy - rr, mx + dx + rr, cy + rr, fill=c["text"] if hot else dim,
+                                 outline="")
+            self._hits.append((mx - px(14), cy - rh / 2, mx + px(14), cy + rh / 2, ("more", r["pid"])))
+
+
 class SubTabs(tk.Canvas):
     """The segments under the tab bar for a section with several pages (Apps: Uninstall,
-    Programs, Python...). Hidden for a section with one page. The highlight glides."""
+    Programs, Python...), in one rounded tray. Hidden for a section with one page. The
+    highlight glides. A page can add tools to the row (see owner): a refresh button just
+    right of the tray, and Filter and a search button at the right end."""
 
     GLIDE_S = 0.32
 
@@ -20428,6 +21806,10 @@ class SubTabs(tk.Canvas):
         self.f = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
         self.pages, self.on, self.items, self.hover, self.c = (), None, [], None, None
         self._hl, self._glide, self._job = None, None, None
+        # the open page, when it has tools here: seg_tools() -> {"refresh": bool, "filter":
+        # label or None, "search": bool} and seg_click(kind, event); tools: [(kind, x0, x1)]
+        self.owner, self.tools = None, []
+        self.f_tool = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
         self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", lambda _e: self._set_hover(None))
@@ -20458,8 +21840,19 @@ class SubTabs(tk.Canvas):
         self.configure(bg=c["bg"])
         self._draw()
 
+    def set_owner(self, owner):
+        if owner is not self.owner:
+            old = self.owner
+            self.owner = owner
+            if old is not None and hasattr(old, "seg_hide"):
+                old.seg_hide()
+            self._draw()
+
+    def _tool_at(self, x):
+        return next((("tool", k) for k, x0, x1 in self.tools if x0 <= x <= x1), None)
+
     def _motion(self, e):
-        k = next((p for p, x0, x1 in self.items if x0 <= e.x <= x1), None)
+        k = next((p for p, x0, x1 in self.items if x0 <= e.x <= x1), None) or self._tool_at(e.x)
         self.configure(cursor="hand2" if k else "")
         self._set_hover(k)
 
@@ -20469,6 +21862,10 @@ class SubTabs(tk.Canvas):
             self._draw()
 
     def _click(self, e):
+        t = self._tool_at(e.x)
+        if t and self.owner is not None:
+            self.owner.seg_click(t[1], e)
+            return
         k = next((p for p, x0, x1 in self.items if x0 <= e.x <= x1), None)
         if k:
             self.app.open_page_named(k)
@@ -20481,14 +21878,18 @@ class SubTabs(tk.Canvas):
             return
         px, bg = self.px, c["bg"]
         h = self.winfo_height()
-        cy, ph, pad = h / 2, px(32), px(14)
-        x, slots = 0, []
+        cy, ph, pad, inset = h / 2, px(30), px(14), px(4)
+        x, slots = inset, []
         for p in self.pages:
             label = SUB_LABELS.get(p) or p
             tw = self.f.measure(label) + 2 * pad
             slots.append((p, label, x, x + tw))
-            x += tw + px(4)
+            x += tw + px(2)
         self.items = [(p, a, b) for p, _l, a, b in slots]
+        tray_r = x - px(2) + inset                       # the tray round all the segments
+        round_rect(self, 0, cy - ph / 2 - inset, tray_r, cy + ph / 2 + inset, (ph + 2 * inset) / 2,
+                   fill=blend(bg, c["text"], 0.055), outline="")
+        self._draw_tools(c, bg, cy, tray_r)
         target = next(((a, b) for p, _l, a, b in slots if p == self.on), None)
         hl = target
         if self._glide and target:
@@ -20499,14 +21900,64 @@ class SubTabs(tk.Canvas):
         self._hl = hl
         for p, _l, a, b in slots:
             if p == self.hover and p != self.on:
-                round_rect(self, a, cy - ph / 2, b, cy + ph / 2, px(9), fill=blend(bg, c["text"], 0.06), outline="")
+                round_rect(self, a, cy - ph / 2, b, cy + ph / 2, ph / 2, fill=blend(bg, c["text"], 0.085), outline="")
         if hl:
-            round_rect(self, hl[0], cy - ph / 2, hl[1], cy + ph / 2, px(9), fill=blend(bg, c["text"], 0.12), outline="")
+            round_rect(self, hl[0], cy - ph / 2, hl[1], cy + ph / 2, ph / 2, fill=blend(bg, c["text"], 0.12), outline="")
         for p, label, a, b in slots:
             cover = max(0.0, min(b, hl[1]) - max(a, hl[0])) / max(1.0, b - a) if hl else 0.0
             dim = blend(bg, c["text"], 0.68)
             self.create_text((a + b) / 2, cy, text=label, font=self.f,
                              fill=blend(c["text"] if p == self.hover else dim, c["text"], cover))
+
+    def _draw_tools(self, c, bg, cy, tray_r):
+        """The open page's tools: refresh beside the tray; Filter and search at the right end."""
+        self.tools = []
+        o = self.owner
+        spec = o.seg_tools() if o is not None else None
+        box = getattr(o, "seg_entry", None)
+        if not spec:
+            if box is not None:
+                box.place_forget()
+            return
+        px, W = self.px, self.winfo_width()
+        dim, full = blend(bg, c["text"], 0.72), c["text"]
+        s = px(20)
+
+        def ink(k, lit=False):
+            return full if lit or self.hover == ("tool", k) else dim
+        if spec.get("refresh") is not None:
+            x0 = tray_r + px(10)
+            on = bool(spec["refresh"])
+            draw_info_icon(self, "refresh", x0 + s / 2 + px(4), cy, s,
+                           ink("refresh") if on else blend(bg, c["text"], 0.3))
+            if on:
+                self.tools.append(("refresh", x0, x0 + s + px(8)))
+        x = W - px(6)
+        if spec.get("search") is not None:
+            draw_info_icon(self, "search", x - s / 2, cy, s, ink("search", spec["search"]))
+            self.tools.append(("search", x - s - px(4), x + px(4)))
+            x -= s + px(22)
+        if spec.get("filter"):
+            label, lit = spec["filter"], spec.get("filter_on", False)
+            col = ink("filter", lit)
+            lw = px(13)                                   # three lines, each shorter: the filter mark
+            for i, k in enumerate((1.0, 0.68, 0.36)):
+                yy = cy - px(4) + i * px(4)
+                self.create_line(x - lw, yy, x - lw + lw * k, yy, fill=col, width=max(1.2, px(1.4)),
+                                 capstyle="round")
+            tx = x - lw - px(5)
+            self.create_text(tx, cy, text=label, anchor="e", font=self.f_tool, fill=col)
+            self.tools.append(("filter", tx - self.f_tool.measure(label) - px(4), x + px(4)))
+            x = tx - self.f_tool.measure(label) - px(20)
+        if box is not None:                              # the page's search box, left of Filter
+            if spec.get("search"):
+                bw, bh, r = px(220), px(32), px(16)
+                bx = max(tray_r + px(50), x - bw + px(6))
+                round_rect(self, bx, cy - bh / 2, bx + bw, cy + bh / 2, r,
+                           fill=blend(bg, c["text"], 0.07), outline="")
+                box.place(x=bx + r * 0.75, y=cy - bh / 2 + px(3), width=bw - r * 1.5, height=bh - px(6))
+            else:
+                box.place_forget()
 
 
 # ---- design three's Mole-style tools: Analyze, Purge, Installers, Maintenance ------------------
@@ -21974,6 +23425,10 @@ class App(tk.Tk):
             self.tool_tabs.append(self.maintenance)
         self.monitor_tab = MonitorTab(self, top)
         top.add(self.monitor_tab, text="Monitor")
+        self.status_page = None
+        if DESIGN_THREE:                             # the Status section's live page
+            self.status_page = StatusPage(self, top)
+            top.add(self.status_page, text="Status")
         self.settings_tab = SettingsTab(self, top)
         top.add(self.settings_tab, text="Settings")
         self.palette = CommandPalette(self)            # Ctrl+K from anywhere
@@ -21989,6 +23444,8 @@ class App(tk.Tk):
         self.bind_all("<Control-F>", lambda _e: self._key_search())
         self.alerts = AlertWatcher(self)                # CPU / memory / heat / disk alerts
         self.alerts.on_sensors(self.monitor_tab.show_sensors)
+        if self.status_page is not None:
+            self.alerts.on_sensors(self.status_page.show_sensors)
         self.side_nav.refresh()
         self.foot_nav.refresh()
         self.seg_tabs.refresh()
@@ -22370,10 +23827,15 @@ class App(tk.Tk):
     def _section_follow(self, title):
         """After a page switch: the tab bar, the segments and (for a new section) the colours."""
         sec = SECTION_OF.get(title)
-        if sec:
+        if sec and title in dict(SECTIONS).get(sec, ()):
             self._section_last[sec] = title
         pages = dict(SECTIONS).get(sec or "", ())
         sub = self.sub_tabs
+        try:
+            page = self.nametowidget(self.top_nb.select())
+        except (KeyError, tk.TclError):
+            page = None
+        sub.set_owner(page if hasattr(page, "seg_tools") else None)
         if len(pages) > 1:
             sub.show(pages, title)
             if not sub.winfo_manager():
@@ -23371,6 +24833,8 @@ class App(tk.Tk):
         self.settings_tab.apply_colors(c)
         self.shutdown_tab.apply_colors(c)
         self.monitor_tab.apply_colors(c)
+        if self.status_page is not None:
+            self.status_page.apply_colors(c)
         self.dashboard.apply_colors(c)
         # The Dark/Light buttons' style follows the theme: set it before the buttons are
         # recoloured, so they are drawn once, in the right style (and from the cache).
@@ -23564,7 +25028,7 @@ class App(tk.Tk):
     # No page shows the bar: the scan orbs show the progress. (Pages keep the status line
     # and, where they have one, the details link.)
     BARLESS_PAGES = ("Drivers", "Programs", "Python", ".NET", "VC++", "Cleanup", "Uninstaller")
-    NO_PROGRESS_PAGES = ("Welcome", "Settings", "Monitor", "Shutdown Scheduler",
+    NO_PROGRESS_PAGES = ("Welcome", "Settings", "Monitor", "Status", "Shutdown Scheduler",
                          "Analyze", "Purge", "Installers", "Maintenance",   # their planet screens show it
                          "Startup Apps",                 # its scan orb shows the progress
                          "Dashboard")                    # its header line says what Check everything is doing
@@ -24225,6 +25689,32 @@ from pdu_art import (  # noqa: E402
     CLEANUP_ART, INTRO_ART, ORB_ART, PLANET_ART)
 
 DriverScanOrb.INFO_KEY, CleanerScanOrb.INFO_KEY, StartupScanOrb.INFO_KEY = "drivers", "cleanup", "startup"
+# design three: under each planet, two lines on what its page does
+PLANET_POEMS = {
+    "cleanup": "The tide draws back across the sand,\nand leaves a clean and open strand.",
+    "drivers": "Beneath the ice the rivers run;\nwhen every part's in tune, they move as one.",
+    "uninstall": "Red winds sweep the quiet plain;\nwhat you let go won't weigh again.",
+    "startup": "The moon climbs slowly, calm and slight;\nonly the few you choose take flight.",
+    "programs": "Old stone wears and new stone stays;\nkeep each program in step with the days.",
+    "python": "The serpent sheds its weathered skin:\na newer coat, the same within.",
+    "dotnet": "Quiet frameworks hold the walls;\nkeep them sound and nothing falls.",
+    "vcredist": "The smallest stones bear the greatest weight;\nkeep them current, keep them straight.",
+    "analyze": "The sun looks into every hall;\nnow see what fills them, great and small.",
+    "purge": "The house is built, the scaffolds stay;\nlet the frost and wind take them away.",
+    "installers": "The crates remain long after the move;\nlet them go: there's nothing left to prove.",
+    "maintenance": "Oil the gears and sweep the floor;\nthe old machine runs as before.",
+    "shutdown": "The moon keeps watch across the night;\nat the hour you choose, it dims the light.",
+}
+SCAN_TITLES = {   # design three: the line under the planet while a page works
+    "cleanup": "Looking for clutter", "drivers": "Checking your drivers", "uninstall": "Reading your programs",
+    "startup": "Checking startup apps", "programs": "Looking for updates", "python": "Checking Python",
+    "dotnet": "Checking .NET", "vcredist": "Checking Visual C++", "analyze": "Measuring your drives",
+    "purge": "Finding project leftovers", "installers": "Finding old installers", "maintenance": "Running maintenance",
+}
+CleanerScanOrb.PKEY, DriverScanOrb.PKEY, StartupScanOrb.PKEY, UninstallScanOrb.PKEY = (
+    "cleanup", "drivers", "startup", "uninstall")
+PackageScanOrb.pkey = lambda self: self.kind                               # type: ignore[method-assign]
+ToolScanOrb.pkey = lambda self: type(self.tab).__name__[:-3].lower()       # type: ignore[method-assign]
 # design three: each scan screen's planet and its line before a scan
 for _orb, _planet, _hero in ((CleanerScanOrb, "ocean", "Make some room"), (DriverScanOrb, "ice", "Check your drivers"),
                              (UninstallScanOrb, "rust", "Your programs"), (PackageScanOrb, "rock", "Keep it up to date"),
