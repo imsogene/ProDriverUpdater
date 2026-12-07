@@ -1171,6 +1171,7 @@ def match_installed(rows, progs):
         r["publisher"] = pub
         r["icon_ref"] = (e or {}).get("icon", "")
         r["date"] = (e or {}).get("date", "") or ""
+        r["size_kb"] = (e or {}).get("size_kb", 0) or 0
         r["site"] = r.get("site") or (e or {}).get("site", "") or ""
         r["key"] = f"{r.get('id') or ''}|{r['name']}"
     return rows

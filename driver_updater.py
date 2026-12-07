@@ -3949,7 +3949,7 @@ class CleanupPage(ttk.Frame):
         self.nb.add(self.cleaner, text="Quick clean")
         self.junk = JunkTab(app, self.nb)
         self.nb.add(self.junk, text="Deep scan")
-        if app.settings.get("cleanup_section") == 1:
+        if app.settings.get("cleanup_section") == 1 and not DESIGN_THREE:
             self.nb.select(self.junk)
         self.nb.bind("<<NotebookTabChanged>>", lambda _e: self._on_section(), add="+")
         self._on_section(save=False)
@@ -3967,6 +3967,8 @@ class CleanupPage(ttk.Frame):
         is open (that panel has the same tabs in its own header)."""
         cl = getattr(self, "cleaner", None)
         want = cl is not None and self.nb.select() == str(cl) and (getattr(cl, "covered", True) or DESIGN_THREE)
+        if DESIGN_THREE:                    # (Deep scan is part of the one scan now: no switch)
+            want = False
         if want and not self.bar.winfo_manager():
             self.bar.pack(fill="x", pady=(0, self.app.px(4)), before=self.nb)
         elif not want and self.bar.winfo_manager():
@@ -5952,6 +5954,306 @@ class UpdaterList(DragScrollbar, tk.Canvas):
         self._sb_draw(c, W, H)
 
 
+class UpdatesSheet(DragScrollbar, tk.Canvas):
+    """Design three's Updates page (Apps > Updates): 'Updates Available' with Update All, one
+    row per program (its icon, name, the version it has -> the new one, and an Update pill),
+    then a line for each runtime that has updates (Python, .NET, Visual C++; click it to see
+    them), then 'Up to Date Apps' listing everything already current. Sorting, Filter and
+    search sit on the segment row (see SubTabs)."""
+
+    ROW_H, HEAD_H, LINE_H = 58, 44, 48
+    EXTRA_NAMES = {"Python": "Python", ".NET": ".NET", "VC++": "Visual C++"}
+
+    def __init__(self, parent, tab):
+        tk.Canvas.__init__(self, parent, highlightthickness=0, bd=0)
+        self.tab, self.app, self.px = tab, tab.app, tab.app.px
+        self.offset, self.hover, self._hits, self._imgs = 0.0, None, [], {}
+        self.open = set()                         # runtimes opened to their rows
+        self.f_head = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
+        self.f_count = tkfont.Font(root=self, family=HEAD, size=10)
+        self.f_title = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
+        self.f_sub = tkfont.Font(root=self, family=FONT, size=10)
+        self.f_ver = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
+        self.f_btn = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
+        self.f_empty = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+        self.bind("<Button-3>", self._menu)
+        self._sb_init()
+
+    # ---- what is shown ---------------------------------------------------------------------
+    def _accent(self, bg):
+        return "#ee9070" if _luma(bg) < 0.5 else "#b4512f"
+
+    def _owners(self):
+        tab = self.tab
+        f = tab.filter3
+        out = []
+        for t in [tab] + list(tab.extras):
+            if f == "all" or f == t.label:
+                out.append(t)
+        return out
+
+    def _sorted(self, rows):
+        key, desc = self.tab.sort3
+        if key == "size":
+            k = lambda r: (r.get("size_kb") or 0, r["name"].lower())          # noqa: E731
+        elif key == "date":
+            k = lambda r: (r.get("date") or "", r["name"].lower())            # noqa: E731
+        else:
+            k = lambda r: r["name"].lower()                                    # noqa: E731
+        return sorted(rows, key=k, reverse=desc)
+
+    def _match(self, r):
+        q = self.tab.query.strip().lower()
+        return not q or q in r["name"].lower() or q in (r.get("id") or "").lower()
+
+    def lines(self):
+        """[(kind, data)] down the page: 'head' (title, count, owner or None for Update All),
+        'row' (owner, r), 'more' (owner, rows) for a runtime's summary line, 'note' (text)."""
+        tab, out = self.tab, []
+        owners = self._owners()
+        main = [t for t in owners if t is tab]
+        extras = [t for t in owners if t is not tab]
+        if main:
+            avail = self._sorted([r for r in tab._visible_out() if self._match(r)])
+            n = sum(1 for r in avail if r["status"] == "update")
+            out.append(("head", ("Updates Available", n or len(avail), tab if tab._selectable() else None)))
+            out += [("row", (tab, r)) for r in avail]
+            if not avail:
+                out.append(("note", "Every program winget knows about is up to date."
+                            if tab.checked else "Not checked yet."))
+        for t in extras:
+            rows = self._sorted([r for r in t._visible_out() if self._match(r)])
+            if not rows:
+                continue
+            if main:                                   # (a line that opens; on its own, a section)
+                out.append(("more", (t, rows)))
+                if t.label in self.open:
+                    out += [("row", (t, r)) for r in rows]
+            else:
+                out.append(("head", (f"{self.EXTRA_NAMES.get(t.label, t.label)} updates", len(rows),
+                                     t if t._selectable() else None)))
+                out += [("row", (t, r)) for r in rows]
+        cur = []
+        for t in owners:
+            cur += [(t, r) for r in t._visible_current() if self._match(r)]
+        if cur:
+            key, desc = tab.sort3
+            cur = [(t, r) for t, r in cur]
+            order = {id(r): i for i, r in enumerate(self._sorted([r for _t, r in cur]))}
+            cur.sort(key=lambda tr: order[id(tr[1])])
+            out.append(("head", ("Up to Date Apps", len(cur), None)))
+            out += [("row", (t, r)) for t, r in cur]
+        return out
+
+    def _h(self, kind):
+        px = self.px
+        return px({"head": self.HEAD_H, "row": self.ROW_H, "more": self.LINE_H, "note": 40}[kind])
+
+    def _content_h(self):
+        return sum(self._h(k) for k, _d in self.lines()) + self.px(24)
+
+    def _clamp(self):
+        self.offset = max(0.0, min(self.offset, self._content_h() - self.winfo_height()))
+
+    def _wheel(self, e):
+        self.offset -= e.delta / 120 * self.px(70)
+        self._clamp()
+        self.redraw()
+
+    # ---- the pointer ------------------------------------------------------------------------
+    def _hit(self, x, y):
+        for x0, y0, x1, y1, what in reversed(self._hits):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return what
+        return None
+
+    def _set_hover(self, h):
+        key = lambda v: (v[0], id(v[1])) if v else None      # noqa: E731
+        if key(h) != key(self.hover):
+            self.hover = h
+            self.configure(cursor="hand2" if h and h[0] in ("update", "all", "more", "download") else "")
+            self.redraw()
+
+    def _motion(self, e):
+        if self._sb_drag is not None:
+            return
+        self._set_hover(None if self._sb_set_hover(e.x) else self._hit(e.x, e.y))
+
+    def _click(self, e):
+        if self._sb_press(e):
+            return
+        what = self._hit(e.x, e.y)
+        if not what:
+            return
+        kind, data = what
+        if self.app.busy and kind in ("update", "all"):
+            return
+        if kind == "update":
+            t, r = data
+            t.start_update([r])
+        elif kind == "download":
+            t, r = data
+            t.open_download(r)
+        elif kind == "all":
+            data.start_update(data._selectable())
+        elif kind == "more":
+            self.open.symmetric_difference_update({data.label})
+            self.redraw()
+
+    def _menu(self, e):
+        what = self._hit(e.x, e.y)
+        if what and what[0] in ("row", "update", "download"):
+            t, r = what[1]
+            t.row_menu(r, e.x_root, e.y_root)
+
+    # ---- drawing ------------------------------------------------------------------------------
+    def _icon(self, t, r, x, cy, s, bg):
+        rgba = t.icons.get(r["key"])
+        if rgba:
+            key = (t.label, r["key"], bg)
+            img = self._imgs.get(key)
+            if img is None:
+                img = self._imgs[key] = rgba_to_photo(self, rgba, t.icon_px, bg)
+            self.create_image(x + s / 2, cy, image=img)
+            return
+        col = _TILE_COLOURS[sum(map(ord, r["name"])) % len(_TILE_COLOURS)]
+        round_rect(self, x, cy - s / 2, x + s, cy + s / 2, s * 0.26, fill=col, outline="")
+        first = next((ch for ch in r["name"] if ch.isalnum()), "?")
+        self.create_text(x + s / 2, cy, text=first.upper(), fill="#ffffff", font=self.f_title)
+
+    def _pill(self, x1, cy, label, what, bg, acc, enabled=True):
+        px = self.px
+        bw, bh = self.f_btn.measure(label) + px(40), px(32)
+        hot = self.hover is not None and self.hover[0] == what[0] and self.hover[1] is what[1]
+        fill = blend(bg, acc, (0.22 if hot else 0.14) if enabled else 0.07)
+        round_rect(self, x1 - bw, cy - bh / 2, x1, cy + bh / 2, bh / 2, fill=fill, outline="")
+        self.create_text(x1 - bw / 2, cy, text=label, font=self.f_btn,
+                         fill=acc if enabled else blend(bg, acc, 0.45))
+        if enabled:
+            self._hits.append((x1 - bw, cy - bh / 2, x1, cy + bh / 2, what))
+        return bw
+
+    @aa_drawn
+    def redraw(self):
+        self.delete("all")
+        c = getattr(self.app, "c", None)
+        W, H = self.winfo_width(), self.winfo_height()
+        if not c or W < 200 or H < 60:
+            return
+        px, tab, bg = self.px, self.tab, c["bg"]
+        self.configure(bg=bg)
+        self._hits = []
+        acc = self._accent(bg)
+        lines = self.lines()
+        self._clamp()
+        L, R = px(14), W - px(24)
+        dim, faint = blend(bg, c["text"], 0.62), blend(bg, c["text"], 0.86)
+        busy = self.app.busy or tab.checking
+        isz = px(32)
+        y = -self.offset
+        if not lines:
+            self.create_text(W / 2, px(120), text="Nothing to show. Try another filter or clear the search.",
+                             font=self.f_empty, fill=c["muted"])
+        for kind, data in lines:
+            h = self._h(kind)
+            if y + h < 0 or y > H:
+                y += h
+                continue
+            cy = y + h / 2
+            if kind == "head":
+                title, n, owner = data
+                hy = y + h - px(16)
+                self.create_text(L, hy, text=title, anchor="w", font=self.f_head, fill=faint)
+                self.create_text(L + self.f_head.measure(title) + px(12), hy, text=str(n), anchor="w",
+                                 font=self.f_count, fill=dim)
+                if owner is not None:
+                    hot = self.hover is not None and self.hover[0] == "all" and self.hover[1] is owner
+                    ink = acc if not busy else blend(bg, acc, 0.45)
+                    self.create_text(R, hy, text="Update All", anchor="e", font=self.f_btn,
+                                     fill=blend(ink, c["text"], 0.25) if hot else ink)
+                    if not busy:
+                        tw = self.f_btn.measure("Update All")
+                        self._hits.append((R - tw - px(4), hy - px(12), R + px(4), hy + px(12), ("all", owner)))
+            elif kind == "note":
+                self.create_text(L, cy, text=data, anchor="w", font=self.f_sub, fill=dim)
+            elif kind == "more":
+                t, rows = data
+                name = self.EXTRA_NAMES.get(t.label, t.label)
+                names = [r["name"] for r in rows[:4]]
+                text = (f"{len(rows)} {name} update{'s' if len(rows) != 1 else ''}, including "
+                        + ", ".join(names[:3]) + (" and more" if len(rows) > 3 else "")) if len(rows) > 1 else \
+                    f"1 {name} update: {names[0]}"
+                hot = self.hover is not None and self.hover[0] == "more" and self.hover[1] is t
+                tw = min(self.f_head.measure(text), R - L - px(160))
+                self.create_text(L, cy, text=fit_text(text, self.f_head, R - L - px(160)), anchor="w",
+                                 font=self.f_head, fill=c["text"] if hot else faint)
+                ax, s = L + tw + px(16), px(5)
+                if t.label in self.open:
+                    self.create_line(ax - s, cy - s * 0.4, ax, cy + s * 0.6, ax + s, cy - s * 0.4, fill=faint,
+                                     width=max(1.4, px(1.6)), capstyle="round", joinstyle="round")
+                else:
+                    self.create_line(ax - s * 0.5, cy - s, ax + s * 0.5, cy, ax - s * 0.5, cy + s, fill=faint,
+                                     width=max(1.4, px(1.6)), capstyle="round", joinstyle="round")
+                self._hits.append((L, y + px(6), ax + px(10), y + h - px(6), ("more", t)))
+                if t._selectable():
+                    hot2 = self.hover is not None and self.hover[0] == "all" and self.hover[1] is t
+                    ink = acc if not busy else blend(bg, acc, 0.45)
+                    self.create_text(R, cy, text="Update All", anchor="e", font=self.f_btn,
+                                     fill=blend(ink, c["text"], 0.25) if hot2 else ink)
+                    if not busy:
+                        uw = self.f_btn.measure("Update All")
+                        self._hits.append((R - uw - px(4), cy - px(12), R + px(4), cy + px(12), ("all", t)))
+            else:
+                t, r = data
+                self._icon(t, r, L, cy, isz, bg)
+                tx = L + isz + px(16)
+                right = R
+                st = r["status"]
+                if st in ("update", "eol", "manual"):
+                    if r.get("selectable") and st == "update":
+                        right -= self._pill(R, cy, "Update", ("update", (t, r)), bg, acc, enabled=not busy) + px(16)
+                    elif t.download_url(r):
+                        right -= self._pill(R, cy, "Download", ("download", (t, r)), bg, acc) + px(16)
+                room = right - tx
+                self.create_text(tx, cy - px(10), text=fit_text(r["name"], self.f_title, room), anchor="w",
+                                 font=self.f_title, fill=c["text"])
+                # the version line: what it has -> the new one (or just what it has)
+                x = tx
+                vy = cy + px(12)
+                have = r.get("installed") or ""
+                new = r.get("latest") or ""
+                if st in ("update", "eol", "manual") and new and new not in ("-", have):
+                    self.create_text(x, vy, text=have, anchor="w", font=self.f_sub, fill=dim)
+                    x += self.f_sub.measure(have) + px(10)
+                    self.create_text(x, vy, text="→", anchor="w", font=self.f_sub, fill=blend(bg, acc, 0.8))
+                    x += self.f_sub.measure("→") + px(10)
+                    self.create_text(x, vy, text=new, anchor="w", font=self.f_ver, fill=acc)
+                    x += self.f_ver.measure(new)
+                else:
+                    self.create_text(x, vy, text=have or "-", anchor="w", font=self.f_sub, fill=dim)
+                    x += self.f_sub.measure(have or "-")
+                extra = []
+                if st == "eol":
+                    extra.append("out of support")
+                if t is not tab:
+                    extra.append(self.EXTRA_NAMES.get(t.label, t.label))
+                if (r.get("source") or "").lower() == "msstore":
+                    extra.append("Microsoft Store")
+                if r.get("found"):
+                    extra.append("found on its website")
+                if extra and x < right - px(40):
+                    self.create_text(x + px(8), vy, text=fit_text("·  " + "  ·  ".join(extra), self.f_sub, right - x - px(8)),
+                                     anchor="w", font=self.f_sub, fill=dim)
+                self._hits.insert(0, (L, y, R, y + h, ("row", (t, r))))
+            y += h
+        self._sb_draw(c, W, H)
+
+
 class ProgramsTab(ttk.Frame):
     """App updater (winget): a header with the updater logo and Update Now, then outdated
     programs (each with its own Update button) separated from the ones already up to date."""
@@ -5987,6 +6289,23 @@ class ProgramsTab(ttk.Frame):
         self.list = self.panel.list
 
         self.menu = tk.Menu(self, tearoff=0)
+        # design three: Programs is the Updates page, with Python, .NET and VC++ inside it
+        self.sheet, self.extras, self.host = None, [], None
+        self.filter3, self.sort3, self.query, self.search_open = "all", ("name", False), "", False
+        if DESIGN_THREE and title == "Programs":
+            self.panel.pack_forget()
+            self.icon_px = px(32)
+            self.sheet = UpdatesSheet(self, self)
+            self.sheet.pack(fill="both", expand=True)
+            box = self.seg_entry = tk.Frame(app.sub_tabs, bd=0, highlightthickness=0)
+            self._q = tk.StringVar()
+            self.q_entry = tk.Entry(box, textvariable=self._q, relief="flat", bd=0, highlightthickness=0,
+                                    font=(FONT, 10))
+            self.q_entry.pack(fill="both", expand=True)
+            self._q.trace_add("write", lambda *_a: self._on_query())
+            self.q_entry.bind("<Escape>", lambda _e: self._close_search())
+        elif DESIGN_THREE:
+            self.icon_px = px(32)
         self.refresh()
         # The scan screen (a bubble with this page's logo) covers the page until a check has run.
         self._steps, self._cancel = {}, threading.Event()
@@ -6401,7 +6720,71 @@ class ProgramsTab(ttk.Frame):
         self.panel.list.top = 0.0
         self.refresh()
 
+    # ---- design three's Updates page: the segment row's tools, and the runtimes ----------------
+    SORTS = (("name", "Name"), ("size", "Size"), ("date", "Installed"))
+    FILTERS = (("all", "Everything"), ("Programs", "Programs"), ("Python", "Python"), (".NET", ".NET"),
+               ("VC++", "Visual C++"))
+
+    def seg_tools(self):
+        if self.sheet is None or not self.checked:
+            return None
+        ready = self.enabled and not self.checking and not self.app.busy
+        key, desc = self.sort3
+        return {"refresh": ready, "filter": "Filter", "filter_on": self.filter3 != "all",
+                "sorts": [(k, label, k == key, desc) for k, label in self.SORTS], "search": self.search_open}
+
+    def seg_click(self, kind, e):
+        if kind == "refresh":
+            self.start_check()
+        elif kind.startswith("sort:"):
+            k = kind[5:]
+            key, desc = self.sort3
+            self.sort3 = (k, not desc) if k == key else (k, k != "name")
+            self.sheet.offset = 0.0
+            self.refresh()
+        elif kind == "filter":
+            c, m = self.app.c, self.menu
+            m.delete(0, "end")
+            m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
+                        activeforeground=c["text"], bd=0, font=(FONT, 10))
+            for k, label in self.FILTERS:
+                m.add_command(label=("✓  " if self.filter3 == k else "     ") + label,
+                              command=lambda k=k: (setattr(self, "filter3", k), setattr(self.sheet, "offset", 0.0),
+                                                   self.refresh()))
+            m.tk_popup(e.x_root, e.y_root + self.app.px(14))
+        elif kind == "search":
+            if self.search_open:
+                self._close_search()
+            else:
+                self.search_open = True
+                self.app.sub_tabs._draw()
+                self.q_entry.focus_set()
+
+    def _on_query(self):
+        self.query = self._q.get()
+        self.sheet.offset = 0.0
+        self.sheet.redraw()
+
+    def _close_search(self):
+        self.search_open = False
+        if self._q.get():
+            self._q.set("")
+        self.seg_entry.place_forget()
+        self.app.sub_tabs._draw()
+        self.sheet.focus_set()
+
+    def seg_hide(self):
+        if self.sheet is not None:
+            self.seg_entry.place_forget()
+
     def refresh(self):
+        if self.host is not None and self.host.sheet is not None:      # (a runtime: shown on Updates)
+            self.host.sheet.redraw()
+        if self.sheet is not None:
+            self.sheet.redraw()
+            if self.app.sub_tabs.owner is self:
+                self.app.sub_tabs._draw()
+            return
         cfg = self.cfg
         out = self._visible_out()
         n_up = sum(1 for r in out if r["status"] == "update")
@@ -6485,6 +6868,10 @@ class ProgramsTab(ttk.Frame):
                 k = len(found)
                 self.app.ui(lambda: self._step("deep", f"{k} more found" if k else "nothing more",
                                                 "warn" if k else "good"))
+            for ex in self.extras:                        # Python, .NET and Visual C++, on this page too
+                if cancel.is_set():
+                    break
+                self._check_extra(ex, progs)
         except Exception as exc:
             out, cur, note, err = [], [], "", str(exc)
             self.app.ui(lambda: self._step("check", "error", "bad"))
@@ -6495,6 +6882,43 @@ class ProgramsTab(ttk.Frame):
             self.app.ui(self._check_aborted)
             return
         self.app.ui(lambda: self._check_done(out, cur, note, err))
+
+    def _check_extra(self, ex, progs):
+        """(In the check's thread) one runtime's check; its page gets the result quietly."""
+        try:
+            rows, ex_note = ex.checker()
+            order = {"update": 0, "eol": 1, "manual": 2, "unknown": 3}
+            ex_out = sorted((r for r in rows if r["status"] in order), key=lambda r: order[r["status"]])
+            ex_cur = [r for r in rows if r["status"] not in order]
+            match_installed(ex_out + ex_cur, progs)
+            ex_err = None
+        except Exception as exc:
+            ex_out, ex_cur, ex_note, ex_err = [], [], "", str(exc)
+            self.app.log(f"ERROR: {ex.label} check failed: {exc}")
+        n = sum(1 for r in ex_out if r["status"] == "update")
+        kind = ex.cfg.get("kind", ex.label)
+        self.app.ui(lambda: (self._step(kind, "error" if ex_err else f"{n} update{'s' if n != 1 else ''}" if n
+                                        else "all current", "bad" if ex_err else "warn" if n else "good"),
+                             ex.check_done_quiet(ex_out, ex_cur, ex_note, ex_err)))
+
+    def check_done_quiet(self, out, cur, note, err):
+        """A runtime checked as part of the Updates page's scan: keep the result, no screens."""
+        self.checked, self.checking = True, False
+        self.last_check = time.time()
+        for r in out + cur:
+            r["key"] = f"{r.get('id') or ''}|{r['name']}"
+            r.setdefault("publisher", "")
+            r.setdefault("icon_ref", "")
+        self.outdated, self.current, self.note = out, cur, note
+        self.hidden.clear()
+        self.ticked = {r["key"] for r in out if r["selectable"] and not self._set_aside(r)}
+        n_up, _n_eol = self._counts()
+        self.app.dash_record("pkg:" + self.label, updates=n_up, items=len(out) + len(cur), err=bool(err))
+        self._badge(bool(err))
+        self.refresh()
+        todo = [(r["key"], r["icon_ref"]) for r in out + cur if r["icon_ref"] and r["key"] not in self.icons]
+        if todo:
+            threading.Thread(target=self._icon_worker, args=(todo,), daemon=True).start()
 
     def abort_check(self):
         """Abort Scan. The check only reads, so nothing needs undoing. A winget or download
@@ -6576,6 +7000,9 @@ class ProgramsTab(ttk.Frame):
 
     def _icons_paint(self):
         self._icon_job = None
+        if self.sheet is not None or self.host is not None:
+            self.refresh()
+            return
         self.list.redraw()
 
     # ---- update (same winget flow as before) ------------------------------------------------
@@ -6638,7 +7065,7 @@ class ProgramsTab(ttk.Frame):
         self.app._set_busy(False, f"Finished: {ok} updated, {failed} failed.", ok=(failed == 0))
         messagebox.showinfo("Update finished", f"{ok} updated, {failed} failed.\n\n"
                             "A restart may be needed for some changes.", parent=self.app)
-        self.start_check()
+        (self.host or self).start_check()
 
 
 STARTUP_GROUPS = (
@@ -8449,7 +8876,24 @@ class StartupTab(ttk.Frame):
 
 CLEAN_TILES = {"temp": "#f59e0b", "chrome_cache": "#14b8a6", "edge_cache": "#3b82f6", "dumps": "#ef4444",
                "wer": "#8b5cf6", "recycle": "#22c55e", "chrome_cookies": "#c2853a", "edge_cookies": "#d97706",
-               "dev_caches": "#0ea5e9"}
+               "dev_caches": "#0ea5e9", "junk_installers": "#a855f7", "junk_leftovers": "#64748b",
+               "junk_large": "#f97316", "junk_dups": "#06b6d4"}
+
+# The Cleanup scan also looks deeper (what Deep scan did): these four come from scan_junk and
+# go to the Recycle Bin when cleaned (never deleted outright), so each can be restored.
+JUNK_CLEAN = {"junk_installers": "Old installer", "junk_leftovers": "Leftover folder",
+              "junk_large": "Large unused file", "junk_dups": "Duplicate"}
+if not any(t["id"] in JUNK_CLEAN for t in CLEAN_TARGETS):
+    CLEAN_TARGETS.extend([
+        {"id": "junk_installers", "label": "Old installers", "default": False, "cookies": False,
+         "desc": "Setup files of programs that are already installed"},
+        {"id": "junk_leftovers", "label": "Leftover app folders", "default": False, "cookies": False,
+         "desc": "Folders left behind by programs you removed"},
+        {"id": "junk_large", "label": "Large unused files", "default": False, "cookies": False,
+         "desc": "Big files you haven't opened in months"},
+        {"id": "junk_dups", "label": "Duplicate files", "default": False, "cookies": False,
+         "desc": "Extra copies of the same file"},
+    ])
 
 
 def fmt_clean_size(n):
@@ -10204,7 +10648,8 @@ class CleanItemList(DragScrollbar, tk.Canvas):
 
 
 CLEAN_LINE_ICON = {"temp": "clock", "wer": "alert", "dumps": "bolt", "recycle": "trash", "chrome_cache": "globe",
-                   "edge_cache": "globe", "chrome_cookies": "cookie", "edge_cookies": "cookie", "dev_caches": "code"}
+                   "edge_cache": "globe", "chrome_cookies": "cookie", "edge_cookies": "cookie", "dev_caches": "code",
+                   "junk_installers": "box", "junk_leftovers": "folder", "junk_large": "disk", "junk_dups": "copy"}
 
 
 def draw_white_tick(cv, x, cy, sz, state, bg, c, px):
@@ -10502,7 +10947,13 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 self.create_text(x1 - px(56), cy, anchor="e", text=isz, font=self.f_isize,
                                  fill=blend(card_fill, c["text"], 0.75))
                 self._hits.append((ix0 - px(46), max(top, y), x1 - px(14), min(bottom, y + rh), ("item", key)))
-        # (the list scrolls under the head and the foot: they are painted over it)
+        # (the list scrolls under the head and the foot: they are painted over it. The words
+        # and pictures are canvas items above that painting, so the ones out there go.)
+        for it in (self.find_overlapping(-10, -10000, W + 10, top - 1) + self.find_overlapping(-10, bottom + 1, W + 10, H + 10000)):
+            if self.type(it) in ("text", "image"):
+                bb = self.bbox(it)
+                if bb and (bb[1] < top or bb[3] > bottom):
+                    self.delete(it)
         self.create_rectangle(0, 0, W, top, fill=bg, outline="")
         self.create_rectangle(0, bottom, W, H, fill=bg, outline="")
         self._hits.append((xc[0] - xr, xc[1] - xr, xc[0] + xr, xc[1] + xr, ("close", None)))
@@ -10535,6 +10986,10 @@ class CleanSheet(DragScrollbar, tk.Canvas):
 
 
 CLEAN_SHORT = {   # one line under each category's name in CleanSheet
+    "junk_installers": "Setup files of programs you already have. Goes to the Recycle Bin.",
+    "junk_leftovers": "Left behind by programs you removed. Goes to the Recycle Bin.",
+    "junk_large": "Big files untouched for months. Check them first; they go to the Recycle Bin.",
+    "junk_dups": "Extra copies of the same file. The first copy stays; the rest go to the Recycle Bin.",
     "temp": "Temporary files Windows and apps left behind. Recent ones stay.",
     "chrome_cache": "Browser cache. Cookies and sign-ins stay.",
     "edge_cache": "Browser cache. Cookies and sign-ins stay.",
@@ -11143,6 +11598,8 @@ class PlanetSpin:
         self.shade: typing.Any = None
         self._pending = None
         self.turn = self.START.get(name, 0.0)          # radians
+        self.tilt = 0.0                                 # radians tipped from its usual tilt (dragged)
+        self._getters, self._q = {}, 0                  # tilt step -> its pixel lookup
         self._shift = None
         self._gen = self._prepare()
 
@@ -11214,6 +11671,8 @@ class PlanetSpin:
             import operator
             yield
             self._get = operator.itemgetter(*idx)
+            self._getters[0] = self._get
+            self._geo = (R, S, off, inner, W, H)
             rows = []
             for r in range(H):
                 if r % 16 == 0:
@@ -11239,10 +11698,44 @@ class PlanetSpin:
         except tk.TclError:
             self.failed = True
 
+    TILT_STEPS = 72                                     # (tipping goes in 5-degree steps)
+
+    def _index_for(self, q):
+        """The pixel lookup with the planet tipped q steps from its usual tilt."""
+        R, S, off, inner, W, H = self._geo
+        t = self.TILT + 2 * math.pi * q / self.TILT_STEPS
+        ct, st = math.cos(t), math.sin(t)
+        asin, atan2, sqrt, tau = math.asin, math.atan2, math.sqrt, 2 * math.pi
+        idx = []
+        lim = inner * inner
+        for j in range(S):
+            idx.append(1)
+            dy = (j - off) / R
+            dy2 = dy * dy
+            for i in range(S):
+                dx = (i - off) / R
+                q2 = dx * dx + dy2
+                if q2 >= lim:
+                    idx.append(0)
+                    continue
+                nz = sqrt(1 - q2)
+                py, pz = ct * dy - st * nz, st * dy + ct * nz
+                u = atan2(dx, pz) / tau + 0.5
+                v = asin(py if -1.0 < py < 1.0 else (1.0 if py > 0 else -1.0)) / math.pi + 0.5
+                idx.append(2 + min(H - 1, int(v * H)) * W + int(u * W) % W)
+        import operator
+        return operator.itemgetter(*idx)
+
     def frame(self):
-        """Bring the picture up to self.turn (only redrawn when it has moved a column)."""
+        """Bring the picture up to self.turn and self.tilt (only redrawn when it has moved)."""
         W = self._W
         shift = int((self.turn / (2 * math.pi)) % 1.0 * W) % W
+        q = int(round(self.tilt / (2 * math.pi) * self.TILT_STEPS)) % self.TILT_STEPS
+        if q != self._q:
+            get = self._getters.get(q)
+            if get is None:
+                get = self._getters[q] = self._index_for(q)
+            self._get, self._q, self._shift = get, q, None
         if shift == self._shift:
             return
         self._shift = shift
@@ -11412,8 +11905,11 @@ class ScanOrb(tk.Canvas):
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
         self.bind("<Button-1>", self._on_click)
+        self.after_idle(lambda: self.winfo_toplevel().bind(          # Esc stops a scan on the open page
+            "<Escape>", lambda _e: self.request_abort() if self.mode == "scan" and self.winfo_viewable() else None,
+            add="+"))
         # design three: the planet can be grabbed and turned, or flicked to spin
-        self._grab = None                        # (last x, last time) while the planet is held
+        self._grab = None                        # (last x, last y) while the planet is held
         self._flick = []                         # recent (time, radians moved) while held
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_drop)
@@ -11426,14 +11922,16 @@ class ScanOrb(tk.Canvas):
     def _on_drag(self, e):
         if self._grab is None:
             return
-        x0, _t0 = self._grab
+        x0, y0 = self._grab
         now = time.perf_counter()
         rr = max(1.0, self._circle[2] / 0.84)
-        d = -(e.x - x0) / rr                     # the surface follows the pointer (sideways)
+        d = -(e.x - x0) / rr                     # the surface follows the pointer: sideways turns it,
+        dt_ = (e.y - y0) / rr                    # up and down tips it
         self.turn_a = getattr(self, "turn_a", 0.0) + d
-        self.turn_v = 0.0
-        self._grab = (e.x, now)
-        self._flick = [(t, m) for t, m in self._flick if now - t < 0.09] + [(now, d)]
+        self.tilt_a = getattr(self, "tilt_a", 0.0) + dt_
+        self.turn_v = self.tilt_v = 0.0
+        self._grab = (e.x, e.y)
+        self._flick = [f for f in self._flick if now - f[0] < 0.09] + [(now, d, dt_)]
         if windows_animations_on():
             self.kick()
         else:
@@ -11443,13 +11941,13 @@ class ScanOrb(tk.Canvas):
         if self._grab is None:
             return
         now = time.perf_counter()
-        recent = [(t, m) for t, m in self._flick if now - t < 0.09]
+        recent = [f for f in self._flick if now - f[0] < 0.09]
         self._grab, self._flick = None, []
         self.configure(cursor="hand2")
-        if recent and now - recent[-1][0] < 0.05:  # let go while moving: it keeps spinning
+        if recent and now - recent[-1][0] < 0.05:  # let go while moving: it keeps spinning that way
             span = max(0.016, now - recent[0][0])
-            v = sum(m for _t, m in recent) / span
-            self.turn_v = max(-40.0, min(40.0, v))
+            self.turn_v = max(-40.0, min(40.0, sum(f[1] for f in recent) / span))
+            self.tilt_v = max(-40.0, min(40.0, sum(f[2] for f in recent) / span))
         self.kick()
 
     def _on_leave(self, _e):
@@ -11594,7 +12092,7 @@ class ScanOrb(tk.Canvas):
             self.lift_away()
         # the planet turns while the page works, easing up to speed and back down
         # (one turn every 12 s at rest, one every 4 s while it works)
-        want = 2 * math.pi / (4.0 if self.mode in ("scan", "clean", "finish") else 12.0)
+        want = 2 * math.pi / (7.0 if self.mode in ("scan", "clean", "finish") else 12.0)   # a little faster
         self.turn_v = getattr(self, "turn_v", 0.0)
         if getattr(self, "_grab", None) is not None:
             self.turn_v = 0.0                    # held: it turns only with the pointer
@@ -11603,11 +12101,17 @@ class ScanOrb(tk.Canvas):
             self.turn_v += (want - self.turn_v) * (min(1.0, dt * rate) if anim else 1.0)
         if anim:
             self.turn_a = getattr(self, "turn_a", 0.0) + self.turn_v * dt
+        # a tip forward or back (flicked) slows to a stop; the planet stays where it was left
+        tv = getattr(self, "tilt_v", 0.0)
+        if getattr(self, "_grab", None) is None and tv:
+            self.tilt_a = getattr(self, "tilt_a", 0.0) + tv * dt
+            tv *= max(0.0, 1.0 - dt * 1.6) if anim else 0.0
+            self.tilt_v = tv if abs(tv) > 0.01 else 0.0
         visible = self.winfo_viewable()
         if visible:
             self._draw()
         if self.mode in ("scan", "finish", "clean") or (anim and abs(self.turn_v) > 0.01) \
-                or getattr(self, "_grab", None) is not None:
+                or getattr(self, "_grab", None) is not None or getattr(self, "tilt_v", 0.0):
             self._job = self.after(frame_delay(self.t0, self.FRAME_MS) if visible else 200, self._tick)
         elif self.mode == "idle" and (anim or self.busy_here()):
             self._job = self.after(frame_delay(self.t0, self.FRAME_MS) if visible else 500, self._tick)
@@ -11725,6 +12229,10 @@ class ScanOrb(tk.Canvas):
     HERO: str = "Ready when you are"   # (older design: the big line under the planet)
     PKEY: str = ""                 # this page in PLANET_POEMS and SCAN_TITLES
 
+    def step_runs(self, key):
+        """Does the scan do this step? (A step whose tick box is off is skipped.)"""
+        return self.step_tick(key) is not False
+
     def pkey(self):
         return self.PKEY
 
@@ -11746,10 +12254,10 @@ class ScanOrb(tk.Canvas):
         # page is short (the planet shrinks first, down to its smallest)
         fixed = 2 * px(56) * 1.22 + px(20) + px(40) + px(6) + px(40) + px(14) + px(46) + px(30) + px(28)
         room = int((h - fixed) // px(21))
-        want_n = (sum(1 for key, _t in self.steps() if self.step_tick(key) is not False)
+        want_n = (sum(1 for key, _t in self.steps() if self.step_runs(key))
                   if self.mode != "clean" else self.LOG_LINES)
         self._log_n = max(2, min(self.LOG_LINES, want_n, room))
-        chips_h = lift * (self._log_box_h() + px(6))  # (no step chips; while working, the log box)
+        chips_h = lift * (self._log_box_h() + px(24))  # (no step chips; while working, the log box)
         R = max(px(56), min(px(124), w * 0.12, (h - chips_h - px(212)) / 2.44))
         reach = R * 1.22
         total = 2 * reach + px(20) + px(40) + px(6) + px(40) + px(14) + px(46) + px(30) + chips_h
@@ -11774,7 +12282,8 @@ class ScanOrb(tk.Canvas):
         lv = min(want, lv + step) if want > lv else max(want, lv - step)
         self._lift = lv
         lift = lv * lv * (3 - 2 * lv)
-        R, cy, big_y, meta_y, cta_y, chips_y, cols, chip_h, gap = self._layout_three(w, h, lift)
+        # (the planet keeps its place and size while it works: the log box sits at the bottom)
+        R, cy, big_y, meta_y, cta_y, chips_y, cols, chip_h, gap = self._layout_three(w, h, 0.0)
         cx = w / 2
         busy = self.mode in ("scan", "finish", "clean")
         t = self.t if anim else 0.0
@@ -11811,6 +12320,7 @@ class ScanOrb(tk.Canvas):
             spin = PlanetSpin.get(self, self.PLANET, size)
             if spin is not None:
                 spin.turn = PlanetSpin.START.get(self.PLANET, 0.0) + getattr(self, "turn_a", 0.0)
+                spin.tilt = getattr(self, "tilt_a", 0.0)
                 spin.draw(self, cx, pc)
         self._circle = (cx, pc, R)
         f_big = self._font("d3big", px(30))
@@ -11834,12 +12344,12 @@ class ScanOrb(tk.Canvas):
             cta = ("solid", self.START_LABEL, self._can_scan())
         elif self.mode == "scan":
             big = SCAN_TITLES.get(self.pkey(), "Scanning")
-            runs = [k for k, (key, _t) in enumerate(steps) if self.step_tick(key) is not False]   # (unticked: skipped)
+            runs = [k for k, (key, _t) in enumerate(steps) if self.step_runs(key)]   # (unticked: skipped)
             cur = next((k for k in runs if k >= rev), None)
             meta = ("•  " + (steps[cur][1] if cur is not None else "Finishing up")
                     + f"  ·  {min(len(runs), sum(1 for k in runs if k < rev) + 1)} / {len(runs)}"
                     + (f"  ·  {self.note}" if self.note else ""))
-            cta = ("outline", "Stop scan", True)
+            cta = None                                  # (no Stop button: Esc stops a scan)
         elif self.mode == "clean":
             big = "Cleaning"
             what = self.clean_progress()[1]
@@ -11855,7 +12365,10 @@ class ScanOrb(tk.Canvas):
         self.create_text(cx, meta_y, text=meta, font=f_meta, fill=c["muted"], justify="center", anchor="n",
                          width=min(w - px(80), px(560)))
         if lift > 0.01:
-            self._log_box(c, w, cx, meta_y + px(40), lift, now, anim)
+            top_room = meta_y + px(44)                  # the log box: near the bottom, under the words
+            self._log_n = max(2, min(self.__dict__.get("_log_n", self.LOG_LINES),
+                                     int((h - px(22) - top_room - px(22)) // px(21))))
+            self._log_box(c, w, cx, max(top_room, h - px(22) - self._log_box_h()), lift, now, anim)
         self._abort = self._cta = None
         if cta:
             kind, label, ok = cta
@@ -11899,13 +12412,13 @@ class ScanOrb(tk.Canvas):
         steps, rev = self.steps(), self._revealed()
         seen = {t for t, *_r in log}
         for k, (key, text) in enumerate(steps):
-            if k >= rev or text in seen or self.step_tick(key) is False:
+            if k >= rev or text in seen or not self.step_runs(key):
                 continue
             res = self.step_result(key)
             log.append((text, res[0] if res else "", now, True))
             seen.add(text)
         out = list(log)
-        cur = next((k for k in range(rev, len(steps)) if self.step_tick(steps[k][0]) is not False), None)
+        cur = next((k for k in range(rev, len(steps)) if self.step_runs(steps[k][0])), None)
         if self.mode == "scan" and cur is not None:
             out.append((steps[cur][1], "", self.__dict__.setdefault("_cur_t", {}).setdefault(steps[cur][1], now), False))
         return out
@@ -11942,6 +12455,9 @@ class ScanOrb(tk.Canvas):
                 if r < -1 or r > mx - 1 + 0.5:
                     continue
                 a = min(1.0, (now - t0) / 0.4) if anim else 1.0          # fades in...
+                # the newest line is bright; each older one a little fainter, the oldest almost gone
+                age = len(lines) - 1 - i
+                a *= max(0.1, 1.0 - 0.28 * age)
                 rise = (1 - a) * px(6)
                 if r < 0:                                               # ...and out at the top
                     a *= 1 + r
@@ -11949,7 +12465,7 @@ class ScanOrb(tk.Canvas):
                 if a <= 0.01:
                     continue
                 y = top + max(0.0, r) * lh + rise
-                ink = blend(fill, c["text"], (0.62 if done else 0.85) * a)
+                ink = blend(fill, c["text"], 0.95 * a)
                 tx = x0 + px(26)
                 if done:
                     k = px(4)
@@ -11965,7 +12481,7 @@ class ScanOrb(tk.Canvas):
                 if res:
                     rw = f.measure(res)
                     self.create_text(x1 - px(18), y, text=res, anchor="e", font=f,
-                                     fill=blend(fill, c["text"], 0.42 * a))
+                                     fill=blend(fill, c["text"], 0.6 * a))
                     room -= rw + px(16)
                 self.create_text(tx, y, text=fit_text(text, f, room), anchor="w", font=f, fill=ink)
 
@@ -12213,7 +12729,7 @@ class ScanOrb(tk.Canvas):
             self.request_abort()
             return
         if self._in_planet(e.x, e.y) and not self._in_orb(e.x, e.y):     # grab the planet
-            self._grab, self._flick = (e.x, time.perf_counter()), []
+            self._grab, self._flick = (e.x, e.y), []
             self.turn_v = 0.0
             self.configure(cursor="fleur")
             self.kick()
@@ -12233,6 +12749,9 @@ class ScanOrb(tk.Canvas):
 
 class CleanerScanOrb(ScanOrb):
     """Quick clean's scan screen: the categories (tick boxes) and the space found."""
+
+    def step_runs(self, key):
+        return True                              # (every category is looked at; ticks only pick what's cleaned)
 
     START_LABEL = "Scan now"
 
@@ -12451,6 +12970,10 @@ class PackageScanOrb(ScanOrb):
         out = [("check", self.CHECK_STEP.get(self.kind, "Newer versions")), ("match", "Installed apps")]
         if self.kind == "programs":
             out.append(("deep", "Deeper search"))        # apps winget can't compare, by name
+            for ex in getattr(self.tab, "extras", ()):
+                k = str(ex.cfg.get("kind") or ex.label)
+                out.append((k, {"python": "Python releases", "dotnet": ".NET releases",
+                                "vcredist": "Visual C++ versions"}.get(k, str(ex.label))))
         return out
 
     def step_result(self, key):
@@ -12900,9 +13423,12 @@ class CleanerTab(ttk.Frame):
         self.app.run_task(self._analyze_worker, (self._cancel,))
 
     def _analyze_worker(self, cancel):
-        n = len(CLEAN_TARGETS)
+        quick = [t for t in CLEAN_TARGETS if t["id"] not in JUNK_CLEAN]
+        deep = [t for t in CLEAN_TARGETS if t["id"] in JUNK_CLEAN]
+        share = 0.5 if deep else 1.0                      # (the deeper look takes the second half)
+        n = len(quick)
         failed = 0
-        for k, t in enumerate(CLEAN_TARGETS):
+        for k, t in enumerate(quick):
             if cancel.is_set():
                 break
             tid = t["id"]
@@ -12912,8 +13438,39 @@ class CleanerTab(ttk.Frame):
                 items, err = [], str(exc)
                 failed += 1
             self.app.ui(lambda tid=tid, items=items, err=err: self._got(tid, items, err))
-            self.app.progress_to((k + 1) / n, cap=(k + 1) / n, speed=0.5)
+            self.app.progress_to(share * (k + 1) / n, cap=share * (k + 1) / n, speed=0.5)
+        if deep and not cancel.is_set():
+            failed += self._deep_scan(cancel)
         self.app.ui(lambda: self._analyze_done(failed))
+
+    def _deep_scan(self, cancel):
+        """Old installers, leftover folders, large unused files and duplicates (read only)."""
+        def progress(_text, frac):
+            if frac is not None:
+                self.app.progress_to(0.5 + 0.5 * frac, min(1.0, 0.5 + 0.5 * frac + 0.1), 0.15)
+        try:
+            try:
+                progs = read_installed_programs()
+            except Exception:
+                progs = []
+            found, _stats = scan_junk(junk_context(), progs, cancel, progress)
+            err = None
+        except Exception as exc:
+            found, err = [], str(exc)
+        if cancel.is_set():
+            return 0
+        for tid, cat in JUNK_CLEAN.items():
+            rows = []
+            for it in found:
+                if it["cat"] != cat:
+                    continue
+                name = it.get("name") or os.path.basename(it["path"].rstrip("\\")) or it["path"]
+                where = os.path.dirname(it["path"].rstrip("\\"))
+                rows.append({"label": f"{name}  ·  {where}" if where and cat != "Leftover folder" else it["path"],
+                             "bytes": it["size"], "path": it["path"], "files": it.get("files", 1), "junk": True})
+            rows.sort(key=lambda r: -r["bytes"])
+            self.app.ui(lambda tid=tid, rows=rows: self._got(tid, rows, err))
+        return 1 if err else 0
 
     def abort_scan(self):
         """Abort Scan: stop reading (the scan only reads, so nothing needs undoing) and go back
@@ -12976,6 +13533,9 @@ class CleanerTab(ttk.Frame):
             parts.append("Deleting cookies (" + ", ".join(cookies) + ") signs you out of websites.")
         if "recycle" in tids:
             parts.append("Emptying the Recycle Bin is permanent. Those files cannot be restored.")
+        moved = [self._label(t) for t in tids if t in JUNK_CLEAN]
+        if moved:
+            parts.append(", ".join(moved) + " go to the Recycle Bin, so you can restore them.")
         running = running_processes()
         busy_browsers = [nm for exe, nm in (("chrome.exe", "Chrome"), ("msedge.exe", "Edge"))
                          if exe in running and any(PROCESS_FOR.get(t) == exe for t in tids)]
@@ -13002,7 +13562,14 @@ class CleanerTab(ttk.Frame):
         for k, (tid, it) in enumerate(sel):
             self.app.ui(lambda k=k, tid=tid: self._clean_progress(k / len(sel), self._label(tid)))
             try:
-                st = clean_item(tid, it)
+                if tid in JUNK_CLEAN:                        # (to the Recycle Bin, so it can come back)
+                    recycle(it["path"])
+                    add_history(f"Moved to the Recycle Bin: {os.path.basename(it['path'].rstrip(chr(92)))}",
+                                f"{it['path']} ({fmt_clean_size(it['bytes'])})", kind="clean",
+                                undo={"type": "recycle", "path": it["path"]})
+                    st = {"bytes": it["bytes"], "files": it.get("files", 1), "skipped": 0, "errors": []}
+                else:
+                    st = clean_item(tid, it)
                 freed += st["bytes"]
                 files += st["files"]
                 skipped += st["skipped"]
@@ -18755,7 +19322,8 @@ def palette_items(app, q):
     items += [dict(label="Quick clean", sub="Cleanup · clear temp files and caches", icon="Cleanup",
                    run=lambda: app.show_page(app.cleaner), words="quick clean temp cache cookies recycle bin cleaner"),
               dict(label="Deep scan", sub="Cleanup · find clutter on your drives", icon="Junk",
-                   run=lambda: app.show_page(app.junk), words="deep scan junk duplicates installers leftovers large files")]
+                   run=lambda: app.show_page(app.cleaner if DESIGN_THREE else app.junk),
+                   words="deep scan junk duplicates installers leftovers large files")]
     words = q.lower().split()
     hits = [it for it in items if all(wd in it["words"] for wd in words)]
     if q:
@@ -20463,7 +21031,7 @@ class WelcomePage(tk.Canvas):
 DESIGN_THREE = True
 SECTIONS = (    # section, its pages (the page notebook's tab names) in segment order
     ("Clean", ("Cleanup", "Purge", "Installers")),
-    ("Apps", ("Uninstaller", "Programs", "Startup Apps", "Python", ".NET", "VC++")),
+    ("Apps", ("Uninstaller", "Programs", "Startup Apps")),
     ("Drivers", ("Drivers",)),
     ("Optimize", ("Analyze", "Maintenance", "Shutdown Scheduler")),
     ("Status", ("Status",)),
@@ -20471,7 +21039,9 @@ SECTIONS = (    # section, its pages (the page notebook's tab names) in segment 
 SECTION_OF = {page: name for name, pages in SECTIONS for page in pages}
 # (the old Monitor and Dashboard pages: no tabs any more, still reached from the palette and tray)
 SECTION_OF["Monitor"] = SECTION_OF["Dashboard"] = "Status"
-SUB_LABELS = {"Uninstaller": "Uninstall", "Startup Apps": "Startup", "Shutdown Scheduler": "Shutdown"}
+SECTION_OF["Python"] = SECTION_OF[".NET"] = SECTION_OF["VC++"] = "Apps"   # (inside Updates now)
+SUB_LABELS = {"Uninstaller": "Uninstall", "Programs": "Updates", "Startup Apps": "Startup",
+              "Shutdown Scheduler": "Shutdown"}
 SECTION_TINTS = {   # section (None: Welcome, Settings): (dark, light) page colour
     "Clean": ("#1b2338", "#e8edf7"), "Apps": ("#2a1b1b", "#f6ecea"), "Drivers": ("#112a2c", "#e4f1f1"),
     "Optimize": ("#3a2618", "#f5ece3"), "Status": ("#2b2619", "#f4efe1"), None: ("#16151b", "#f3f2f7"),
@@ -21350,9 +21920,6 @@ class SettingsPanel(tk.Canvas):
             return [
                 ("Back up drivers before updating", "A copy of each driver being replaced, so it can be put back",
                  ("switch", s.get("driver_backup", True), lambda: self._set("driver_backup", not s.get("driver_backup", True)))),
-                ("Cleanup opens with", "Quick clean empties caches; Deep scan looks for clutter on your drives",
-                 ("choice", ("Quick clean", "Deep scan")[sec],
-                  [(lab, lambda i=i: self._set_section(i), sec == i) for i, lab in enumerate(("Quick clean", "Deep scan"))])),
                 ("Hide desktop icons", "Windows' own 'Show desktop icons', switched over",
                  ("switch", not desktop_icons_shown(), toggle_desktop_icons)),
                 ("Activity history", "Everything Orbit changed, with Undo", ("button", "Open", self._history)),
@@ -22014,6 +22581,7 @@ class StatusPage(tk.Canvas):
         if sp is not None and windows_animations_on():
             self.turn += 2 * math.pi / 30 * self.SPIN_MS / 1000
             sp.turn = PlanetSpin.START.get("sun", 0.0) + self.turn
+            sp.tilt = 0.0
             sp.frame()
         self._spin_job = self.after(self.SPIN_MS, self._spin)
 
@@ -22748,6 +23316,13 @@ class SubTabs(tk.Canvas):
             draw_info_icon(self, "search", x - s / 2, cy, s, ink("search", spec["search"]))
             self.tools.append(("search", x - s - px(4), x + px(4)))
             x -= s + px(22)
+        for key, label, active, desc in reversed(spec.get("sorts") or []):
+            text = label + ((" ↓" if desc else " ↑") if active else "")
+            col = ink("sort:" + key, active)
+            self.create_text(x, cy, text=text, anchor="e", font=self.f_tool, fill=col)
+            tw = self.f_tool.measure(text)
+            self.tools.append(("sort:" + key, x - tw - px(4), x + px(4)))
+            x -= tw + px(26)
         if spec.get("filter"):
             label, lit = spec["filter"], spec.get("filter_on", False)
             col = ink("filter", lit)
@@ -23315,6 +23890,7 @@ class AnalyzeView(tk.Canvas):
         if self._spin is not None and windows_animations_on():
             self._turn += 2 * math.pi / 24 * self.SPIN_MS / 1000
             self._spin.turn = PlanetSpin.START.get(self.tab.PLANET, 0.0) + self._turn
+            self._spin.tilt = 0.0
             self._spin.frame()
         self._spin_job = self.after(self.SPIN_MS, self._spin_again)
 
@@ -24734,6 +25310,11 @@ class App(tk.Tk):
             tab = ProgramsTab(self, top, **spec)     # same updater layout, own logo + wording
             top.add(tab, text=spec["title"])
             self.pkg_tabs.append(tab)
+        if DESIGN_THREE and self.pkg_tabs:          # Updates (Programs) checks and shows the runtimes too
+            host = self.pkg_tabs[0]
+            host.extras = self.pkg_tabs[1:]
+            for t in host.extras:
+                t.host = host
         # Cleaner and Junk share one page: Quick clean and Deep scan
         self.cleanup = CleanupPage(self, top)
         top.add(self.cleanup, text="Cleanup")
