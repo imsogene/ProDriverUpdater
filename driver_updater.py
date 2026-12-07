@@ -6118,6 +6118,8 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
             key = (t.label, r["key"], bg)
             img = self._imgs.get(key)
             if img is None:
+                if len(self._imgs) > 600:                   # (other colours' copies: let them go)
+                    self._imgs = {k: v for k, v in self._imgs.items() if k[2] == bg}
                 img = self._imgs[key] = rgba_to_photo(self, rgba, t.icon_px, bg)
             self.create_image(x + s / 2, cy, image=img)
             return
@@ -11581,8 +11583,8 @@ class PlanetSpin:
         key = (name, int(size))
         sp = cls._made.get(key)
         if sp is None:
-            if len(cls._made) > 12:                   # (sizes change with the window: keep a few)
-                for k in list(cls._made)[:4]:
+            if len(cls._made) >= 6:                   # (sizes change with the window: keep a few;
+                for k in list(cls._made)[:2]:           # each holds a few MB of lookups)
                     cls._made.pop(k)
             sp = cls._made[key] = PlanetSpin(master, name, int(size))
         if not sp.ready and not sp.failed:
@@ -11599,7 +11601,9 @@ class PlanetSpin:
         self._pending = None
         self.turn = self.START.get(name, 0.0)          # radians
         self.tilt = 0.0                                 # radians tipped from its usual tilt (dragged)
+        self.dragging = False                           # held by the pointer (frames come first)
         self._getters, self._q = {}, 0                  # tilt step -> its pixel lookup
+        self._tables = {}                               # tilt step -> its lookup, as an array
         self._shift = None
         self._gen = self._prepare()
 
@@ -11672,6 +11676,8 @@ class PlanetSpin:
             yield
             self._get = operator.itemgetter(*idx)
             self._getters[0] = self._get
+            import array as _array
+            self._tables[0] = _array.array("I", idx)
             self._geo = (R, S, off, inner, W, H)
             rows = []
             for r in range(H):
@@ -11700,42 +11706,96 @@ class PlanetSpin:
 
     TILT_STEPS = 72                                     # (tipping goes in 5-degree steps)
 
-    def _index_for(self, q):
-        """The pixel lookup with the planet tipped q steps from its usual tilt."""
+    def _index_rows(self, q):
+        """The pixel lookup with the planet tipped q steps from its usual tilt, made a few
+        rows at a time (a generator: it yields after each band; the last value it gives is
+        the finished lookup, an array of map positions)."""
+        import array
         R, S, off, inner, W, H = self._geo
         t = self.TILT + 2 * math.pi * q / self.TILT_STEPS
         ct, st = math.cos(t), math.sin(t)
-        asin, atan2, sqrt, tau = math.asin, math.atan2, math.sqrt, 2 * math.pi
-        idx = []
+        asin, atan2, sqrt, tau, pi = math.asin, math.atan2, math.sqrt, 2 * math.pi, math.pi
+        idx = array.array("I")
         lim = inner * inner
+        Hm = H - 1
         for j in range(S):
-            idx.append(1)
+            row = [1]
             dy = (j - off) / R
             dy2 = dy * dy
             for i in range(S):
                 dx = (i - off) / R
                 q2 = dx * dx + dy2
                 if q2 >= lim:
-                    idx.append(0)
+                    row.append(0)
                     continue
                 nz = sqrt(1 - q2)
                 py, pz = ct * dy - st * nz, st * dy + ct * nz
                 u = atan2(dx, pz) / tau + 0.5
-                v = asin(py if -1.0 < py < 1.0 else (1.0 if py > 0 else -1.0)) / math.pi + 0.5
-                idx.append(2 + min(H - 1, int(v * H)) * W + int(u * W) % W)
+                v = asin(py if -1.0 < py < 1.0 else (1.0 if py > 0 else -1.0)) / pi + 0.5
+                vi = int(v * H)
+                row.append(2 + (vi if vi < Hm else Hm) * W + int(u * W) % W)
+            idx.extend(row)
+            if j % 12 == 11:
+                yield None
+        yield idx
+
+    def _work(self, budget, want):
+        """Spend up to `budget` seconds making tilt lookups, nearest to `want` first. Runs on
+        the UI thread in small slices (a thread would hold Python's lock for long stretches
+        and make every frame late)."""
+        N = self.TILT_STEPS
+        end = time.perf_counter() + budget
+        while time.perf_counter() < end:
+            job = self.__dict__.get("_job_gen")
+            if job is None:
+                near = lambda t: min((t - want) % N, (want - t) % N)      # noqa: E731
+                todo = sorted((t for t in range(N) if t not in self._tables and near(t) <= 17), key=near)
+                if not todo:
+                    return
+                self._job_q, self._job_gen = todo[0], self._index_rows(todo[0])
+                job = self._job_gen
+            try:
+                got = next(job)
+            except StopIteration:
+                got = None
+            if got is not None:
+                self._tables[self._job_q] = got
+                self._job_gen = None
+                if len(self._tables) > 36:                  # (about 16 MB at most: forget the furthest)
+                    far = max((t for t in self._tables if t not in (0, self._q)),
+                              key=lambda t: min((t - want) % N, (want - t) % N))
+                    self._tables.pop(far, None)
+                    self._getters.pop(far, None)
+                    return
+
+    def _getter(self, q):
+        """The itemgetter for tilt step q (a few kept ready; the rest stay as compact arrays)."""
         import operator
-        return operator.itemgetter(*idx)
+        get = self._getters.get(q)
+        if get is None:
+            get = self._getters[q] = operator.itemgetter(*self._tables[q])
+            if len(self._getters) > 6:                       # (keep the newest few)
+                for old in list(self._getters)[:len(self._getters) - 6]:
+                    if old != q:
+                        self._getters.pop(old, None)
+        return get
 
     def frame(self):
-        """Bring the picture up to self.turn and self.tilt (only redrawn when it has moved)."""
+        """Bring the picture up to self.turn and self.tilt (only redrawn when it has moved).
+        Each frame is a PNG handed to Tk as raw bytes, stored without compression: Tk reads
+        that about twice as fast as a compressed, text-encoded one. Tipped to a step not
+        worked out yet, it shows the nearest one ready and works towards it a slice a frame."""
         W = self._W
+        N = self.TILT_STEPS
         shift = int((self.turn / (2 * math.pi)) % 1.0 * W) % W
-        q = int(round(self.tilt / (2 * math.pi) * self.TILT_STEPS)) % self.TILT_STEPS
-        if q != self._q:
-            get = self._getters.get(q)
-            if get is None:
-                get = self._getters[q] = self._index_for(q)
-            self._get, self._q, self._shift = get, q, None
+        want = int(round(self.tilt / (2 * math.pi) * N)) % N
+        if want != 0 or len(self._tables) > 1:
+            if len(self._tables) < N:                       # (less while it is held: the frame comes first)
+                self._work(0.0015 if getattr(self, "dragging", False) else 0.004, want)
+            if want not in self._tables:                    # the nearest ready, on the way there
+                want = min(self._tables, key=lambda t: min((t - want) % N, (want - t) % N))
+        if want != self._q:
+            self._get, self._q, self._shift = self._getter(want), want, None
         if shift == self._shift:
             return
         self._shift = shift
@@ -11744,14 +11804,18 @@ class PlanetSpin:
             flat += row[shift:]
             flat += row[:shift]
         raw = b"".join(self._get(flat))
-        S = self._S
+        head = self.__dict__.get("_png_head")
+        if head is None:
+            S = self._S
 
-        def chunk(typ, data):
-            return struct.pack(">I", len(data)) + typ + data + struct.pack(">I", zlib.crc32(typ + data) & 0xffffffff)
-        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", S, S, 8, 6, 0, 0, 0))
-               + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
+            def chunk(typ, data):
+                return struct.pack(">I", len(data)) + typ + data + struct.pack(">I", zlib.crc32(typ + data) & 0xffffffff)
+            head = self._png_head = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", S, S, 8, 6, 0, 0, 0)),
+                                     chunk(b"IEND", b""))
+        body = zlib.compress(raw, 0)
+        idat = struct.pack(">I", len(body)) + b"IDAT" + body + struct.pack(">I", zlib.crc32(b"IDAT" + body) & 0xffffffff)
         try:
-            self.photo.configure(data=base64.b64encode(png))
+            self.photo.configure(data=head[0] + idat + head[1])
         except tk.TclError:
             pass
 
@@ -11798,6 +11862,9 @@ def planet_photo(master, name, size):
                 photo = tk.PhotoImage(master=master, data=base64.b64encode(png_rgba_encode(size, size, px)))
     except Exception:
         photo = None
+    if len(_PLANET_PHOTOS) >= 16:                    # (keep the newest few sizes)
+        for k in list(_PLANET_PHOTOS)[:4]:
+            _PLANET_PHOTOS.pop(k, None)
     _PLANET_PHOTOS[key] = photo
     return photo
 
@@ -12308,7 +12375,7 @@ class ScanOrb(tk.Canvas):
         # ---- the planet: drifts gently up and down ---------------------------------------
         bob = math.sin(t * 2 * math.pi / 7.0) * px(5)
         pc = cy + bob
-        size = int(2 * R / 0.84)
+        size = int(2 * R / 0.84) // 8 * 8                # (in 8-px steps: resizing makes few sizes)
         photo = planet_photo(self, self.PLANET, size)
         if photo is None:                               # (no picture: the painted sprite instead)
             with AALayer(self, self._aa_orb, bg) as p:
@@ -12321,6 +12388,7 @@ class ScanOrb(tk.Canvas):
             if spin is not None:
                 spin.turn = PlanetSpin.START.get(self.PLANET, 0.0) + getattr(self, "turn_a", 0.0)
                 spin.tilt = getattr(self, "tilt_a", 0.0)
+                spin.dragging = getattr(self, "_grab", None) is not None
                 spin.draw(self, cx, pc)
         self._circle = (cx, pc, R)
         f_big = self._font("d3big", px(30))
@@ -22512,16 +22580,14 @@ class StatusPage(tk.Canvas):
         if shown and not self.visible:
             self.visible = True
             self._prev_cpu = self._prev_cores = self._prev_snap = None
-            try:
-                self.counters = LiveCounters()
-            except Exception:
-                self.counters = None
             w = getattr(self.app, "alerts", None)
             if w is not None:
                 w.fast_sensors = True
                 w._sensor_at = 0.0
             threading.Thread(target=self._slow_reads, daemon=True).start()
-            self._sample()
+            # (the counters and the first reading wait until the page has slid in: the switch
+            # itself stays quick)
+            self._job = self.after(120, self._first_sample)
             self._spin()
         elif not shown and self.visible:
             self.visible = False
@@ -22535,6 +22601,16 @@ class StatusPage(tk.Canvas):
             if self.counters:
                 self.counters.close()
                 self.counters = None
+
+    def _first_sample(self):
+        self._job = None
+        if not self.visible:
+            return
+        try:
+            self.counters = LiveCounters()
+        except Exception:
+            self.counters = None
+        self._sample()
 
     def _slow_reads(self):
         """Things that take a moment (PowerShell, powercfg): read in the background."""
@@ -22910,7 +22986,7 @@ class StatusPage(tk.Canvas):
         self.create_text(x0 + px(24) + fb.measure(str(score)) + px(10), by - px(5), text=label, anchor="sw",
                          font=self._font("hlabel", 11), fill=c["text"])
         self._foot(x0 + px(24), self._fy(y0, y1), fmt_up(uptime_seconds()), card, c)
-        size = int(min((y1 - y0) * 0.56, (x1 - x0) * 0.30))
+        size = int(min((y1 - y0) * 0.56, (x1 - x0) * 0.30)) // 8 * 8
         cx, cy = x1 - px(22) - size / 2, y0 + (y1 - y0) * 0.6
         if size != self._sun_size:
             self._sun_size, self._sun = size, None
@@ -24060,7 +24136,7 @@ class AnalyzeView(tk.Canvas):
     def _draw_left(self, c, bg, lw, H, node):
         px = self.px
         cx = lw / 2
-        size = int(min(px(150), lw * 0.55))
+        size = int(min(px(150), lw * 0.55)) // 8 * 8
         self._planet_size = size
         pc = px(16) + size / 2
         photo = planet_photo(self, self.tab.PLANET, size)
@@ -25982,6 +26058,24 @@ class App(tk.Tk):
 
     # ---- activity history --------------------------------------------------
     # ---- the Orbit menu (right-click the logo) and what it does ------------------------------
+    def _corners(self, card, flush):
+        """Round a card's corners now if it is on screen, else when it next shows (most of the
+        older cards are never shown: rounding them on every section change cost ~20 ms)."""
+        if card.winfo_ismapped():
+            card._corners_for = None
+            round_card_corners(card, self.c, self.px, flush=flush)
+            return
+        card._corners_for = flush
+        if not getattr(card, "_corners_bound", False):
+            card._corners_bound = True
+
+            def on_map(_e, card=card):
+                fl = getattr(card, "_corners_for", None)
+                if fl is not None and getattr(self, "c", None):
+                    card._corners_for = None
+                    round_card_corners(card, self.c, self.px, flush=fl)
+            card.bind("<Map>", on_map, add="+")
+
     def show_orbit_menu(self, x, y):
         old = getattr(self, "_orbit_menu", None)
         if old is not None:
@@ -26591,7 +26685,8 @@ class App(tk.Tk):
                 except Exception:
                     pass
                 set_window_blur(self, False, "#000000", 255)
-        else:
+        elif not getattr(self, "_glass_off_done", False):  # (solid already: nothing to redo on every switch)
+            self._glass_off_done = True
             try:
                 self.attributes("-transparentcolor", "")
             except Exception:
@@ -26787,9 +26882,9 @@ class App(tk.Tk):
         for card in self._cards:
             card.configure(bg=c["surface"], highlightbackground=c["border"],
                            highlightcolor=c["border"])
-            round_card_corners(card, c, px)
+            self._corners(card, False)
         for nb in self._round_notebooks:
-            round_card_corners(nb, c, px, flush=True)
+            self._corners(nb, True)
         if self.SIDE_RADIUS:
             round_card_corners(self.side_panel, c, px, flush=True, inner=c["sidebar"], edge="",
                                radius=self.SIDE_RADIUS, inner_bottom=c["sidebar2"])
