@@ -6904,6 +6904,8 @@ class ProgramsTab(ttk.Frame):
         except Exception as exc:
             ex_out, ex_cur, ex_note, ex_err = [], [], "", str(exc)
             self.app.log(f"ERROR: {ex.label} check failed: {exc}")
+        if not ex_err:
+            results_save("pkg:" + ex.label, {"out": ex_out, "cur": ex_cur, "note": ex_note})
         n = sum(1 for r in ex_out if r["status"] == "update")
         kind = ex.cfg.get("kind", ex.label)
         self.app.ui(lambda: (self._step(kind, "error" if ex_err else f"{n} update{'s' if n != 1 else ''}" if n
@@ -6928,6 +6930,18 @@ class ProgramsTab(ttk.Frame):
         todo = [(r["key"], r["icon_ref"]) for r in out + cur if r["icon_ref"] and r["key"] not in self.icons]
         if todo:
             threading.Thread(target=self._icon_worker, args=(todo,), daemon=True).start()
+
+    def restore_saved(self, saved):
+        """Show the last check's results (saved between runs) without checking again."""
+        try:
+            out, cur = list(saved.get("out") or []), list(saved.get("cur") or [])
+            self.check_done_quiet(out, cur, str(saved.get("note") or ""), None)
+            self.last_check = float(saved.get("t") or time.time())
+            self._auto_done = True                       # (no automatic check: Refresh checks again)
+            self.orb.mode = "hidden"
+            self.refresh()
+        except Exception as exc:                          # (an old or damaged save: check as usual)
+            self.app.log(f"Couldn't use the saved {self.label} results: {exc}")
 
     def abort_check(self):
         """Abort Scan. The check only reads, so nothing needs undoing. A winget or download
@@ -6977,6 +6991,8 @@ class ProgramsTab(ttk.Frame):
         self.app.dash_record("pkg:" + self.label, updates=n_up, items=len(out) + len(cur), err=bool(err))
         n_att = n_up + n_eol                                           # same count as the header
         self._badge(bool(err))
+        if not err:
+            results_save("pkg:" + self.label, {"out": out, "cur": cur, "note": note})
         if err:
             msg = f"{self.label}: check failed - see log."
             messagebox.showerror(self.label, "Couldn't check for updates:\n\n" + err[:400], parent=self.app)
@@ -8783,6 +8799,9 @@ class StartupTab(ttk.Frame):
             self.orb._draw()
             return
         self.scanned, self.scanning = True, False
+        self._live = True                                # (the list is read now, not the saved one)
+        if not err:
+            results_save("startup", {"entries": entries})
         self.entries = {e["id"]: e for e in entries}
         self.pending = {k: v for k, v in self.pending.items()
                         if k in self.entries and self.entries[k]["enabled"] != v}
@@ -8811,6 +8830,24 @@ class StartupTab(ttk.Frame):
         self.app._set_busy(False, msg, ok=not err)
         if self.orb.mode == "scan":                      # the count pops up, then the page shows
             self.orb.finish(len(self.starters(False)), bool(err))
+
+    def restore_saved(self, saved):
+        """Show the last scan's list (saved between runs) at once; opening the page reads it again
+        quietly, in a few seconds, before anything can be switched (the page is greyed till then)."""
+        try:
+            entries = [e for e in (saved.get("entries") or []) if isinstance(e, dict) and e.get("id")]
+            if not entries:
+                return
+            self.entries = {e["id"]: e for e in entries}
+            self.scanned = True
+            if self.sheet is not None:
+                self.sheet.set_order(True)
+            self._render()
+            todo = [(e["id"], e.get("target", "")) for e in entries if e["id"] not in self.icons and e.get("target")]
+            if todo:
+                threading.Thread(target=self._icon_worker, args=(todo,), daemon=True).start()
+        except Exception as exc:
+            self.app.log(f"Couldn't use the saved startup list: {exc}")
 
     def _icon_worker(self, todo):
         """The programs' own icons, read in the background; the list fills them in as they arrive."""
@@ -25876,6 +25913,7 @@ class App(tk.Tk):
         self.settings_tab = SettingsTab(self, top)
         top.add(self.settings_tab, text="Settings")
         self.palette = CommandPalette(self)            # Ctrl+K from anywhere
+        self.after(50, self.restore_saved_results)     # Updates and Startup: what they found last time
         self.bind_all("<Control-k>", self.palette.toggle)
         self.bind_all("<Control-K>", self.palette.toggle)
         for i in range(9):                                # Ctrl+1..9: the sidebar's pages, top down
@@ -26550,6 +26588,18 @@ class App(tk.Tk):
             self.bind("<Configure>", lambda e: e.widget is self and self._menu_outside(None), add="+")
             self.bind("<Unmap>", lambda e: e.widget is self and self._menu_outside(None), add="+")
 
+    def restore_saved_results(self):
+        """Updates and Startup show what their last check found (saved between runs)."""
+        saved = results_load()
+        now = time.time()
+        for tab in getattr(self, "pkg_tabs", []):
+            got = saved.get("pkg:" + tab.label)
+            if isinstance(got, dict) and now - float(got.get("t") or 0) < RESULTS_MAX_AGE:
+                tab.restore_saved(got)
+        got = saved.get("startup")
+        if isinstance(got, dict) and getattr(self, "startup", None) is not None:
+            self.startup.restore_saved(got)
+
     def _auto_check(self, title):
         """Updates and Startup have no start screen: the first time one is opened, it checks."""
         try:
@@ -26565,7 +26615,7 @@ class App(tk.Tk):
             st = self.startup
             if not getattr(st, "_auto_done", False) and not st.scanning and st.enabled:
                 st._auto_done = True
-                st.start_scan()
+                st.start_scan(quiet=bool(st.entries))     # (a saved list is showing: just refresh it)
 
     def _menu_outside(self, _e):
         m = getattr(self, "_orbit_menu", None)
@@ -28297,6 +28347,42 @@ def sprite_png(key):
         if key[0] in table:
             return table[key[0]][key[1]]["png"]
     raise KeyError(key)
+
+
+RESULTS_MAX_AGE = 7 * 86400     # saved Updates results older than this are checked again
+
+
+def results_cache_path():
+    base = os.path.dirname(settings_path() or os.path.join(tempfile.gettempdir(), "x"))
+    return os.path.join(base, "results-cache.json")
+
+
+_results_lock = threading.Lock()
+
+
+def results_load():
+    """The saved results of the last checks: {key: {"t": time, ...}} ({} if none or unreadable)."""
+    try:
+        with open(results_cache_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def results_save(key, payload):
+    """Remember one page's results (written to a temporary file, then swapped in)."""
+    with _results_lock:
+        try:
+            data = results_load()
+            data[key] = dict(payload, t=time.time())
+            path = results_cache_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(data, fh, default=str)
+            os.replace(path + ".tmp", path)
+        except (OSError, TypeError, ValueError):
+            pass
 
 
 def avoid_cpus():
