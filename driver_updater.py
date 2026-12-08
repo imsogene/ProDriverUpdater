@@ -584,6 +584,22 @@ def make_borderless(win):
         return False
 
 
+def set_frame_colour(win, colour):
+    """Colour the strip Windows still paints along the top of a borderless window's resize
+    frame (in the title bar's colour, so a light line otherwise). Give it the page's own
+    background so it disappears. Windows 11 only; ignored elsewhere."""
+    if getattr(win, "_frame_colour", None) == colour:
+        return
+    win._frame_colour = colour
+    try:
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        r, g, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+        ref = ctypes.c_uint(r | (g << 8) | (b << 16))                 # COLORREF: 0x00BBGGRR
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(ref), 4)   # DWMWA_CAPTION_COLOR
+    except Exception:
+        pass
+
+
 def set_titlebar_dark(win, dark):
     """Dark/light title bar on Windows 10 (2004+) and 11. Silently ignored elsewhere.
     Only when it changes: its update_idletasks makes the whole window finish every pending
@@ -841,12 +857,46 @@ class AAPainter:
         """A filled polygon; smooth=True rounds it like create_polygon(smooth=True)."""
         self.ops.append(("poly", tuple(pts), fill, outline, width, smooth, alpha))
 
-    def sprite(self, key, x0, y0, size, pivot=(0.5, 0.5), angle=0.0, sx=1.0, sy=1.0, grey=0.0, fade=1.0, bg=None):
+    def sprite(self, key, x0, y0, size, pivot=(0.5, 0.5), angle=0.0, sx=1.0, sy=1.0, grey=0.0, fade=1.0, bg=None,
+               hold=False):
         """A picture from sprite_bitmap(key), drawn in the square (x0, y0, size). It is
         turned `angle` degrees (anticlockwise, like arc()) and stretched sx, sy round its
         `pivot` (fractions of the square). grey (0..1): drained of colour and pulled towards
-        `bg`, the way the cards grey their shapes; fade (0..1): see-through."""
-        self.ops.append(("sprite", key, x0, y0, size, pivot, angle, sx, sy, grey, fade, bg))
+        `bg`, the way the cards grey their shapes; fade (0..1): see-through. hold=True (pivot
+        in the middle, no grey or fade): the turned, stretched picture is made once and kept,
+        then only copied while it stays the same size, for big pictures drawn every frame."""
+        self.ops.append(("held" if hold else "sprite", key, x0, y0, size, pivot, angle, sx, sy, grey, fade, bg))
+
+    _helds = {}                                                        # look -> (bitmap, buffer, w, h)
+
+    @classmethod
+    def _held_bitmap(cls, gp, key, x0, y0, size, angle, sx, sy):
+        """sprite(key, ...) turned and stretched round its middle into a see-through bitmap of
+        its own, its top-left at whole pixel (ix, iy); the last few are kept."""
+        cx, cy = x0 + size / 2, y0 + size / 2
+        ca, sa = abs(math.cos(math.radians(angle))), abs(math.sin(math.radians(angle)))
+        w0, h0 = size * sx, size * sy
+        bw, bh = int(math.ceil(w0 * ca + h0 * sa)) + 4, int(math.ceil(w0 * sa + h0 * ca)) + 4
+        ix, iy = int(math.floor(cx - bw / 2)), int(math.floor(cy - bh / 2))
+        look = (key, round(size, 1), round(angle, 2), round(sx, 4), round(sy, 4),
+                round((cx - ix) * 4) / 4, round((cy - iy) * 4) / 4)
+        hit = cls._helds.get(look)
+        if hit is None:
+            if len(cls._helds) >= 4:                                   # (a few sizes while zooming)
+                for bmp, _buf, _w, _h in cls._helds.values():
+                    gp.DisposeImage(bmp)
+                cls._helds.clear()
+            buf = (ctypes.c_ubyte * (bw * bh * 4))()                   # transparent
+            bmp, g = ctypes.c_void_p(), ctypes.c_void_p()
+            if gp.CreateBitmapFromScan0(bw, bh, bw * 4, 0x000E200B, buf, ctypes.byref(bmp)) != 0:
+                return None, ix, iy
+            gp.GetImageGraphicsContext(bmp, ctypes.byref(g))
+            gp.SetPixelOffsetMode(g, 4)
+            AAPainter()._paint(gp, g, ("sprite", key, x0 - ix, y0 - iy, size, (0.5, 0.5), angle, sx, sy,
+                                       0.0, 1.0, None))
+            gp.DeleteGraphics(g)
+            hit = cls._helds[look] = (bmp, buf, bw, bh)
+        return hit, ix, iy
 
     _sprites = {}                                                      # key -> [levels] or None
 
@@ -1010,7 +1060,7 @@ class AAPainter:
             elif kind == "rradial":
                 xs += [op[1] - 2, op[3] + 2]
                 ys += [op[2] - 2, op[4] + 2]
-            elif kind == "sprite":                                     # turned/stretched: be generous
+            elif kind in ("sprite", "held"):                           # turned/stretched: be generous
                 _, _k, x0, y0, size, _pv, _a, sx, sy = op[:9]
                 grow = size * (max(1.0, sx, sy) * 0.5 + 0.25)
                 xs += [x0 + size / 2 - grow, x0 + size / 2 + grow]
@@ -1067,6 +1117,16 @@ class AAPainter:
                 gp.SetInterpolationMode(g, 5)                          # nearest: a 1:1 copy, no blur
                 gp.DrawImageRectI(g, bmp, ix, iy, w, h)
                 gp.SetInterpolationMode(g, 0)
+            elif kind == "held":
+                _, key, x0, y0, size, _pv, angle, sx, sy = op[:9]
+                if self.sprite_bitmap(gp, key) is None:
+                    return
+                hit, ix, iy = self._held_bitmap(gp, key, x0, y0, size, angle, sx, sy)
+                if hit is not None:
+                    bmp, _buf, w, h = hit
+                    gp.SetInterpolationMode(g, 5)                      # nearest: a 1:1 copy, no blur
+                    gp.DrawImageRectI(g, bmp, ix, iy, w, h)
+                    gp.SetInterpolationMode(g, 0)
             elif kind == "sprite":
                 _, key, x0, y0, size, (pvx, pvy), angle, sx, sy, grey, fade, bg = op
                 hit = self.sprite_bitmap(gp, key)
@@ -14403,15 +14463,6 @@ def fmt_when(ts):
 
 
 POWER_ICONS = {"shutdown": "power", "restart": "refresh", "sleep": "moon", "hibernate": "snow"}
-# each action's own colour: (dark theme, light theme)
-POWER_COLOURS = {"power": ("#f87171", "#dc2626"), "refresh": ("#60a5fa", "#2563eb"),
-                 "moon": ("#facc15", "#d97706"), "snow": ("#67e8f9", "#0891b2")}
-
-
-def power_colour(kind, theme):
-    """The colour of a power action's icon (POWER_COLOURS) in the given theme."""
-    pair = POWER_COLOURS.get(kind)
-    return (pair[1] if theme == "light" else pair[0]) if pair else None
 
 
 def draw_power_icon(cv, kind, cx, cy, s, col, bg):
@@ -14527,9 +14578,8 @@ class DropList(tk.Toplevel):
                 if i == self.hot:
                     p.rrect(px(6), y0 + px(2), W - px(6), y1 - px(2), px(9), fill=blend(bg, c["accent"], 0.16))
                 ink = c["accent"] if on else c["text"]
-                if icon:                                  # in its own colour
-                    draw_power_icon(cv, icon, px(26), (y0 + y1) / 2, px(18),
-                                    power_colour(icon, self.app.theme) or ink,
+                if icon:                                  # solid, in the text's colour
+                    draw_power_icon(cv, icon, px(26), (y0 + y1) / 2, px(18), c["text"],
                                     bg if i != self.hot else blend(bg, c["accent"], 0.16))
                 cv.create_text(px(46) if icon else px(18), (y0 + y1) / 2, text=label, anchor="w", font=self.f, fill=ink)
                 if on:
@@ -15037,9 +15087,7 @@ class ShutdownView(tk.Canvas):
             if key == "action":
                 a_now = t.scheduled_action if armed else t.action.get()
                 fill_bg = blend(bg, c["surface"], 0.6)
-                icol = power_colour(POWER_ICONS[a_now], self.app.theme) or ink
-                draw_power_icon(self, POWER_ICONS[a_now], x0 + px(24), fcy, px(19),
-                                blend(fill_bg, icol, 0.45) if lock else icol, fill_bg)
+                draw_power_icon(self, POWER_ICONS[a_now], x0 + px(24), fcy, px(19), ink, fill_bg)
                 self.create_text(x0 + px(44), fcy, text=POWER_ACTIONS[a_now][1], anchor="w", font=self.f_field,
                                  fill=ink)
                 draw_info_icon(self, "chev_down", x1 - px(22), fcy, px(18), ink)
@@ -15067,15 +15115,6 @@ class ShutdownView(tk.Canvas):
                    px(1.8))
         self.create_text(cx + px(10), icy, text=label, font=self.f_btn, fill=ink)
         self._hits["go"] = (bx0, by0, bx1, by1)
-
-        # what will happen
-        what = POWER_ACTIONS[action][2]
-        note = (f"When the time comes, Windows {what} - save your work before then."
-                if action in ("shutdown", "restart") else
-                f"When the time comes, Windows {what}.")
-        self.create_text(cx, by1 + px(22), text=note, font=self.f_note,
-                         fill=c["warn"] if action in ("shutdown", "restart") else c["muted"],
-                         width=W - px(40), justify="center")
 
 
 class ShutdownTab(ttk.Frame):
@@ -21770,6 +21809,10 @@ def draw_gear_glyph(cv, cx, cy, s, col, width):
     cv.create_oval(cx - s * 0.12, cy - s * 0.12, cx + s * 0.12, cy + s * 0.12, fill="", outline=col, width=width)
 
 
+BLACKHOLE_SIZE = (800, 360)      # planet_blackhole's picture (tools/bake_blackhole.py)
+BLACKHOLE_SHADOW = 80            # its shadow's radius in that picture, in pixels
+
+
 HOLE_PLANETS = (   # Welcome's planets: section, its planet, one line on what it holds
     ("Clean", "ocean", "Free up space: caches, temp files and old installers"),
     ("Apps", "rust", "Uninstall programs, keep them up to date and choose what starts with Windows"),
@@ -21934,7 +21977,6 @@ class BlackHoleWelcome(tk.Canvas):
 
         hx, hy = view(*C)
         rh = U * 0.52 * s                                    # the hole's dark middle
-        hot = ("#fff4dc", "#ffcf85", "#ff9a3c", "#c2461a") if dark else ("#fff1d6", "#ffbf66", "#f08a2a", "#b03c12")
         with AALayer(self, self._img, bg) as p:
             # the sky
             if self._stars_for != (W, H):
@@ -21948,44 +21990,7 @@ class BlackHoleWelcome(tk.Canvas):
                 x, y = C[0] + (sx - C[0]) * (1 + 0.08 * k), C[1] + (sy - C[1]) * (1 + 0.08 * k)
                 p.oval(x - d, y - d, x + d, y + d, fill=blend(bg, "#e6ecff" if dark else "#6b6f85", 0.15 + 0.35 * tw),
                        smooth=False)
-            # its glow
-            for g in range(10, 0, -1):
-                r = rh * (1.0 + 0.17 * g)
-                p.oval(hx - r, hy - r, hx + r, hy + r, fill=hot[2], alpha=0.018 * (1 + 0.15 * math.sin(t * 1.3)))
-            breathe = 0.92 + 0.08 * math.sin(t * 0.9)
-
-            def ring_pt(a, u):
-                x, y = a * math.cos(u), a * 0.24 * math.sin(u)
-                return hx + x * ca - y * sa, hy + x * sa + y * ca
-
-            def disc(front):
-                """The swirling disc: smooth bands from hot white inside to dim red outside,
-                and clumps of light running round it (the inner ones faster)."""
-                rings = 18
-                t0 = 0.0 if front else math.pi
-                for j in reversed(range(rings)):            # outside in: the hot inner bands on top
-                    f = j / (rings - 1)
-                    a = rh * (1.35 + 1.75 * f)
-                    base = blend(blend(hot[0], hot[1], min(1, f * 2)), hot[3], max(0.0, f * 1.5 - 0.5))
-                    lum = (1 - f * 0.82) * (0.85 if front else 0.62) * breathe
-                    pts = []
-                    for q in range(37):
-                        pts += ring_pt(a, t0 + math.pi * q / 36)
-                    p.line(pts, blend(bg, base, max(0.04, min(1.0, lum))), max(1.0, rh * 0.2), cap="round")
-                for q in range(16):                         # the clumps
-                    f = (q * 0.618) % 1.0
-                    a = rh * (1.45 + 1.6 * f)
-                    u = (q * 2.39 + t * (1.5 - 1.0 * f)) % (2 * math.pi)
-                    if (u < math.pi) != front:
-                        continue
-                    x, y = ring_pt(a, u)
-                    d = rh * (0.05 + 0.03 * (1 - f))
-                    for g, al in ((1.8, 0.07), (1.0, 0.16)):  # a soft blur round a brighter middle
-                        p.oval(x - d * g * 2.4, y - d * g, x + d * g * 2.4, y + d * g, fill=hot[0],
-                               alpha=al * (1 - f * 0.6))
-
-            # far side of the disc, behind the hole
-            disc(False)
+            sh = rh * 1.2                                    # the hole's shadow's radius on screen
             # the planets behind the hole
             spots = []
             order = sorted(range(n), key=lambda i: world(i)[2])
@@ -22003,19 +22008,13 @@ class BlackHoleWelcome(tk.Canvas):
             for i in order:
                 if world(i)[2] < 0:
                     planet(i)
-            # the hole: the bent light of the far side over its top, its dark middle, a thin
-            # bright ring right at its edge
-            for j in range(6):
-                f = j / 5
-                r = rh * (1.08 + 0.22 * f)
-                col = blend(bg, blend(hot[0], hot[2], f), 0.85 - 0.6 * f)
-                wd = max(1.0, rh * 0.07 * (1 - 0.5 * f))
-                p.arc(hx - r, hy - r, hx + r, hy + r, 8, 164, col, wd, cap="round")          # over the top
-                p.arc(hx - r, hy - r, hx + r, hy + r, 200, 140, blend(bg, col, 0.45), wd * 0.7, cap="round")
-            p.oval(hx - rh * 1.04, hy - rh * 1.04, hx + rh * 1.04, hy + rh * 1.04, fill=hot[0], alpha=0.9)
-            p.oval(hx - rh, hy - rh, hx + rh, hy + rh, fill="#020203")
-            # near side of the disc, over the hole
-            disc(True)
+            # the hole itself: NASA's picture of one seen almost edge-on (its disc's far side
+            # bent up over the top by its pull, its underside bent round below), tilted like
+            # the orbits; its shadow is solid, so the planets behind are hidden
+            tilt, q = -math.degrees(ORBIT_TILT), sh / BLACKHOLE_SHADOW
+            size = BLACKHOLE_SIZE[0] * q
+            p.sprite(("planet_blackhole", "art"), hx - size / 2, hy - size / 2, size, angle=tilt,
+                     sy=BLACKHOLE_SIZE[1] / BLACKHOLE_SIZE[0], hold=True)
             for i in order:
                 if world(i)[2] >= 0:
                     planet(i)
@@ -22324,7 +22323,7 @@ ABOUT_PLANETS = (   # the About panel: planet (PLANET_ART), its name, its colour
 )
 ABOUT_TAGLINE = "A small world turning, calm and true;\na quiet keeper watching over you."
 ABOUT_CREDITS = ("Planet maps: Solar System Scope (solarsystemscope.com), CC BY 4.0, from NASA data. "
-                 "Earth: NASA Blue Marble.")
+                 "Earth: NASA Blue Marble. Black hole: NASA Goddard Space Flight Center / Jeremy Schnittman.")
 
 
 class AboutPanel(tk.Canvas):
@@ -27927,6 +27926,7 @@ class App(tk.Tk):
         if hasattr(self, "welcome"):
             page_job(self.welcome, lambda c: self.welcome._draw())
         set_titlebar_dark(self, name == "dark")
+        set_frame_colour(self, c["bg"])
         self._apply_glass()
         self._recolor_later = later               # (replaces what was put off before: it is all here)
 

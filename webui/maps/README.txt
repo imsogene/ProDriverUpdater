@@ -22,6 +22,12 @@ from Wikimedia Commons (Solarsystemscope_texture_2k_<planet>.jpg):
   venus_atmosphere_2k.jpg  (from solarsystemscope.com/textures/download/2k_venus_atmosphere.jpg; the cloud
   tops; baked by tools/bake_venus.py)
 
+Black hole (the Orbit page): NASA Goddard Space Flight Center / Jeremy Schnittman, Scientific
+Visualization Studio item 13326 (https://svs.gsfc.nasa.gov/13326), public domain:
+
+  nasa_black_hole_edge_on.jpg  (BH_Accretion_Disk_Sim_360_4k_Prores.00001_print.jpg; baked by
+  tools/bake_blackhole.py)
+
 Credits to show in the app (for example in Settings > About):
   "Earth imagery: NASA Visible Earth / Blue Marble."
   "Planet textures: Solar System Scope (solarsystemscope.com), CC BY 4.0."
