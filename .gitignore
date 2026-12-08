@@ -8,6 +8,7 @@ dist/
 *.spec
 DriverUpdater.exe
 Orbit.exe
+/Orbit/
 
 # OS / editor
 .DS_Store

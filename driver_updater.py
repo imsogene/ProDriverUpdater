@@ -88,14 +88,17 @@ FONT = "Segoe UI"       # body text  -> Inter when available
 
 
 # --------------------------------------------------------------------------
-# Updating the app itself, from the newest release on GitHub. A release carries the built
-# Orbit.exe and Orbit.exe.sha256 (make them with release.ps1; it also attaches the same files
-# as DriverUpdater.exe for copies from before the rename, 1.2.0 and older). The app
-# compares versions, downloads the new exe, checks it, and swaps it in while closed.
+# Updating the app itself, from the newest release on GitHub. A release carries Orbit.zip and
+# Orbit.zip.sha256 (the folder build: Orbit.exe and its _internal folder), and the single-file
+# Orbit.exe and Orbit.exe.sha256 for copies built before the folder (release.ps1 makes them all;
+# it also attaches the single file as DriverUpdater.exe for copies from before the rename, 1.2.0
+# and older). The app compares versions, downloads its kind of build, checks it, and swaps it
+# in while closed.
 # --------------------------------------------------------------------------
 # Don't rename the GitHub repo: copies from before 1.3.0 only accept downloads from this one.
 UPDATE_REPO = "imsogene/ProDriverUpdater"
 UPDATE_ASSET = "Orbit.exe"
+UPDATE_ASSET_ZIP = "Orbit.zip"                # the folder build
 UPDATE_ASSET_OLD = "DriverUpdater.exe"         # the name releases used before the rename
 UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 UPDATE_PAGE = f"https://github.com/{UPDATE_REPO}/releases"
@@ -114,6 +117,11 @@ class UpdateError(Exception):
 def is_frozen_app():
     """True when running as the built Orbit.exe (which can replace itself)."""
     return bool(getattr(sys, "frozen", False)) and sys.executable.lower().endswith(".exe")
+
+
+def is_folder_app():
+    """True for the folder build: Orbit.exe with its files in _internal beside it."""
+    return is_frozen_app() and os.path.isdir(os.path.join(os.path.dirname(sys.executable), "_internal"))
 
 
 def release_notes_lines(body, limit=4):
@@ -155,6 +163,8 @@ def fetch_latest_release(timeout=15):
         raise UpdateError("fail", f"The newest release has no version number in its tag ({tag or 'none'}).")
     assets = {str(a.get("name", "")).lower(): a for a in rel.get("assets") or []}
     name = UPDATE_ASSET.lower() if UPDATE_ASSET.lower() in assets else UPDATE_ASSET_OLD.lower()
+    if is_folder_app():                           # the folder build updates from the zip (if there is one)
+        name = UPDATE_ASSET_ZIP.lower() if UPDATE_ASSET_ZIP.lower() in assets else ""
     exe = assets.get(name)
     sha = assets.get(name + ".sha256")
     published = None
@@ -179,11 +189,13 @@ def download_update(rel, progress, cancelled):
     SHA-256 published with it). progress(done, total); cancelled() -> True stops it.
     Returns the file's path. Raises UpdateError."""
     url = rel.get("url") or ""
-    if not url.startswith(UPDATE_DOWNLOAD_PREFIX) or not url.lower().endswith(".exe"):
-        raise UpdateError("bad", f"The release has no {UPDATE_ASSET} to download.")
+    ext = ".zip" if is_folder_app() else ".exe"
+    if not url.startswith(UPDATE_DOWNLOAD_PREFIX) or not url.lower().endswith(ext):
+        raise UpdateError("bad", f"The release has no {UPDATE_ASSET_ZIP if ext == '.zip' else UPDATE_ASSET} "
+                                 "to download.")
     folder = os.path.join(tempfile.gettempdir(), "ProDriverUpdater-update")
     os.makedirs(folder, exist_ok=True)
-    dest = os.path.join(folder, f"Orbit-{re.sub(r'[^0-9A-Za-z.]', '', rel['version'])}.exe")
+    dest = os.path.join(folder, f"Orbit-{re.sub(r'[^0-9A-Za-z.]', '', rel['version'])}{ext}")
     part = dest + ".part"
     digest, done = hashlib.sha256(), 0
     headers = {"User-Agent": f"Orbit/{APP_VERSION}"}
@@ -197,8 +209,9 @@ def download_update(rel, progress, cancelled):
                 chunk = r.read(256 * 1024)
                 if not chunk:
                     break
-                if done == 0 and not chunk.startswith(b"MZ"):
-                    raise UpdateError("bad", "The download isn't a Windows program, so it was not used.")
+                if done == 0 and not chunk.startswith(b"PK" if ext == ".zip" else b"MZ"):
+                    raise UpdateError("bad", "The download isn't " + ("a zip of Orbit" if ext == ".zip" else
+                                             "a Windows program") + ", so it was not used.")
                 f.write(chunk)
                 digest.update(chunk)
                 done += len(chunk)
@@ -228,15 +241,96 @@ def download_update(rel, progress, cancelled):
             pass
 
 
+def unpack_update(zip_path):
+    """The folder build's update: unpack Orbit.zip beside it and return the folder that holds
+    Orbit.exe and _internal (checked: both there, nothing outside the folder). Raises UpdateError."""
+    out = os.path.splitext(zip_path)[0]
+    try:
+        if os.path.isdir(out):
+            shutil.rmtree(out, ignore_errors=True)
+        with zipfile.ZipFile(zip_path) as z:
+            root = os.path.realpath(out)
+            for n in z.namelist():                     # (no paths that climb out of the folder)
+                if not os.path.realpath(os.path.join(out, n)).startswith(root + os.sep):
+                    raise UpdateError("bad", "The update's zip has an unexpected file in it, so it was not used.")
+            z.extractall(out)
+    except (zipfile.BadZipFile, OSError) as e:
+        raise UpdateError("bad", f"The update couldn't be unpacked ({e}).")
+    for cand in (out, os.path.join(out, "Orbit")):
+        if os.path.isfile(os.path.join(cand, "Orbit.exe")) and os.path.isdir(os.path.join(cand, "_internal")):
+            return cand
+    raise UpdateError("bad", "The update's zip doesn't hold Orbit.exe and its _internal folder.")
+
+
+def install_folder_update(new_dir, wait_pid=None):
+    """Start a helper that waits for this app to close, moves Orbit.exe and _internal aside, moves
+    the new ones in (putting the old ones back if that fails), starts Orbit and tidies up."""
+    wait_pid = int(wait_pid or os.getpid())
+    app_dir = os.path.dirname(sys.executable)
+    if not os.access(app_dir, os.W_OK):
+        raise UpdateError("fail", "Windows won't let the app replace its own files in this folder.")
+    helper = os.path.join(os.path.dirname(new_dir), "install-update.cmd")
+    script = "\r\n".join([
+        "@echo off", "setlocal",
+        f'set "APP={app_dir}"', f'set "NEW={new_dir}"', f'set "PID={wait_pid}"',
+        "set /a W=0", "set /a TRIES=0",
+        ":waitpid", "set /a W+=1",
+        "if %W% GTR 120 goto move",
+        'tasklist /FI "PID eq %PID%" /NH 2>nul | find " %PID% " >nul',
+        "if errorlevel 1 goto move",
+        "ping -n 2 127.0.0.1 >nul", "goto waitpid",
+        ":move", "set /a TRIES+=1",
+        'if exist "%APP%\\_internal.old" rmdir /s /q "%APP%\\_internal.old" >nul 2>nul',
+        'if exist "%APP%\\Orbit.exe.old" del /f /q "%APP%\\Orbit.exe.old" >nul 2>nul',
+        'move /y "%APP%\\Orbit.exe" "%APP%\\Orbit.exe.old" >nul 2>nul',
+        "if errorlevel 1 goto retry",
+        'move /y "%APP%\\_internal" "%APP%\\_internal.old" >nul 2>nul',
+        'if errorlevel 1 (move /y "%APP%\\Orbit.exe.old" "%APP%\\Orbit.exe" >nul 2>nul & goto retry)',
+        'move /y "%NEW%\\_internal" "%APP%\\_internal" >nul 2>nul',
+        "if errorlevel 1 goto putback",
+        'move /y "%NEW%\\Orbit.exe" "%APP%\\Orbit.exe" >nul 2>nul',
+        "if errorlevel 1 goto putback",
+        "goto start",
+        ":retry",
+        "if %TRIES% GEQ 60 goto start",
+        "ping -n 2 127.0.0.1 >nul", "goto move",
+        ":putback",
+        'if exist "%APP%\\_internal" rmdir /s /q "%APP%\\_internal" >nul 2>nul',
+        'move /y "%APP%\\_internal.old" "%APP%\\_internal" >nul 2>nul',
+        'if exist "%APP%\\Orbit.exe" del /f /q "%APP%\\Orbit.exe" >nul 2>nul',
+        'move /y "%APP%\\Orbit.exe.old" "%APP%\\Orbit.exe" >nul 2>nul',
+        ":start",
+        'start "" "%APP%\\Orbit.exe"',
+        "ping -n 4 127.0.0.1 >nul",
+        'rmdir /s /q "%APP%\\_internal.old" >nul 2>nul',
+        'del /f /q "%APP%\\Orbit.exe.old" >nul 2>nul',
+        'rmdir /s /q "%NEW%" >nul 2>nul',
+        '(goto) 2>nul & del "%~f0"', ""])
+    try:
+        with open(helper, "w", encoding="oem", newline="") as f:
+            f.write(script)
+    except (UnicodeEncodeError, LookupError):
+        raise UpdateError("fail", "The app's folder name has characters the installer can't use.")
+    except OSError as e:
+        raise UpdateError("fail", f"Couldn't prepare the installer ({e}).")
+    try:
+        subprocess.Popen(["cmd.exe", "/c", helper], creationflags=CREATE_NO_WINDOW | 0x00000200,
+                         close_fds=True, cwd=os.path.dirname(new_dir))
+    except OSError as e:
+        raise UpdateError("fail", f"Couldn't start the installer ({e}).")
+
+
 def install_update(new_exe, wait_pid=None):
     """Start a small helper that waits for this app to close, swaps the new exe in (putting
     the old one back if anything fails) and starts it. The caller then closes the app.
     Only for the built exe (see is_frozen_app). wait_pid: the process to wait for (this
     one). Raises UpdateError."""
-    wait_pid = int(wait_pid or os.getpid())
-    target = sys.executable
     if not is_frozen_app():
         raise UpdateError("fail", "Updating replaces Orbit.exe; this copy runs from source.")
+    if is_folder_app() and new_exe.lower().endswith(".zip"):
+        return install_folder_update(unpack_update(new_exe), wait_pid)
+    wait_pid = int(wait_pid or os.getpid())
+    target = sys.executable
     if not (os.path.isfile(new_exe) and os.access(os.path.dirname(target) or ".", os.W_OK)):
         raise UpdateError("fail", "Windows won't let the app replace its own file in this folder.")
     helper = os.path.join(os.path.dirname(new_exe), "install-update.cmd")

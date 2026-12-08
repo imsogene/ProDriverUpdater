@@ -1,6 +1,13 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+rem  build_exe.bat           Orbit as a folder: Orbit\Orbit.exe with its files beside it in
+rem                          Orbit\_internal. It opens quicker than a single exe, which unpacks
+rem                          itself to a temporary folder every time it starts.
+rem  build_exe.bat onefile   one self-contained Orbit.exe (release.ps1 publishes it for copies
+rem                          from before the folder build, so they can still update)
+set "MODE=folder"
+if /i "%~1"=="onefile" set "MODE=onefile"
 title Build Orbit.exe
 
 echo ============================================
@@ -51,7 +58,9 @@ if "%NUMBER_OF_PROCESSORS%"=="32" set "AFF=start "" /b /wait /affinity FFFFFFCF"
 set "TRIES=0"
 :build
 set /a TRIES+=1
-%AFF% %PY% -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin ^
+set "PACK=--onedir --contents-directory _internal"
+if "%MODE%"=="onefile" set "PACK=--onefile"
+%AFF% %PY% -m PyInstaller --noconfirm --clean %PACK% --windowed --uac-admin ^
     --name Orbit %ICON% ^
     --hidden-import win32com.client --hidden-import pythoncom --hidden-import pywintypes --hidden-import win32timezone ^
     driver_updater.py
@@ -66,16 +75,33 @@ if errorlevel 1 (
 
 echo.
 echo [3/3] Finishing up...
-copy /y "dist\Orbit.exe" "Orbit.exe" >nul
-if errorlevel 1 goto :fail
+if "%MODE%"=="onefile" (
+    copy /y "dist\Orbit.exe" "Orbit.exe" >nul
+    if errorlevel 1 goto :fail
+    goto :tidy
+)
+rem The folder build replaces Orbit\ (a running Orbit from it must be closed first)
+robocopy "dist\Orbit" "Orbit" /MIR /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 (
+    echo Couldn't copy the build into the Orbit folder. Is Orbit open? Close it and run this again.
+    goto :fail
+)
+rem (the single-file exe from earlier builds is replaced by the folder)
+if exist "Orbit.exe" del /q "Orbit.exe" >nul 2>nul
+:tidy
 rmdir /s /q build 2>nul
 rmdir /s /q dist 2>nul
 del /q Orbit.spec 2>nul
 
 echo.
 echo ============================================
-echo   Done!  Orbit.exe is in this folder:
-echo   %~dp0
+if "%MODE%"=="onefile" (
+    echo   Done!  Orbit.exe is in this folder:
+    echo   %~dp0
+) else (
+    echo   Done!  Orbit is in this folder ^(run Orbit.exe in it^):
+    echo   %~dp0Orbit\
+)
 echo ============================================
 echo.
 echo Double-click it. Windows will ask for Administrator permission.
