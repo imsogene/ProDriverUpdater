@@ -9756,10 +9756,11 @@ class ResultsDetail(tk.Canvas):
 
 class DriverResults:
     """The Drivers page's results panel (see ResultsPanel): available updates grouped by the
-    kind of device, the installed drivers, and the Intel Wi-Fi check. It reads the page's
-    own state (app.updates, app.selected, the install status per row) and calls its actions."""
+    kind of device, and the installed drivers (a newer Intel Wi-Fi driver is one of the
+    updates). It reads the page's own state (app.updates, app.selected, the install status per
+    row) and calls its actions."""
 
-    TABS = ("Updates", "Installed", "Intel Wi-Fi")
+    TABS = ("Updates", "Installed")
 
     def __init__(self, app):
         self.app = app
@@ -9972,7 +9973,7 @@ class DriverResults:
         a = self.app
         self.view, self.sel = i, None
         a.drv_panel.list.top = 0.0
-        a.drv_panel.set_body(a.intel_body if i == 2 else None)
+        a.drv_panel.set_body(None)
         a.drv_panel.refresh()
 
 
@@ -25830,8 +25831,8 @@ class App(tk.Tk):
             self._drv_panel_sync()
         self.seg_tabs.set_count = set_count
 
-        # Tab 3: Intel Wi-Fi (shown inside the results panel, in place of its list)
-        nb.add(ttk.Frame(nb), text="Intel Wi-Fi")
+        # (The Intel Wi-Fi panel is no longer a tab: a newer Wi-Fi driver is listed in Updates.
+        # Its widgets are still made, unshown, for the code that fills them.)
         t3 = ttk.Frame(self.drv_panel, style="Card.TFrame", padding=(px(34), px(24)))
         self.intel_body = t3
         t3.columnconfigure(0, weight=1)
@@ -26076,8 +26077,7 @@ class App(tk.Tk):
         return rows
 
     def _intel_badge(self, text, kind=None):
-        """Short Intel Wi-Fi status after the tab's name (it used to be a summary card)."""
-        self.seg_tabs.set_count(2, text, kind)
+        """(The Intel Wi-Fi tab is gone: its findings are in Updates.)"""
 
     # ---- Drivers page: Installed tab ---------------------------------------------
     def _inst_search(self):
@@ -27784,10 +27784,12 @@ class App(tk.Tk):
                 self.log(f"Intel's latest Wi-Fi package: {intel_latest['version']}")
             except IntelBlocked as e:
                 intel_err = e
-                self.log(f"{e} - compare versions by hand on the Intel Wi-Fi tab.")
+                self.log(f"{e} - the Wi-Fi driver couldn't be compared this time.")
             except Exception as e:
                 intel_err = e
                 self.log(f"Intel Wi-Fi check failed: {e}")
+            if intel_latest:
+                self._intel_wifi_update(intel_adapters, intel_latest, updates)
         self.ui(lambda: self._drv_step("intel", *intel))
         if cancel.is_set():
             self.ui(self._drv_aborted)
@@ -27804,6 +27806,25 @@ class App(tk.Tk):
             return
         self.ui(lambda: self._scan_done(installed, updates, errors,
                                         intel_adapters, intel_latest, intel_err))
+
+    def _intel_wifi_update(self, adapters, latest, updates):
+        """Intel's newest Wi-Fi package against the installed Wi-Fi driver: when it is newer, the
+        adapter is listed in Updates (installed with Intel's own package installer), unless
+        Windows Update or Intel's catalog already offers a driver for it."""
+        latest_t = version_tuple(latest["version"])
+        offered = {(u.get("model") or "").lower() for u in updates}
+        for a in adapters:
+            name = a.get("DeviceName") or "Intel Wi-Fi adapter"
+            have = a.get("DriverVersion") or ""
+            if not have or version_tuple(have) >= latest_t or name.lower() in offered:
+                continue
+            self.log(f"Intel Wi-Fi: {name} has {have}, Intel's package is {latest['version']}")
+            updates.append({
+                "id": f"intelwifi:{name}:{latest['version']}", "source": "intelwifi", "vendor": latest,
+                "installed": have, "title": f"Intel - Net - {latest['version']}", "manufacturer": "Intel",
+                "model": name, "klass": "Net", "date": a.get("DriverDate") or "", "size": latest.get("size"),
+                "note": f"installed {have} \u00b7 Intel's Wi-Fi package"})
+            offered.add(name.lower())
 
     def _nvidia_check(self, installed, updates):
         """Ask NVIDIA for the newest driver for this PC's NVIDIA card; a newer one than the
@@ -28274,6 +28295,10 @@ class App(tk.Tk):
                     path = download_nvidia_installer(info, progress)
                 elif src == "intel":
                     path = download_intel_package(info, progress)
+                elif src == "intelwifi":
+                    path, verified = download_intel_installer(info, progress)
+                    if not verified:
+                        self.log("Note: Intel's page gave no checksum, so the download couldn't be verified.")
                 else:
                     path = download_amd_installer(info, progress)
                 self.log(f"Downloaded and checked {path}. Starting {maker}'s installer...")

@@ -574,7 +574,7 @@ def _require_signer(path, words, company, cleanup=None):
                            f"({probe[0].get('verified')}), so it was deleted.")
 
 
-VENDOR_SOURCES = {"nvidia": "NVIDIA", "intel": "Intel", "amd": "AMD"}   # updates installed by their maker's installer
+VENDOR_SOURCES = {"nvidia": "NVIDIA", "intel": "Intel", "intelwifi": "Intel", "amd": "AMD"}   # updates installed by their maker's installer
 
 
 # --------------------------------------------------------------------------
@@ -3906,6 +3906,10 @@ def load_settings():
                         for p, d in list(skip.items())[:20] if isinstance(d, dict)}
     if saved.get("check_plan") in CHECK_PLANS:
         data["check_plan"] = saved["check_plan"]
+    cpus = saved.get("avoid_cpus")               # logical CPUs this PC's Orbit stays off (see avoid_cpus)
+    if isinstance(cpus, list):
+        data["avoid_cpus"] = sorted({int(n) for n in cpus[:64]
+                                     if isinstance(n, int) and not isinstance(n, bool) and 0 <= n < 1024})
     alerts = saved.get("alerts")
     if isinstance(alerts, dict):
         a = {}
