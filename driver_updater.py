@@ -381,7 +381,8 @@ def install_update(new_exe, wait_pid=None):
     except OSError as e:
         raise UpdateError("fail", f"Couldn't start the installer ({e}).")
 HEAD = "Segoe UI"       # headings, menu, buttons -> Inter when available
-MONO = "Consolas"       # design three's tab bar -> JetBrains Mono when available
+MONO = "Consolas"       # design three's tab bar -> the UI font (Helvetica) when available
+LOG_MONO = "Consolas"   # the scan log box -> JetBrains Mono when available
 SERIF = "Georgia"       # design three's quiet lines -> Source Serif 4 when available
 
 
@@ -406,20 +407,121 @@ def load_embedded_fonts():
             n += 1 if add(path, 0x10, None) else 0
     except Exception:
         pass
+    return n + load_local_fonts()
+
+
+def local_font_dirs():
+    """Folders for fonts this PC's Orbit uses but doesn't ship (Helvetica): a 'fonts' folder
+    beside Orbit.exe, and %LOCALAPPDATA%/Orbit/fonts."""
+    dirs = [os.path.join(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False)
+                                                         else __file__)), "fonts")]
+    if os.environ.get("LOCALAPPDATA"):
+        dirs.append(os.path.join(os.environ["LOCALAPPDATA"], "Orbit", "fonts"))
+    return dirs
+
+
+UI_FAMILY = "Orbit Helvetica"   # Helvetica, renamed: Windows maps the name "Helvetica" to Arial
+
+
+def _font_tables(data):
+    n = struct.unpack(">H", data[4:6])[0]
+    return {data[12 + 16 * i:16 + 16 * i]: (12 + 16 * i,) + struct.unpack(">II", data[20 + 16 * i:28 + 16 * i])
+            for i in range(n)}
+
+
+def font_names(data):
+    """{nameID: text} from a TrueType font's name table (Windows records first)."""
+    t = _font_tables(data)[b"name"]
+    off = t[1]
+    _fmt, count, so = struct.unpack(">HHH", data[off:off + 6])
+    out = {}
+    for i in range(count):
+        pid, _eid, _lid, nid, ln, o = struct.unpack(">HHHHHH", data[off + 6 + 12 * i:off + 18 + 12 * i])
+        raw = data[off + so + o:off + so + o + ln]
+        txt = raw.decode("utf-16-be", "replace") if pid in (0, 3) else raw.decode("mac_roman", "replace")
+        if pid == 3 or nid not in out:
+            out[nid] = txt
+    return out
+
+
+def rename_font(data, family):
+    """A copy of a TrueType font whose family is called `family` (names 1, 4, 6, 16), with a
+    new name table appended and the table directory pointed at it; the glyphs are untouched."""
+    t = _font_tables(data)
+    entry, off, _ln = t[b"name"]
+    names = font_names(data)
+    style = names.get(2, "Regular")
+    full = family if style.lower() in ("regular", "normal", "roman") else f"{family} {style}"
+    new = {1: family, 4: full, 6: (family + "-" + style).replace(" ", ""), 16: family}
+    _fmt, count, so = struct.unpack(">HHH", data[off:off + 6])
+    recs, store = [], b""
+    for i in range(count):
+        pid, eid, lid, nid, ln, o = struct.unpack(">HHHHHH", data[off + 6 + 12 * i:off + 18 + 12 * i])
+        raw = data[off + so + o:off + so + o + ln]
+        if nid in new:
+            raw = new[nid].encode("utf-16-be" if pid in (0, 3) else "mac_roman", "replace")
+        recs.append((pid, eid, lid, nid, len(raw), len(store)))
+        store += raw
+    table = struct.pack(">HHH", 0, len(recs), 6 + 12 * len(recs))
+    table += b"".join(struct.pack(">HHHHHH", *r) for r in recs) + store
+    body = bytearray(data)
+    while len(body) % 4:
+        body += b"\0"
+    new_off = len(body)
+    padded = table + b"\0" * (-len(table) % 4)
+    csum = sum(struct.unpack(">%dI" % (len(padded) // 4), padded)) & 0xFFFFFFFF
+    body += padded
+    struct.pack_into(">III", body, entry + 4, csum, new_off, len(table))
+    return bytes(body)
+
+
+def load_local_fonts():
+    """Register the .ttf/.otf files in local_font_dirs for this process only (Helvetica as
+    UI_FAMILY, see rename_font). Returns how many."""
+    n = 0
+    try:
+        add = ctypes.windll.gdi32.AddFontResourceExW
+        add.argtypes = [ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p]
+        out_dir = os.path.join(tempfile.gettempdir(), "ProDriverUpdater_fonts", "local")
+        for d in local_font_dirs():
+            if not os.path.isdir(d):
+                continue
+            for f in sorted(os.listdir(d)):
+                if not f.lower().endswith(".ttf"):
+                    continue
+                path = os.path.join(d, f)
+                try:
+                    with open(path, "rb") as fh:
+                        data = fh.read()
+                    if font_names(data).get(1, "").strip().lower() == "helvetica":
+                        data = rename_font(data, UI_FAMILY)
+                        os.makedirs(out_dir, exist_ok=True)
+                        path = os.path.join(out_dir, f)
+                        if not (os.path.exists(path) and os.path.getsize(path) == len(data)):
+                            with open(path, "wb") as fh:
+                                fh.write(data)
+                except (OSError, struct.error, KeyError, ValueError):
+                    continue
+                n += 1 if add(path, 0x10, None) else 0
+    except Exception:
+        pass
     return n
 
 
 def setup_fonts(root):
-    """Pick Inter if Tk can see it, otherwise keep Segoe UI."""
-    global FONT, HEAD, MONO, SERIF
+    """The UI's font: Helvetica when this PC has it (installed, or in local_font_dirs), else
+    Arial (what Windows shows for Helvetica). The poems keep their serif and the log box its
+    monospace."""
+    global FONT, HEAD, MONO, SERIF, LOG_MONO
     try:
         have = {f.lower() for f in tkfont.families(root)}
     except Exception:
         have = set()
-    if "inter" in have:
-        FONT = HEAD = "Inter"
+    # this PC's own Helvetica (never shipped), else the bundled copy of its design, else Arial
+    heros = next((f for f in ("TeXGyreHeros", "TeX Gyre Heros") if f.lower() in have), None)
+    FONT = HEAD = MONO = UI_FAMILY if UI_FAMILY.lower() in have else heros or "Arial"
     if "jetbrains mono" in have:
-        MONO = "JetBrains Mono"
+        LOG_MONO = "JetBrains Mono"
     if "source serif 4" in have:
         SERIF = "Source Serif 4"
 
@@ -11723,6 +11825,65 @@ class ResultsFooter(tk.Canvas):
         self.create_text(px(22), cy, anchor="w", text=note, font=self.f_note, fill=c["muted"])
 
 
+PLANET_CACHE_VERSION = 1
+
+
+def planet_cache_dir():
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return os.path.join(base, "Orbit", "cache", "planets")
+
+
+_MAP_CRC = {}
+
+
+def _planet_cache_key(name, size):
+    """What a saved planet depends on: its map, the light and tilt, the size, the format."""
+    crc = _MAP_CRC.get(name)
+    if crc is None:
+        import pdu_maps
+        crc = _MAP_CRC[name] = zlib.crc32("".join(pdu_maps.PLANET_MAPS[name]).encode("ascii"))
+    key = repr((PLANET_CACHE_VERSION, name, int(size), PlanetSpin.TILT, PlanetSpin.LIGHT, crc))
+    return "%08x" % zlib.crc32(key.encode("ascii"))
+
+
+def planet_cache_load(name, size):
+    """(lookup array, shade PNG) saved for this planet and size, or None."""
+    import array as _array
+    path = os.path.join(planet_cache_dir(), f"{name}-{int(size)}-{_planet_cache_key(name, size)}.bin")
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if data[:4] != b"OPC1":
+            return None
+        n_idx, n_png = struct.unpack("<II", data[4:12])
+        idx = _array.array("I")
+        idx.frombytes(zlib.decompress(data[12:12 + n_idx]))
+        png = data[12 + n_idx:12 + n_idx + n_png]
+        if len(png) != n_png:
+            return None
+        os.utime(path)                                  # (recently used: kept when pruning)
+        return idx, png
+    except (OSError, ValueError, struct.error, zlib.error):
+        return None
+
+
+def planet_cache_save(name, size, idx, png):
+    folder = planet_cache_dir()
+    try:
+        os.makedirs(folder, exist_ok=True)
+        z = zlib.compress(idx.tobytes(), 1)
+        path = os.path.join(folder, f"{name}-{int(size)}-{_planet_cache_key(name, size)}.bin")
+        with open(path + ".tmp", "wb") as fh:
+            fh.write(b"OPC1" + struct.pack("<II", len(z), len(png)) + z + png)
+        os.replace(path + ".tmp", path)
+        files = sorted((os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".bin")),
+                       key=os.path.getmtime)
+        for old in files[:-120]:                        # (window sizes come and go: keep the newest)
+            os.remove(old)
+    except OSError:
+        pass
+
+
 class PlanetSpin:
     """A planet turning on its axis, drawn over its still picture (planet_photo, same size):
     the flat map (pdu_maps) is wrapped round the disc and slid along each frame, and a fixed
@@ -11734,7 +11895,9 @@ class PlanetSpin:
     TILT = 0.32
     LIGHT = (-0.48, 0.34, 0.81)
     START = {"rock": 1.57}            # the turn each still picture was made at (bake_planet_sprites)
-    _made = {}                        # (name, size) -> PlanetSpin
+    _made = collections.OrderedDict()   # (name, size) -> PlanetSpin, least recently used first
+    MADE_KEEP = 18                    # (every page's planet, and a few sizes more)
+    _ROWS = {}                        # name -> its map's rows (the same at every size: shared)
 
     @classmethod
     def get(cls, master, name, size):
@@ -11743,10 +11906,11 @@ class PlanetSpin:
         key = (name, int(size))
         sp = cls._made.get(key)
         if sp is None:
-            if len(cls._made) >= 6:                   # (sizes change with the window: keep a few;
-                for k in list(cls._made)[:2]:           # each holds a few MB of lookups)
-                    cls._made.pop(k)
+            while len(cls._made) >= cls.MADE_KEEP:     # (sizes change with the window: the least
+                cls._made.popitem(last=False)           # recently used go first)
             sp = cls._made[key] = PlanetSpin(master, name, int(size))
+        else:
+            cls._made.move_to_end(key)
         now = time.perf_counter()
         for other in cls._made.values():               # (pages left a while ago: back to the usual tilt)
             if other is not sp and len(other._tables) > 1 and now - getattr(other, "_used", now) > 3.0:
@@ -11787,76 +11951,91 @@ class PlanetSpin:
             self.failed = True
 
     def _prepare(self):
-        """The setup, as a generator: it yields every few rows."""
+        """The setup, as a generator: it yields every few rows. The lookup and the light layer
+        come from the cache folder when this planet and size were made before (see
+        planet_cache_load); the map's rows are shared by every size of the planet."""
         try:
+            import array as _array
+            import operator
             import pdu_maps
             W, H = pdu_maps.MAP_W, pdu_maps.MAP_H
-            rgb = zlib.decompress(base64.b64decode("".join(pdu_maps.PLANET_MAPS[self.name])))
             R = self.size * 0.42
             S = int(math.ceil(2 * R)) + 2
             off = (S - 1) / 2.0
-            lx, ly, lz = self.LIGHT
-            ln = math.sqrt(lx * lx + ly * ly + lz * lz)
-            lx, ly, lz = lx / ln, ly / ln, lz / ln
-            ct, st = math.cos(self.TILT), math.sin(self.TILT)
             inner = (R - 0.7) / R                      # the still picture's own soft edge shows round it
-            air, air_k, gain = {"ocean": ((0.16, 0.36, 0.85), 0.45, 1.3), "ice": ((0.42, 0.78, 0.9), 0.6, 1.35),
-                                "rust": ((0.85, 0.5, 0.3), 0.28, 1.35),
-                                "jupiter": ((0.95, 0.85, 0.7), 0.25, 1.35),
-                                "saturn": ((0.95, 0.88, 0.7), 0.25, 1.35),
-                                "venus": ((1.0, 0.86, 0.6), 0.25, 1.35)}.get(self.name, ((0, 0, 0), 0.0, 1.35))
-            idx, shade = [], bytearray()
+            got = planet_cache_load(self.name, self.size)
+            if got is not None and len(got[0]) != S * (S + 1):
+                got = None
             yield
-            for j in range(S):
-                if j % 3 == 0:
-                    yield                              # (a few rows at a time)
-                idx.append(1)                          # each PNG row starts with its filter byte
-                dy = (j - off) / R
-                for i in range(S):
-                    dx = (i - off) / R
-                    q = dx * dx + dy * dy
-                    if q >= inner * inner:
-                        idx.append(0)
-                        shade += b"\0\0\0\0"
-                        continue
-                    nz = math.sqrt(1 - q)
-                    py, pz = ct * dy - st * nz, st * dy + ct * nz      # rotX(n, tilt)
-                    u = math.atan2(dx, pz) / (2 * math.pi) + 0.5
-                    v = math.asin(max(-1.0, min(1.0, py))) / math.pi + 0.5
-                    col, row = int(u * W) % W, min(H - 1, int(v * H))
-                    idx.append(2 + row * W + col)
-                    lam = max(0.0, dx * lx + dy * ly + nz * lz)
-                    m = max(0.0, 1 - nz)
-                    rim = m * m * (0.6 + 0.4 * m)
-                    if self.name == "sun":             # its own light, darker at the edge, orange rim
-                        k = min(1.0, math.sqrt((0.5 + 0.5 * math.sqrt(nz)) * 1.4))
-                        add = tuple(math.sqrt(c * m ** 3 * 0.7) * 0.5 for c in (1.0, 0.5, 0.12))
-                    else:
-                        k = min(1.0, math.sqrt((0.008 + gain * lam) * (1 - rim * air_k * 0.5)))
-                        add = tuple(math.sqrt(c * rim * air_k * (0.08 + 0.9 * lam)) * 0.6 for c in air)
-                    a = 1.0 - k
-                    if a < 0.004 and max(add) < 0.004:
-                        shade += b"\0\0\0\0"
-                        continue
-                    a = max(a, max(add))
-                    shade += bytes((min(255, int(add[0] / a * 255)), min(255, int(add[1] / a * 255)),
-                                    min(255, int(add[2] / a * 255)), min(255, int(a * 255))))
-            import operator
+            if got is not None:
+                idx_arr, png = got
+            else:
+                lx, ly, lz = self.LIGHT
+                ln = math.sqrt(lx * lx + ly * ly + lz * lz)
+                lx, ly, lz = lx / ln, ly / ln, lz / ln
+                ct, st = math.cos(self.TILT), math.sin(self.TILT)
+                air, air_k, gain = {"ocean": ((0.16, 0.36, 0.85), 0.45, 1.3), "ice": ((0.42, 0.78, 0.9), 0.6, 1.35),
+                                    "rust": ((0.85, 0.5, 0.3), 0.28, 1.35),
+                                    "jupiter": ((0.95, 0.85, 0.7), 0.25, 1.35),
+                                    "saturn": ((0.95, 0.88, 0.7), 0.25, 1.35),
+                                    "venus": ((1.0, 0.86, 0.6), 0.25, 1.35)}.get(self.name, ((0, 0, 0), 0.0, 1.35))
+                idx, shade = [], bytearray()
+                for j in range(S):
+                    if j % 3 == 0:
+                        yield                              # (a few rows at a time)
+                    idx.append(1)                          # each PNG row starts with its filter byte
+                    dy = (j - off) / R
+                    for i in range(S):
+                        dx = (i - off) / R
+                        q = dx * dx + dy * dy
+                        if q >= inner * inner:
+                            idx.append(0)
+                            shade += b"\0\0\0\0"
+                            continue
+                        nz = math.sqrt(1 - q)
+                        py, pz = ct * dy - st * nz, st * dy + ct * nz      # rotX(n, tilt)
+                        u = math.atan2(dx, pz) / (2 * math.pi) + 0.5
+                        v = math.asin(max(-1.0, min(1.0, py))) / math.pi + 0.5
+                        col, row = int(u * W) % W, min(H - 1, int(v * H))
+                        idx.append(2 + row * W + col)
+                        lam = max(0.0, dx * lx + dy * ly + nz * lz)
+                        m = max(0.0, 1 - nz)
+                        rim = m * m * (0.6 + 0.4 * m)
+                        if self.name == "sun":             # its own light, darker at the edge, orange rim
+                            k = min(1.0, math.sqrt((0.5 + 0.5 * math.sqrt(nz)) * 1.4))
+                            add = tuple(math.sqrt(c * m ** 3 * 0.7) * 0.5 for c in (1.0, 0.5, 0.12))
+                        else:
+                            k = min(1.0, math.sqrt((0.008 + gain * lam) * (1 - rim * air_k * 0.5)))
+                            add = tuple(math.sqrt(c * rim * air_k * (0.08 + 0.9 * lam)) * 0.6 for c in air)
+                        a = 1.0 - k
+                        if a < 0.004 and max(add) < 0.004:
+                            shade += b"\0\0\0\0"
+                            continue
+                        a = max(a, max(add))
+                        shade += bytes((min(255, int(add[0] / a * 255)), min(255, int(add[1] / a * 255)),
+                                        min(255, int(add[2] / a * 255)), min(255, int(a * 255))))
+                yield
+                idx_arr = _array.array("I", idx)
+                png = png_rgba_encode(S, S, shade)
+                planet_cache_save(self.name, self.size, idx_arr, png)
             yield
-            self._get = operator.itemgetter(*idx)
+            self._get = operator.itemgetter(*idx_arr)
             self._getters[0] = self._get
-            import array as _array
-            self._tables[0] = _array.array("I", idx)
+            self._tables[0] = idx_arr
             self._geo = (R, S, off, inner, W, H)
-            rows = []
-            for r in range(H):
-                if r % 16 == 0:
-                    yield
-                rows.append([rgb[(r * W + x) * 3:(r * W + x) * 3 + 3] + b"\xff" for x in range(W)])
+            rows = PlanetSpin._ROWS.get(self.name)
+            if rows is None:                           # (once per planet, whatever its size)
+                rgb = zlib.decompress(base64.b64decode("".join(pdu_maps.PLANET_MAPS[self.name])))
+                rows = []
+                for r in range(H):
+                    if r % 16 == 0:
+                        yield
+                    rows.append([rgb[(r * W + x) * 3:(r * W + x) * 3 + 3] + b"\xff" for x in range(W)])
+                PlanetSpin._ROWS[self.name] = rows
             self._rows = rows
             self._W, self._S = W, S
             yield
-            shade_png = base64.b64encode(png_rgba_encode(S, S, shade))
+            shade_png = base64.b64encode(png)
         except Exception:
             self.failed = True
             return
@@ -11977,13 +12156,18 @@ class PlanetSpin:
         N = self.TILT_STEPS
         shift = int((self.turn / (2 * math.pi)) % 1.0 * W) % W
         want = int(round(self.tilt / (2 * math.pi) * N)) % N
-        self._used = time.perf_counter()
-        if len(self._tables) < min(N, self.TILT_KEEP) or want not in self._tables:
+        now = time.perf_counter()
+        if now - getattr(self, "_used", 0.0) > 1.0:
+            self._shown_at = now                       # (back on screen: a page was just opened)
+        self._used = now
+        settled = now - getattr(self, "_shown_at", now) > 1.5 or getattr(self, "dragging", False)
+        if settled and (len(self._tables) < min(N, self.TILT_KEEP) or want not in self._tables):
             # The tips round the one shown are worked out ahead, a slice a frame (even at rest, so
-            # the first drag up or down is ready); more time while it is held (frames are quick).
+            # the first drag up or down is ready; not in its first moments on screen, so opening
+            # a page stays quick); more time while it is held (frames are quick).
             self._work(0.005 if getattr(self, "dragging", False) else 0.003, want)
-            if want not in self._tables:                    # the nearest ready, on the way there
-                want = min(self._tables, key=lambda t: min((t - want) % N, (want - t) % N))
+        if want not in self._tables:                        # the nearest ready, on the way there
+            want = min(self._tables, key=lambda t: min((t - want) % N, (want - t) % N))
         if want != self._q:
             self._get, self._q, self._shift = self._getter(want), want, None
         if shift == self._shift:
@@ -12052,7 +12236,7 @@ def planet_photo(master, name, size):
                 photo = tk.PhotoImage(master=master, data=base64.b64encode(png_rgba_encode(size, size, px)))
     except Exception:
         photo = None
-    if len(_PLANET_PHOTOS) >= 16:                    # (keep the newest few sizes)
+    if len(_PLANET_PHOTOS) >= 40:                    # (every page's planet, a few sizes each)
         for k in list(_PLANET_PHOTOS)[:4]:
             _PLANET_PHOTOS.pop(k, None)
     _PLANET_PHOTOS[key] = photo
@@ -12096,7 +12280,7 @@ def art_photo(master, key, w, h):
         photo = tk.PhotoImage(master=master, data=base64.b64encode(png_rgba_encode(w, h, px))) if px else None
     except tk.TclError:
         photo = None
-    if len(_PLANET_PHOTOS) >= 16:
+    if len(_PLANET_PHOTOS) >= 40:
         for k in list(_PLANET_PHOTOS)[:4]:
             _PLANET_PHOTOS.pop(k, None)
     _PLANET_PHOTOS[ck] = photo
@@ -12878,7 +13062,7 @@ class ScanOrb(tk.Canvas):
         fill = blend(bg, c["text"], 0.035 * lift)
         f = self.__dict__.get("_f_log")
         if f is None:
-            f = self._f_log = tkfont.Font(root=self, family=MONO, size=-px(13))
+            f = self._f_log = tkfont.Font(root=self, family=LOG_MONO, size=-px(13))
         img = self.__dict__.get("_aa_log")
         if img is None:
             img = self._aa_log = AAImage(self)
@@ -17688,9 +17872,13 @@ class _Shot:
         if not (u.GetClientRect(hwnd, ctypes.byref(rc)) and u.ClientToScreen(hwnd, ctypes.byref(pt))):
             raise OSError("no client area")
         shot = cls(rc.right, rc.bottom)
-        ok = u.PrintWindow(hwnd, shot.dc, 3)                  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+        # PW_CLIENTONLY: Tk paints with GDI, so the costly PW_RENDERFULLCONTENT (for DirectX
+        # content) isn't needed; then a sample of pixels, not all 4 MB, says it isn't blank
+        ok = u.PrintWindow(hwnd, shot.dc, 1)
         g.GdiFlush()
-        if not ok or not ctypes.string_at(shot.bits.value or 0, shot.w * shot.h * 4).strip(b"\x00"):
+        px = (ctypes.c_uint32 * (shot.w * shot.h)).from_address(shot.bits.value) if shot.bits.value else None
+        step = max(1, (shot.w * shot.h) // 509)
+        if not ok or px is None or not any(px[i] & 0xFFFFFF for i in range(0, shot.w * shot.h, step)):
             shot.free()                                       # (all black: the capture didn't work)
             raise OSError("capture failed")
         return shot, (pt.x, pt.y)
@@ -18691,7 +18879,7 @@ class InstalledList(tk.Canvas):
         self.f_group = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
         self.f_name = tkfont.Font(root=self, family=FONT, size=10)
         self.f_sub = tkfont.Font(root=self, family=FONT, size=9)
-        self.f_mono = tkfont.Font(root=self, family="Consolas", size=9)
+        self.f_mono = tkfont.Font(root=self, family=FONT, size=9)
         self.f_title = tkfont.Font(root=self, family=HEAD, size=12, weight="bold")
         self.f_body = tkfont.Font(root=self, family=FONT, size=10)
         self.bind("<Configure>", lambda _e: self._draw())
@@ -26014,6 +26202,8 @@ class App(tk.Tk):
         top.add(self.settings_tab, text="Settings")
         self.palette = CommandPalette(self)            # Ctrl+K from anywhere
         self.after(50, self.restore_saved_results)     # Updates and Startup: what they found last time
+        self.after(1500, self.prewarm_planets)         # every page's planet, ready before it is opened
+        self.bind("<Configure>", lambda e: e.widget is self and self._prewarm_soon(), add="+")
         self.bind_all("<Control-k>", self.palette.toggle)
         self.bind_all("<Control-K>", self.palette.toggle)
         for i in range(9):                                # Ctrl+1..9: the sidebar's pages, top down
@@ -26280,7 +26470,9 @@ class App(tk.Tk):
             lw.pack_forget()
 
     # ---- page switch animation ----------------------------------------------
-    # The page being left lifts away as the new one rises in (see CoverFade).
+    # The page being left lifted away as the new one rose in (see CoverFade). Off: switching
+    # pages is instant (no pictures of the window are taken either).
+    PAGE_PUSH = False
     PAGE_PUSH_S = 0.5           # seconds the new page takes to glide in (once it has painted)
 
     def _page_push_prepare(self, tab_id):
@@ -26290,6 +26482,8 @@ class App(tk.Tk):
         self._orb_fade.finish()                       # a scan screen fading on the old page
         fade = self._page_fade
         fade.finish()                                 # a switch still running: land it first
+        if not self.PAGE_PUSH:
+            return None                               # (instant)
         try:
             cur = self.top_nb.select()
             if not cur:
@@ -26333,6 +26527,7 @@ class App(tk.Tk):
         self._place_log()                       # does nothing until the log is built
         if DESIGN_THREE:
             self._section_follow(title)
+            self._recolor_page()                    # (colours put off by an earlier section change)
             if title == "Startup Apps":                # (Updates has its planet and Scan again)
                 self.after(300, lambda t=title: self._auto_check(t))
         sub = {"Drivers": "Scan, review and update drivers. You choose what gets installed.",
@@ -26428,7 +26623,7 @@ class App(tk.Tk):
         if sec != self.section:
             self.section = sec
             if getattr(self, "c", None):
-                self.apply_theme(self.theme)       # the whole window takes the section's tint
+                self.apply_theme(self.theme, lazy=True)   # the section's tint (other pages: when opened)
         elif getattr(self, "c", None):
             self.section_bar._draw()
 
@@ -26686,6 +26881,58 @@ class App(tk.Tk):
             self.bind("<ButtonPress>", self._menu_outside, add="+")
             self.bind("<Configure>", lambda e: e.widget is self and self._menu_outside(None), add="+")
             self.bind("<Unmap>", lambda e: e.widget is self and self._menu_outside(None), add="+")
+
+    def _prewarm_soon(self):
+        """After the window has been resized: the planets at the new sizes, once it settles."""
+        job = getattr(self, "_prewarm_job", None)
+        if job is not None:
+            self.after_cancel(job)
+        self._prewarm_job = self.after(1500, self.prewarm_planets)
+
+    def prewarm_planets(self):
+        """Make every planet page's turning planet (and its still picture) ahead of time, a
+        slice every few frames, so opening a page doesn't stop to make it. With the cache
+        folder (planet_cache_load) this is nearly instant after the first run."""
+        self._prewarm_job = None
+        try:
+            cur = self.nametowidget(self.top_nb.select())
+            W, H = cur.winfo_width(), cur.winfo_height()
+        except (tk.TclError, KeyError):
+            return
+        if W < 200 or H < 200:
+            return
+        jobs, seen = [], set()
+        stack = [self]
+        while stack:                                   # every planet screen in the window
+            w = stack.pop()
+            stack.extend(w.winfo_children())
+            if isinstance(w, ScanOrb) and not w.HEADLESS and getattr(w, "PLANET", None):
+                ww, hh = w.winfo_width(), w.winfo_height()
+                if ww < 200 or hh < 200:               # (never shown yet: the page area's size)
+                    ww, hh = W, H
+                R = w._layout_three(ww, hh, 0)[0]
+                size = int(2 * R / 0.84 * (0.6 if w.PLANET in RINGED else 1)) // 8 * 8
+                if size >= 16 and (w.PLANET, size) not in seen:
+                    seen.add((w.PLANET, size))
+                    jobs.append((w, w.PLANET, size))
+        self._prewarm_jobs = jobs
+        self._prewarm_step()
+
+    def _prewarm_step(self):
+        jobs = getattr(self, "_prewarm_jobs", None)
+        if not jobs:
+            return
+        if self.state() == "iconic":
+            self.after(1000, self._prewarm_step)
+            return
+        w, name, size = jobs[0]
+        try:
+            planet_photo(w, name, size)
+            if PlanetSpin.get(w, name, size) is not None or PlanetSpin._made[(name, size)].failed:
+                jobs.pop(0)
+        except (tk.TclError, KeyError):
+            jobs.pop(0)
+        self.after(30, self._prewarm_step)             # (about 4 ms of work every 30 ms)
 
     def restore_saved_results(self):
         """Updates and Startup show what their last check found (saved between runs)."""
@@ -27365,9 +27612,22 @@ class App(tk.Tk):
                     lightcolor=bg, darkcolor=bg, gripcount=0, relief="flat", borderwidth=0,
                     troughrelief="flat", width=w)
 
-    def apply_theme(self, name):
+    def apply_theme(self, name, lazy=False):
+        """Colour the window. lazy (a section change): the shared styles, the chrome and the
+        page being opened now; every other page when it is next opened (see _recolor_page)."""
         self.theme = name
         c = self.c = section_palette(name, self.section) if DESIGN_THREE else dict(PALETTES[name])
+        try:
+            cur = self.nametowidget(self.top_nb.select())
+        except (KeyError, tk.TclError, AttributeError):
+            cur, lazy = None, False
+        later = {}                                # page -> its re-colouring, put off till it is opened
+
+        def page_job(page, fn):
+            if lazy and page is not cur:
+                later.setdefault(page, []).append(fn)
+            else:
+                fn(c)
         c["sidebar"] = c["side"]                # the purple sidebar panel (SideOuter = its margin)
         c["sidebar2"] = c["side2"]              # ...fading to neon pink at its bottom
         c["side_hi"] = c["side_hi"]             # the open page's name (dimmed by _paint_sidebar)
@@ -27474,9 +27734,8 @@ class App(tk.Tk):
         # Tabs
         s.configure("TNotebook", background=c["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0),
                     bordercolor=c["border"], lightcolor=c["border"], darkcolor=c["border"])
-        self.seg_tabs.set_colors(c)
-        self.drv_list.set_colors(c)
-        self.drv_panel.apply_colors(c)
+        page_job(self.drivers_page, lambda c: (self.seg_tabs.set_colors(c), self.drv_list.set_colors(c),
+                                               self.drv_panel.apply_colors(c)))
 
         s.configure("Top.TNotebook", background=c["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0),
                     bordercolor=c["bg"], lightcolor=c["bg"], darkcolor=c["bg"])
@@ -27502,9 +27761,8 @@ class App(tk.Tk):
               foreground=[("selected", c["text"])])
         s.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
         for t in self.pkg_tabs:
-            t.configure_tags(c)
-        self._inst_colors(c)
-        self.intel_card.set_colors(c)
+            page_job(t, t.configure_tags)
+        page_job(self.drivers_page, lambda c: (self._inst_colors(c), self.intel_card.set_colors(c)))
 
         self._style_scrollbars(c)
         s.configure("Pct.TLabel", font=(FONT, 10, "bold"))
@@ -27535,38 +27793,47 @@ class App(tk.Tk):
                          ("dim", c["muted"])):
             self.log_box.tag_configure(tag, foreground=col)
 
-        self.cleanup.set_colors(c)
         s.configure("ToolHead.TLabel", font=(HEAD, 15, "bold"), background=c["bg"], foreground=c["text"])
-        for t in getattr(self, "tool_tabs", ()):
-            t.apply_colors(c)
-        self.cleaner.apply_colors(c)
-        self.settings_tab.apply_colors(c)
-        self.shutdown_tab.apply_colors(c)
-        self.monitor_tab.apply_colors(c)
-        if self.status_page is not None:
-            self.status_page.apply_colors(c)
-        self.dashboard.apply_colors(c)
         # The Dark/Light buttons' style follows the theme: set it before the buttons are
         # recoloured, so they are drawn once, in the right style (and from the cache).
         for bname, style in self.settings_tab.theme_button_styles(name).items():
             getattr(self.settings_tab, "btn_" + bname).set_style_quietly(style)
         GradientButton.apply_colors(c)
-        self.uninstaller.configure_tags(c)
-        self.startup.configure_tags(c)
-        self.junk.configure_tags(c)
+        page_job(self.cleanup, lambda c: (self.cleanup.set_colors(c), self.cleaner.apply_colors(c),
+                                          self.junk.configure_tags(c)))
+        for t in getattr(self, "tool_tabs", ()):
+            page_job(t, t.apply_colors)
+        page_job(self.settings_tab, lambda c: (self.settings_tab.apply_colors(c), self.settings_tab.refresh()))
+        page_job(self.shutdown_tab, self.shutdown_tab.apply_colors)
+        page_job(self.monitor_tab, self.monitor_tab.apply_colors)
+        if self.status_page is not None:
+            page_job(self.status_page, self.status_page.apply_colors)
+        page_job(self.dashboard, self.dashboard.apply_colors)
+        page_job(self.uninstaller, self.uninstaller.configure_tags)
+        page_job(self.startup, self.startup.configure_tags)
         self._update_logo(c)
         self._update_title_icon()
-        if hasattr(self, "_drv"):
-            self._drv_render()                  # status card icon colours
-        if hasattr(self, "drv_orb"):
-            self.drv_orb._draw()
+        page_job(self.drivers_page, lambda c: (self._drv_render() if hasattr(self, "_drv") else None,
+                                               self.drv_orb._draw() if hasattr(self, "drv_orb") else None))
         if getattr(self, "_side_dim", 0.0) > 0:  # a Welcome card is chosen: keep the panel greyed
             self._paint_sidebar()
         if hasattr(self, "welcome"):
-            self.welcome._draw()
+            page_job(self.welcome, lambda c: self.welcome._draw())
         set_titlebar_dark(self, name == "dark")
         self._apply_glass()
-        self.settings_tab.refresh()
+        self._recolor_later = later               # (replaces what was put off before: it is all here)
+
+    def _recolor_page(self):
+        """The page just opened takes the colours a section change put off for it."""
+        if not getattr(self, "c", None):
+            return
+        try:
+            page = self.nametowidget(self.top_nb.select())
+        except (KeyError, tk.TclError):
+            return
+        jobs = getattr(self, "_recolor_later", {}).pop(page, None)
+        for fn in jobs or ():
+            fn(self.c)
 
     # ---- thread -> UI plumbing -------------------------------------------
     def _pump(self):

@@ -26,3 +26,6 @@ kie_test.png
 # Made when run: design three's web test writes the fonts, make_planets.py the table
 webui/fonts/
 art/planets/table.py
+
+# Fonts this PC uses but Orbit doesn't ship (Helvetica)
+/fonts/
