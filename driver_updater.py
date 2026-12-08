@@ -241,10 +241,11 @@ def download_update(rel, progress, cancelled):
             pass
 
 
-def unpack_update(zip_path):
-    """The folder build's update: unpack Orbit.zip beside it and return the folder that holds
-    Orbit.exe and _internal (checked: both there, nothing outside the folder). Raises UpdateError."""
-    out = os.path.splitext(zip_path)[0]
+def unpack_update(zip_path, out=None):
+    """The folder build's update: unpack Orbit.zip into out (default: beside it) and return the
+    folder that holds Orbit.exe and _internal (checked: both there, nothing outside the folder).
+    Raises UpdateError."""
+    out = out or os.path.splitext(zip_path)[0]
     try:
         if os.path.isdir(out):
             shutil.rmtree(out, ignore_errors=True)
@@ -269,10 +270,14 @@ def install_folder_update(new_dir, wait_pid=None):
     app_dir = os.path.dirname(sys.executable)
     if not os.access(app_dir, os.W_OK):
         raise UpdateError("fail", "Windows won't let the app replace its own files in this folder.")
-    helper = os.path.join(os.path.dirname(new_dir), "install-update.cmd")
+    # (the helper lives in %TEMP%: the unpacked update's folder is removed when it is done)
+    helper_dir = os.path.join(tempfile.gettempdir(), "ProDriverUpdater-update")
+    os.makedirs(helper_dir, exist_ok=True)
+    helper = os.path.join(helper_dir, "install-update.cmd")
+    root = os.path.join(app_dir, "_update")
     script = "\r\n".join([
         "@echo off", "setlocal",
-        f'set "APP={app_dir}"', f'set "NEW={new_dir}"', f'set "PID={wait_pid}"',
+        f'set "APP={app_dir}"', f'set "NEW={new_dir}"', f'set "ROOT={root}"', f'set "PID={wait_pid}"',
         "set /a W=0", "set /a TRIES=0",
         ":waitpid", "set /a W+=1",
         "if %W% GTR 120 goto move",
@@ -304,7 +309,7 @@ def install_folder_update(new_dir, wait_pid=None):
         "ping -n 4 127.0.0.1 >nul",
         'rmdir /s /q "%APP%\\_internal.old" >nul 2>nul',
         'del /f /q "%APP%\\Orbit.exe.old" >nul 2>nul',
-        'rmdir /s /q "%NEW%" >nul 2>nul',
+        'rmdir /s /q "%ROOT%" >nul 2>nul',
         '(goto) 2>nul & del "%~f0"', ""])
     try:
         with open(helper, "w", encoding="oem", newline="") as f:
@@ -315,7 +320,7 @@ def install_folder_update(new_dir, wait_pid=None):
         raise UpdateError("fail", f"Couldn't prepare the installer ({e}).")
     try:
         subprocess.Popen(["cmd.exe", "/c", helper], creationflags=CREATE_NO_WINDOW | 0x00000200,
-                         close_fds=True, cwd=os.path.dirname(new_dir))
+                         close_fds=True, cwd=helper_dir)
     except OSError as e:
         raise UpdateError("fail", f"Couldn't start the installer ({e}).")
 
@@ -328,7 +333,10 @@ def install_update(new_exe, wait_pid=None):
     if not is_frozen_app():
         raise UpdateError("fail", "Updating replaces Orbit.exe; this copy runs from source.")
     if is_folder_app() and new_exe.lower().endswith(".zip"):
-        return install_folder_update(unpack_update(new_exe), wait_pid)
+        # unpacked inside Orbit's own folder: 'move' can't move folders between drives, and
+        # Orbit may live on another drive than %TEMP%
+        return install_folder_update(unpack_update(new_exe, os.path.join(os.path.dirname(sys.executable), "_update")),
+                                     wait_pid)
     wait_pid = int(wait_pid or os.getpid())
     target = sys.executable
     if not (os.path.isfile(new_exe) and os.access(os.path.dirname(target) or ".", os.W_OK)):
@@ -8207,7 +8215,7 @@ class StartupSheet(DragScrollbar, tk.Canvas):
     refresh button, Filter and search sit on the segment row above (see SubTabs)."""
 
     ROW_H, HEAD_H = 58, 46
-    SWITCH_S = 0.18
+    SWITCH_S = 0.5                 # (= SWITCH_BOUNCE_S: the knob's spring, see switch_spring)
 
     def __init__(self, parent, tab):
         tk.Canvas.__init__(self, parent, highlightthickness=0, bd=0)
@@ -8287,12 +8295,12 @@ class StartupSheet(DragScrollbar, tk.Canvas):
             self._job = self.after(16, self._tick)
 
     def _pos(self, e):
+        """(knob place, colour, stretch): springing across while it flips (switch_spring)."""
         a = self._anim.get(e["id"])
         if a:
-            t = min(1.0, (time.perf_counter() - a[0]) / self.SWITCH_S)
-            t = 1 - (1 - t) ** 3
-            return a[1] + (a[2] - a[1]) * t
-        return 1.0 if self.tab._wanted(e) else 0.0
+            return switch_spring(time.perf_counter() - a[0], a[1], a[2])
+        on = 1.0 if self.tab._wanted(e) else 0.0
+        return on, on, 0.0
 
     # ---- the pointer ---------------------------------------------------------------------------
     def _hit(self, x, y):
@@ -8341,25 +8349,29 @@ class StartupSheet(DragScrollbar, tk.Canvas):
         self.create_text(x + s / 2, cy, text=first.upper(), fill="#ffffff", font=self.f_title)
 
     def _switch(self, x0, cy, w, h, pos, c, bg, dim):
-        """A small switch: green with a white knob when on, a faint track with a grey knob when off."""
+        """A small switch: green with a white knob when on, a faint track with a grey knob when off.
+        pos: (knob place, colour, stretch), see switch_spring."""
+        place, mix, stretch = pos if isinstance(pos, tuple) else (pos, pos, 0.0)
         dark = _luma(bg) < 0.5
         off_track = blend(bg, c["text"], 0.10 if dark else 0.16)
         off_knob = blend(bg, c["text"], 0.42) if dark else "#ffffff"
-        track, knob = blend(off_track, STARTUP_ON, pos), blend(off_knob, "#ffffff", pos)
+        track, knob = blend(off_track, STARTUP_ON, mix), blend(off_knob, "#ffffff", mix)
         if dim:
             track, knob = blend(bg, track, 0.45), blend(bg, knob, 0.55)
         r = h / 2
         k = r - max(2.0, h * 0.15)
-        kx = x0 + r + (w - 2 * r) * pos
+        kw, kh = k * (1 + stretch), k * (1 - 0.3 * stretch)
+        kx = x0 + r + (w - 2 * r) * place
+        kx = min(x0 + w - r - (kw - k), max(x0 + r + (kw - k), kx))
         p = self._aa_p
         if p is not None:
             p.line((x0 + r, cy, x0 + w - r, cy), track, h, cap="round")
-            if not dark and pos < 0.5:
-                p.oval(kx - k, cy - k + 1, kx + k, cy + k + 1, fill="#000000", alpha=0.14)
-            p.oval(kx - k, cy - k, kx + k, cy + k, fill=knob)
+            if not dark and mix < 0.5:
+                p.oval(kx - kw, cy - kh + 1, kx + kw, cy + kh + 1, fill="#000000", alpha=0.14)
+            p.oval(kx - kw, cy - kh, kx + kw, cy + kh, fill=knob)
         else:
             self.create_line(x0 + r, cy, x0 + w - r, cy, fill=track, width=h, capstyle="round")
-            self.create_oval(kx - k, cy - k, kx + k, cy + k, fill=knob, outline="")
+            self.create_oval(kx - kw, cy - kh, kx + kw, cy + kh, fill=knob, outline="")
 
     def _sub(self, e):
         if e["id"] in self.tab.inflight:
@@ -21676,13 +21688,16 @@ SUB_LABELS = {"Uninstaller": "Uninstall", "Programs": "Updates", "Startup Apps":
               "Shutdown Scheduler": "Shutdown"}
 SECTION_TINTS = {   # section (None: Welcome, Settings): (dark, light) page colour
     "Clean": ("#1b2338", "#e8edf7"), "Apps": ("#2a1b1b", "#f6ecea"), "Drivers": ("#112a2c", "#e4f1f1"),
-    "Optimize": ("#3a2618", "#f5ece3"), "Status": ("#2b2619", "#f4efe1"), None: ("#16151b", "#f3f2f7"),
+    "Optimize": ("#3a2618", "#f5ece3"), "Status": ("#2b2619", "#f4efe1"), None: ("#060609", "#060609"),
 }
 
 
 def section_palette(theme, section):
     """The theme's colours, re-tinted for a section: the page, cards and lines all take the
-    section's hue (cards a few shades lighter in the dark theme, white in the light one)."""
+    section's hue (cards a few shades lighter in the dark theme, white in the light one). The
+    Orbit page (no section) is always the dark one, black behind its stars, in either theme."""
+    if section is None:
+        theme = "dark"
     c = dict(PALETTES[theme])
     dark = theme == "dark"
     t = SECTION_TINTS.get(section, SECTION_TINTS[None])[0 if dark else 1]
@@ -21877,10 +21892,10 @@ class BlackHoleWelcome(tk.Canvas):
         elif self.shown and not vis:
             self._job = self.after(300, self._tick)
 
-    def _font(self, key, size, family=HEAD, bold=True):
+    def _font(self, key, size, family=None, bold=True):
         f = self._fonts.get(key)
-        if f is None:
-            f = self._fonts[key] = tkfont.Font(root=self, family=family, size=-12, weight="bold" if bold else "normal")
+        if f is None:              # (family None: the UI font chosen at start-up, not at import)
+            f = self._fonts[key] = tkfont.Font(root=self, family=family or HEAD, size=-12, weight="bold" if bold else "normal")
         s = -max(7, int(size))
         if self._sizes.get(key) != s:
             f.configure(size=s)
@@ -22157,8 +22172,11 @@ class OrbitMenu(tk.Toplevel):
         self.bind("<Escape>", lambda _e: self.close())
         self.bind("<FocusOut>", lambda _e: self.after(60, self._maybe_close))
         self._rounded()
+        self._t0 = time.perf_counter()               # the rows come in one after another (see _draw)
         self._draw()
         self.after(10, self.focus_force)
+        if windows_animations_on():
+            self._stagger_job = self.after(16, self._stagger)
 
     def _items(self):
         app = self.app
@@ -22229,6 +22247,27 @@ class OrbitMenu(tk.Toplevel):
         except Exception:
             self.app.report_error("the Orbit menu", *sys.exc_info())
 
+    STAGGER_S, ROW_IN_S = 0.035, 0.2       # each row starts this much after the one above; takes this long
+
+    def _row_in(self, n):
+        """How far row n (counting from the top) has come in: 0..1, eased."""
+        if not windows_animations_on():
+            return 1.0
+        k = (time.perf_counter() - getattr(self, "_t0", 0.0) - n * self.STAGGER_S) / self.ROW_IN_S
+        k = min(1.0, max(0.0, k))
+        return 1 - (1 - k) ** 3
+
+    def _stagger(self):
+        self._stagger_job = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._draw()
+        if time.perf_counter() - self._t0 < len(self.items) * self.STAGGER_S + self.ROW_IN_S + 0.02:
+            self._stagger_job = self.after(16, self._stagger)
+
     @aa_drawn
     def _draw(self):
         cv, c, px = self.cv, self.app.c, self.px
@@ -22242,17 +22281,20 @@ class OrbitMenu(tk.Toplevel):
         rh, sep = px(42), px(17)
         y = px(12)
         self.rows = []
-        ink, dim = c["text"], blend(panel, c["text"], 0.8)
         for i, it in enumerate(self.items):
+            a = self._row_in(i)                       # coming in: faded and a little lower
+            dy = (1 - a) * px(8)
+            ink, dim = blend(panel, c["text"], a), blend(panel, c["text"], 0.8 * a)
             if it is None:
-                cv.create_line(px(22), y + sep / 2, W - px(22), y + sep / 2, fill=blend(panel, c["text"], 0.1))
+                cv.create_line(px(22), y + sep / 2 + dy, W - px(22), y + sep / 2 + dy,
+                               fill=blend(panel, c["text"], 0.1 * a))
                 y += sep
                 continue
             icon, label, _act, state = it
-            if self.hover == i:
+            if self.hover == i and a >= 1.0:
                 round_rect(cv, px(8), y + px(2), W - px(8), y + rh - px(2), px(10),
                            fill=blend(panel, c["text"], 0.08), outline="")
-            cy = y + rh / 2
+            cy = y + rh / 2 + dy
             draw_menu_icon(cv, icon, px(34), cy, px(19), dim)
             cv.create_text(px(62), cy, text=label, anchor="w", font=self.f, fill=ink)
             if state is not None:
@@ -22264,9 +22306,10 @@ class OrbitMenu(tk.Toplevel):
                 tw = self.f_state.measure(tag) + px(14)
                 x1 = W - px(18)
                 round_rect(cv, x1 - tw, cy - px(10), x1, cy + px(10), px(10),
-                           fill=blend(panel, STARTUP_ON, 0.85) if on else blend(panel, c["text"], 0.08), outline="")
+                           fill=blend(panel, STARTUP_ON, 0.85 * a) if on else blend(panel, c["text"], 0.08 * a),
+                           outline="")
                 cv.create_text(x1 - tw / 2, cy, text=tag, font=self.f_state,
-                               fill="#ffffff" if on else blend(panel, c["text"], 0.6))
+                               fill=blend(panel, "#ffffff", a) if on else blend(panel, c["text"], 0.6 * a))
             self.rows.append((i, y, y + rh))
             y += rh
 
@@ -22447,18 +22490,78 @@ def set_autostart(on):
 
 
 def draw_toggle(cv, x0, cy, w, h, pos, c, bg, dim=False):
-    """A small switch (as on the Startup page): green with a white knob when on."""
+    """A small switch (as on the Startup page): green with a white knob when on. pos: 0..1, or
+    (knob place, colour, stretch) from SwitchAnim / switch_spring while it bounces."""
+    place, mix, stretch = pos if isinstance(pos, tuple) else (pos, pos, 0.0)
     dark = _luma(bg) < 0.5
     off_track = blend(bg, c["text"], 0.12 if dark else 0.16)
     off_knob = blend(bg, c["text"], 0.45) if dark else "#ffffff"
-    track, knob = blend(off_track, STARTUP_ON, pos), blend(off_knob, "#ffffff", pos)
+    track, knob = blend(off_track, STARTUP_ON, mix), blend(off_knob, "#ffffff", mix)
     if dim:
         track, knob = blend(bg, track, 0.45), blend(bg, knob, 0.55)
     r = h / 2
     k = r - max(2.0, h * 0.15)
-    kx = x0 + r + (w - 2 * r) * pos
+    kx = x0 + r + (w - 2 * r) * place
+    kw, kh = k * (1 + stretch), k * (1 - 0.3 * stretch)    # stretched while it moves, squashed at the end
+    kx = min(x0 + w - r - (kw - k), max(x0 + r + (kw - k), kx))
     cv.create_line(x0 + r, cy, x0 + w - r, cy, fill=track, width=h, capstyle="round")
-    cv.create_oval(kx - k, cy - k, kx + k, cy + k, fill=knob, outline="")
+    cv.create_oval(kx - kw, cy - kh, kx + kw, cy + kh, fill=knob, outline="")
+
+
+SWITCH_BOUNCE_S = 0.5             # how long a switch's knob takes to spring across and settle
+
+
+def switch_spring(t, a, b):
+    """A switch flipping from a to b (0 or 1), t seconds in: (knob place, colour, stretch). The
+    knob springs across, overshoots, bounces back and settles (a damped spring); it can't leave
+    the track, so the overshoot squashes it against the end instead, and it stretches a little
+    while it moves fast."""
+    if t >= SWITCH_BOUNCE_S:
+        return float(b), float(b), 0.0
+    u = max(0.0, t) / SWITCH_BOUNCE_S
+    damp = math.exp(-6.5 * u)
+    raw = a + (b - a) * (1 - damp * math.cos(11.0 * u))
+    place = min(1.0, max(0.0, raw))
+    over = abs(raw - place)                               # past the end: squashed into it
+    speed = abs(damp * (6.5 * math.cos(11.0 * u) + 11.0 * math.sin(11.0 * u))) / 11.0
+    stretch = min(0.45, 0.28 * speed + 1.6 * over)
+    mix = min(1.0, max(0.0, a + (b - a) * min(1.0, u * 2.2)))
+    return place, mix, stretch
+
+
+class SwitchAnim:
+    """Flips of the switches on one canvas: flip(key, from, to) when one is clicked, state(key,
+    on) when drawing it, and the canvas is redrawn (redraw()) until they have all settled."""
+
+    def __init__(self, widget, redraw):
+        self.widget, self.redraw = widget, redraw
+        self.flips, self._job = {}, None
+
+    def flip(self, key, a, b):
+        if not windows_animations_on():
+            return
+        self.flips[key] = (time.perf_counter(), float(a), float(b))
+        if self._job is None:
+            self._job = self.widget.after(16, self._tick)
+
+    def state(self, key, on):
+        f = self.flips.get(key)
+        if f is None:
+            return 1.0 if on else 0.0
+        return switch_spring(time.perf_counter() - f[0], f[1], f[2])
+
+    def _tick(self):
+        self._job = None
+        try:
+            if not self.widget.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        now = time.perf_counter()
+        self.flips = {k: f for k, f in self.flips.items() if now - f[0] < SWITCH_BOUNCE_S + 0.05}
+        self.redraw()
+        if self.flips:
+            self._job = self.widget.after(16, self._tick)
 
 
 class SettingsPanel(tk.Canvas):
@@ -22475,6 +22578,7 @@ class SettingsPanel(tk.Canvas):
         self.tab, self.hover, self._hits = "General", None, []
         self.t0, self._job = time.perf_counter(), None
         self.autostart, self._busy_row = None, None
+        self.sw_anim = SwitchAnim(self, lambda: self.redraw())
         self.menu = tk.Menu(self, tearoff=0)
         self.f_tab = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
         self.f_title = tkfont.Font(root=self, family=HEAD, size=12, weight="bold")
@@ -22658,6 +22762,8 @@ class SettingsPanel(tk.Canvas):
         elif kind == "switch" or kind == "button":
             fn = what[2]
             if fn:
+                if kind == "switch":                     # the knob springs across (SwitchAnim)
+                    self.sw_anim.flip((self.tab, what[3]), 1.0 if what[4] else 0.0, 0.0 if what[4] else 1.0)
                 fn()
                 if self.winfo_exists():
                     self.redraw()
@@ -22743,10 +22849,11 @@ class SettingsPanel(tk.Canvas):
             if kind == "switch":
                 on, fn = ctl[1], ctl[2]
                 sw, sh = px(42), px(24)
-                draw_toggle(self, R - sw, cy, sw, sh, 1.0 if on else 0.0, c, panel, dim=fn is None)
+                draw_toggle(self, R - sw, cy, sw, sh, self.sw_anim.state((self.tab, title), on), c, panel,
+                            dim=fn is None)
                 right = R - sw - px(16)
                 if fn:
-                    self._hits.append((R - sw - px(6), cy - sh, R + px(6), cy + sh, ("switch", i, fn)))
+                    self._hits.append((R - sw - px(6), cy - sh, R + px(6), cy + sh, ("switch", i, fn, title, on)))
             elif kind == "choice":
                 label, opts = ctl[1], ctl[2]
                 bw = self.f_ctl.measure(label) + px(48)
@@ -22891,7 +22998,7 @@ class SectionBar(tk.Canvas):
         self.configure(bg=bg)
         if self.app.frameless and self._fade:
             self.app.win_controls.set_colors(dict(c, bg=bg))
-        dark = self.app.theme == "dark"
+        dark = _luma(bg) < 0.5
         on = self.app.current_section()
         names = [n for n, _p in SECTIONS]
         pad, gap, ph = px(18), px(2), px(36)
@@ -23134,10 +23241,10 @@ class StatusPage(tk.Canvas):
         self.bind("<Map>", lambda _e: self._on_visible(True), add="+")
         self.bind("<Unmap>", lambda _e: self._on_visible(False), add="+")
 
-    def _font(self, key, size, bold=True, family=HEAD):
+    def _font(self, key, size, bold=True, family=None):
         f = self.f.get(key)
-        if f is None:
-            f = self.f[key] = tkfont.Font(root=self, family=family, size=size, weight="bold" if bold else "normal")
+        if f is None:              # (family None: the UI font chosen at start-up, not at import)
+            f = self.f[key] = tkfont.Font(root=self, family=family or HEAD, size=size, weight="bold" if bold else "normal")
         return f
 
     def apply_colors(self, _c=None):
@@ -24513,10 +24620,10 @@ class AnalyzeView(tk.Canvas):
         self.bind("<BackSpace>", lambda _e: self.go(self.tab.node.parent if self.tab.node else None))
         self.bind("<Map>", lambda _e: self._spin_tick(), add="+")
 
-    def _font(self, key, size, bold=True, family=HEAD):
+    def _font(self, key, size, bold=True, family=None):
         f = self.f.get(key)
-        if f is None:
-            f = self.f[key] = tkfont.Font(root=self, family=family, size=size, weight="bold" if bold else "normal")
+        if f is None:              # (family None: the UI font chosen at start-up, not at import)
+            f = self.f[key] = tkfont.Font(root=self, family=family or HEAD, size=size, weight="bold" if bold else "normal")
         return f
 
     # ---- the planet turns slowly (only its picture changes) ----------------------------------
@@ -25882,7 +25989,7 @@ class App(tk.Tk):
         self.intel_info = None  # latest Intel Wi-Fi package info, if fetched
         self.intel_adapters = []  # Intel Wi-Fi adapters found by the last scan
         self.settings = load_settings()
-        self.theme = self.settings["theme"]
+        self.theme = "light"                     # (Orbit always opens light; the Orbit page stays black)
         self.glass_ok = glass_supported()
         self.settings["blur"] = 0                   # (no see-through window any more; an old setting is dropped)
         self.glass_on = False
