@@ -855,7 +855,10 @@ def _validate(issues, ctx):
         i["owner"] = inv.owner(i["target"]) if i["target"] else None
         if i["owner"]:                                    # its program is still installed: maybe moved or updating
             i["confidence"] = "medium"
-        if i["service"] is None:
+        if i["service"] is not None:
+            if not admin:
+                i["locked"] = True                        # only an administrator may remove a service
+        else:
             acc = access_state(i["hive"], i["path"], i["value"] is None)
             if acc == "denied":
                 if i["machine"] and not admin:
@@ -905,7 +908,7 @@ def scan(cancel=lambda: False, on_step=None, ignore=(), rules=None, log=lambda s
             on_step(key, part)
     merged, by = [], {}                 # the same leftover in two places: one row that fixes both
     for i in out:
-        k = (i["cat"], i["title"].lower(), i["why"])
+        k = (i["cat"], i["title"].lower(), i["why"], i["machine"], bool(i.get("locked")))
         if k in by:
             by[k].setdefault("also", []).append(i)
         else:
@@ -984,7 +987,10 @@ def backup(issues, folder):
     os.makedirs(folder, exist_ok=True)
     keys = list(dict.fromkeys(full_path(i["hive"], i["path"]) for i in issues))
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    dest = os.path.join(folder, f"Registry-{stamp}.reg")
+    dest, n = os.path.join(folder, f"Registry-{stamp}.reg"), 1
+    while os.path.exists(dest):                  # (two fixes in one second: never overwrite a backup)
+        n += 1
+        dest = os.path.join(folder, f"Registry-{stamp}-{n}.reg")
     tmp = os.path.join(folder, f".part-{stamp}.reg")
     chunks = {}
     try:
@@ -1119,6 +1125,7 @@ def _final_report(res, folder):
         row("NOT RECOVERED", i, " (restore it from the backup above)")
     for i in res["skipped"]:
         row("skipped", i)
+    prune(folder, "Report-")
     try:
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, f"Report-{time.strftime('%Y%m%d-%H%M%S')}.txt")
@@ -1129,8 +1136,19 @@ def _final_report(res, folder):
         return None
 
 
+def prune(folder, prefix, keep=20):
+    """Delete all but the newest `keep` files named prefix*.txt in folder."""
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.startswith(prefix) and n.endswith(".txt"))
+        for n in names[:-keep]:
+            os.remove(os.path.join(folder, n))
+    except OSError:
+        pass
+
+
 def save_report(text, folder):
     """Step 11: the scan report as a text file. Returns its path or None."""
+    prune(folder, "Scan-")
     try:
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, f"Scan-{time.strftime('%Y%m%d-%H%M%S')}.txt")

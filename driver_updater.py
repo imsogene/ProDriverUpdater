@@ -3216,7 +3216,7 @@ class JunkList(tk.Canvas):
         if ticked:
             col = blend(surf, c["accent"], 0.5) if dim else c["accent"]
             self.create_oval(x - rr, cy - rr, x + rr, cy + rr, fill=col, outline=col)
-            self.create_line(x - px(4), cy, x - px(1), cy + px(3), x + px(4.5), cy - px(3.5), fill="#ffffff",
+            self.create_line(x - px(4), cy, x - px(1), cy + px(3), x + px(4.5), cy - px(3.5), fill=c["accent_text"],
                              width=max(2, px(2)), capstyle="round", joinstyle="round")
         else:
             self.create_oval(x - rr, cy - rr, x + rr, cy + rr, fill="",
@@ -4369,7 +4369,7 @@ class UninstallList(DragScrollbar, tk.Canvas):
                 bx, by, br = ix + s - px(2), cy - s / 2 + px(3), px(8)
                 self.create_oval(bx - br, by - br, bx + br, by + br, fill=c["accent"], outline=row_bg, width=px(2))
                 self.create_line(bx - br * 0.45, by, bx - br * 0.1, by + br * 0.35, bx + br * 0.5, by - br * 0.35,
-                                 fill="#ffffff", width=max(2, px(1.6)), capstyle="round", joinstyle="round")
+                                 fill=c["accent_text"], width=max(2, px(1.6)), capstyle="round", joinstyle="round")
             tx = ix + s + px(12)
             right_w = px(118)
             name_col = c["muted"] if e["no_remove"] else c["text"]
@@ -5928,9 +5928,10 @@ class UpdaterList(DragScrollbar, tk.Canvas):
                 dis = not tab.enabled
                 fill = blend(surf, c["muted"], 0.35) if dis else c["accent"]
                 round_rect(self, bx0, by0, bx1, by0 + btn_h, px(9), fill=fill, outline="")
+                ink = "#ffffff" if dis else c["accent_text"]
                 self.create_line(bx1 - arr_w, by0 + px(7), bx1 - arr_w, by0 + btn_h - px(7),
-                                 fill=blend(fill, "#ffffff", 0.35))
-                self.create_text(bx0 + btn_w / 2, cy, text="Update", fill="#ffffff", font=(FONT, 10, "bold"))
+                                 fill=blend(fill, ink, 0.35))
+                self.create_text(bx0 + btn_w / 2, cy, text="Update", fill=ink, font=(FONT, 10, "bold"))
                 ax = bx1 - arr_w / 2
                 self.create_polygon(ax - px(5), cy - px(2), ax + px(5), cy - px(2), ax, cy + px(4),
                                     fill="#ffffff", outline="")
@@ -7343,11 +7344,11 @@ class StartupFilters(tk.Canvas):
             else:
                 round_rect(self, x, y0, x + w, y0 + h, h / 2, fill=c["surface"],
                            outline=c["accent"] if self.hover == k else c["border"], width=max(1, px(1.3)))
-            fg = "#ffffff" if on else (c["bad"] if alert else c["text"])
+            fg = c["accent_text"] if on else (c["bad"] if alert else c["text"])
             self.create_text(x + px(12), y0 + h / 2, text=label, anchor="w", font=self.font, fill=fg)
             if count:
                 self.create_text(x + w - px(12), y0 + h / 2, text=count, anchor="e", font=self.font,
-                                 fill=blend(c["accent"], "#ffffff", 0.75) if on else c["muted"])
+                                 fill=blend(c["accent"], c["accent_text"], 0.75) if on else c["muted"])
             self._hits.append((k, x, x + w))
             x += w + px(6)
 
@@ -11943,12 +11944,14 @@ def ring_tilt(spin=None):
 
 def ring_photos(master, name, size, tilt):
     """A ringed planet's rings seen at tilt (radians; the globe's north pole tipped towards
-    the viewer): the top-down ring squashed by sin(tilt) is the whole ring (drawn before the
-    globe), and the near half where it crosses the globe is copied out (drawn after it), so
-    outside the globe there is a single ring and no seam. (None, None) when edge-on."""
+    the viewer): (whole ring, front part, front part's offset (dx, dy) from the centre). The
+    top-down ring squashed by sin(tilt) is the whole ring (drawn before the globe); the near
+    half where it crosses the globe is copied out, cropped to the globe (drawn after it), so
+    outside the globe there is a single ring and no seam. Nones when edge-on."""
+    none = (None, None, (0, 0))
     k = RINGED.get(name)
     if not k:
-        return None, None
+        return none
     key = (name, size, round(tilt, 4))
     got = _RING_PHOTOS.get(key)
     if got is not None:
@@ -11957,32 +11960,34 @@ def ring_photos(master, name, size, tilt):
     st, ct = math.sin(tilt), math.cos(tilt)
     w = max(2, int(round(k * R)))
     h = int(round(w * abs(st)))
-    if h < 3:
-        got = (None, None)
-    else:
-        px = art_pixels(("planet_" + name, "ring_top"), w, h)
-        if px is None:
-            got = (None, None)
-        else:
-            front = bytearray(len(px))
-            cxp, cyp = (w - 1) / 2, (h - 1) / 2
-            lower = st * ct > 0                   # the near half is below the centre (seen from above)
-            rr = R * 1.01
-            for y in range(h):
-                dy = y - cyp
-                if (dy <= 0 if lower else dy >= 0) or abs(dy) >= rr:
-                    continue
-                half = math.sqrt(rr * rr - dy * dy)
-                x0, x1 = max(0, int(cxp - half)), min(w, int(cxp + half) + 1)
-                a, b = (y * w + x0) * 4, (y * w + x1) * 4
-                front[a:b] = px[a:b]
-            try:
-                got = (tk.PhotoImage(master=master, data=png_rgba_encode(w, h, px, 0)),       # (raw bytes, stored:
-                       tk.PhotoImage(master=master, data=png_rgba_encode(w, h, front, 0)))    # made fresh per tilt)
-            except tk.TclError:
-                got = (None, None)
-    if len(_RING_PHOTOS) >= 24:                   # (each tilt step and size: keep the newest)
-        for old in list(_RING_PHOTOS)[:6]:
+    got = none
+    px = art_pixels(("planet_" + name, "ring_top"), w, h) if h >= 3 else None
+    if px is not None:
+        cxp, cyp = (w - 1) / 2, (h - 1) / 2
+        lower = st * ct > 0                       # the near half is below the centre (seen from above)
+        rr = R * 1.01
+        fx0, fx1 = max(0, int(cxp - rr)), min(w, int(cxp + rr) + 2)
+        fy0 = max(0, int(cyp)) if lower else max(0, int(cyp - rr))
+        fy1 = min(h, int(cyp + rr) + 2) if lower else min(h, int(cyp) + 1)
+        fw, fh = fx1 - fx0, fy1 - fy0
+        front = bytearray(max(0, fw * fh * 4))
+        for y in range(fy0, fy1):
+            dy = y - cyp
+            if (dy <= 0 if lower else dy >= 0) or abs(dy) >= rr:
+                continue
+            half = math.sqrt(rr * rr - dy * dy)
+            x0, x1 = max(fx0, int(cxp - half)), min(fx1, int(cxp + half) + 1)
+            if x1 > x0:
+                front[((y - fy0) * fw + x0 - fx0) * 4:((y - fy0) * fw + x1 - fx0) * 4] = px[(y * w + x0) * 4:(y * w + x1) * 4]
+        try:
+            back_ph = tk.PhotoImage(master=master, data=png_rgba_encode(w, h, px, 0))   # (raw bytes, stored:
+            front_ph = (tk.PhotoImage(master=master, data=png_rgba_encode(fw, fh, front, 0))   # made per tilt)
+                        if fw > 0 and fh > 0 else None)
+            got = (back_ph, front_ph, ((fx0 + fx1 - 1) / 2 - cxp, (fy0 + fy1 - 1) / 2 - cyp))
+        except tk.TclError:
+            got = none
+    if len(_RING_PHOTOS) >= 6:                    # (the tilts round the one shown: a few MB each)
+        for old in list(_RING_PHOTOS)[:2]:
             _RING_PHOTOS.pop(old, None)
     _RING_PHOTOS[key] = got
     return got
@@ -11993,9 +11998,11 @@ def draw_rings(cv, name, size, cx, cy, front, tilt=None):
     or the part crossing in front of it (front True: draw it last), centred at (cx, cy)."""
     if name not in RINGED:
         return
-    photo = ring_photos(cv, name, size, PlanetSpin.TILT if tilt is None else tilt)[1 if front else 0]
-    if photo is not None:
-        cv.create_image(cx, cy, image=photo)
+    back_ph, front_ph, (dx, dy) = ring_photos(cv, name, size, PlanetSpin.TILT if tilt is None else tilt)
+    if front and front_ph is not None:
+        cv.create_image(cx + dx, cy + dy, image=front_ph)
+    elif not front and back_ph is not None:
+        cv.create_image(cx, cy, image=back_ph)
 
 
 class ScanOrb(tk.Canvas):
@@ -18183,7 +18190,7 @@ class DriverList(tk.Canvas):
         if sel:
             self.create_oval(x - rr, cy - rr, x + rr, cy + rr, fill=c["accent"], outline=c["accent"])
             self.create_line(x - px(4), cy, x - px(1), cy + px(3), x + px(4.5), cy - px(3.5),
-                             fill="#ffffff", width=max(2, px(2)), capstyle="round", joinstyle="round")
+                             fill=c["accent_text"], width=max(2, px(2)), capstyle="round", joinstyle="round")
         else:
             self.create_oval(x - rr, cy - rr, x + rr, cy + rr, fill="",
                              outline=blend(surf, c["muted"], 0.6), width=max(1, px(1.5)))
@@ -18253,7 +18260,7 @@ class DriverList(tk.Canvas):
         round_rect(self, sx0, cy - sh / 2, sx1, cy + sh / 2, sh / 2, fill=track, outline="")
         kr = sh / 2 - px(3)
         kx = sx1 - sh / 2 if on else sx0 + sh / 2
-        self.create_oval(kx - kr, cy - kr, kx + kr, cy + kr, fill="#ffffff", outline="")
+        self.create_oval(kx - kr, cy - kr, kx + kr, cy + kr, fill=c["accent_text"] if on else "#ffffff", outline="")
         label = "Create a restore point first"
         lx = sx0 - px(10)
         self.create_text(lx, cy, text=label, anchor="e", font=self.f_sub,
