@@ -19,6 +19,7 @@ import sys
 import os
 import re
 import traceback
+import collections
 import faulthandler
 import json
 import math
@@ -6026,7 +6027,8 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
             out.append(("head", ("Updates Available", n or len(avail), tab if tab._selectable() else None)))
             out += [("row", (tab, r)) for r in avail]
             if not avail:
-                out.append(("note", "Every program winget knows about is up to date."
+                out.append(("note", "Looking for updates... this can take a minute or two." if tab.checking else
+                            "Every program winget knows about is up to date."
                             if tab.checked else "Not checked yet."))
         for t in extras:
             rows = self._sorted([r for r in t._visible_out() if self._match(r)])
@@ -6161,8 +6163,10 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
         isz = px(32)
         y = -self.offset
         if not lines:
-            self.create_text(W / 2, px(120), text="Nothing to show. Try another filter or clear the search.",
-                             font=self.f_empty, fill=c["muted"])
+            msg = ("Looking for updates..." if tab.checking else
+                   "Nothing to show. Try another filter or clear the search." if getattr(tab, "_auto_done", False)
+                   else "")
+            self.create_text(W / 2, px(120), text=msg, font=self.f_empty, fill=c["muted"])
         for kind, data in lines:
             h = self._h(kind)
             if y + h < 0 or y > H:
@@ -6314,8 +6318,9 @@ class ProgramsTab(ttk.Frame):
         # The scan screen (a bubble with this page's logo) covers the page until a check has run.
         self._steps, self._cancel = {}, threading.Event()
         self.orb = PackageScanOrb(self)
-        self.orb.place(x=0, y=0, relwidth=1, relheight=1)
-        self.orb.kick()
+        if not self.orb.HEADLESS:
+            self.orb.place(x=0, y=0, relwidth=1, relheight=1)
+            self.orb.kick()
 
     # ---- state ---------------------------------------------------------------------------
     def download_url(self, r):
@@ -8171,8 +8176,10 @@ class StartupSheet(DragScrollbar, tk.Canvas):
         self.create_text(L + self.f_head.measure(head) + px(12), hy, anchor="w", text=str(len(rows)),
                          font=self.f_count, fill=blend(bg, c["text"], 0.6))
         if not rows:
-            msg = ("No apps match your search." if tab.query.strip() else
-                   "No apps here." if tab.entries else "No startup apps found.")
+            msg = ("Reading your startup apps..." if tab.scanning and not tab.entries else
+                   "No apps match your search." if tab.query.strip() else
+                   "No apps here." if tab.entries else
+                   "No startup apps found." if getattr(tab, "_auto_done", False) else "")
             self.create_text(W / 2, top + px(120), text=msg, font=self.f_empty, fill=c["muted"])
         busy = not tab.enabled or tab.scanning
         sw, sh, isz = px(36), px(20), px(32)
@@ -8265,8 +8272,9 @@ class StartupTab(ttk.Frame):
         # the scan screen over the whole page until the first scan has finished
         self._steps, self._abort = {}, False
         self.orb = StartupScanOrb(self)
-        self.orb.place(x=0, y=0, relwidth=1, relheight=1)
-        self.orb.kick()
+        if not self.orb.HEADLESS:
+            self.orb.place(x=0, y=0, relwidth=1, relheight=1)
+            self.orb.kick()
 
     # ---- theming / state --------------------------------------------------
     def _update_hint(self):
@@ -11604,6 +11612,13 @@ class PlanetSpin:
                 for k in list(cls._made)[:2]:           # each holds a few MB of lookups)
                     cls._made.pop(k)
             sp = cls._made[key] = PlanetSpin(master, name, int(size))
+        now = time.perf_counter()
+        for other in cls._made.values():               # (pages left a while ago: back to the usual tilt)
+            if other is not sp and len(other._tables) > 1 and now - getattr(other, "_used", now) > 3.0:
+                other._trim()
+        if _RING_PHOTOS and name not in RINGED and now - _RING_USED[0] > 3.0:
+            _RING_PHOTOS.clear()                       # (and a ringed planet's ring pictures)
+            _RING_TOPS.clear()
         if not sp.ready and not sp.failed:
             sp._work_for(0.004)                        # a slice of the setup, between frames
             if sp._pending is not None:
@@ -11722,7 +11737,9 @@ class PlanetSpin:
         except tk.TclError:
             self.failed = True
 
-    TILT_STEPS = 72                                     # (tipping goes in 5-degree steps)
+    TILT_STEPS = 120                                    # (tipping goes in 3-degree steps)
+    TILT_NEAR = 20                                      # lookups kept this many steps either side
+    TILT_KEEP = 2 * TILT_NEAR + 1
 
     def _index_rows(self, q):
         """The pixel lookup with the planet tipped q steps from its usual tilt, made a few
@@ -11736,24 +11753,33 @@ class PlanetSpin:
         idx = array.array("I")
         lim = inner * inner
         Hm = H - 1
+        hs = (S + 1) // 2                  # the left half (and the middle column when S is odd)
+        odd = S % 2
         for j in range(S):
-            row = [1]
+            left, right = [1], []
             dy = (j - off) / R
             dy2 = dy * dy
-            for i in range(S):
+            for i in range(hs):
                 dx = (i - off) / R
                 q2 = dx * dx + dy2
                 if q2 >= lim:
-                    row.append(0)
+                    left.append(0)
+                    right.append(0)
                     continue
                 nz = sqrt(1 - q2)
                 py, pz = ct * dy - st * nz, st * dy + ct * nz
-                u = atan2(dx, pz) / tau + 0.5
+                a = atan2(dx, pz) / tau                       # the mirror pixel (-dx) has -a
                 v = asin(py if -1.0 < py < 1.0 else (1.0 if py > 0 else -1.0)) / pi + 0.5
                 vi = int(v * H)
-                row.append(2 + (vi if vi < Hm else Hm) * W + int(u * W) % W)
-            idx.extend(row)
-            if j % 12 == 11:
+                base = 2 + (vi if vi < Hm else Hm) * W
+                left.append(base + int((a + 0.5) * W) % W)
+                right.append(base + int((0.5 - a) * W) % W)
+            if odd:
+                right.pop()                                   # (the middle column is in left)
+            right.reverse()
+            idx.extend(left)
+            idx.extend(right)
+            if j % 4 == 3:
                 yield None
         yield idx
 
@@ -11767,7 +11793,7 @@ class PlanetSpin:
             job = self.__dict__.get("_job_gen")
             if job is None:
                 near = lambda t: min((t - want) % N, (want - t) % N)      # noqa: E731
-                todo = sorted((t for t in range(N) if t not in self._tables and near(t) <= 17), key=near)
+                todo = sorted((t for t in range(N) if t not in self._tables and near(t) <= self.TILT_NEAR), key=near)
                 if not todo:
                     return
                 self._job_q, self._job_gen = todo[0], self._index_rows(todo[0])
@@ -11779,12 +11805,20 @@ class PlanetSpin:
             if got is not None:
                 self._tables[self._job_q] = got
                 self._job_gen = None
-                if len(self._tables) > 36:                  # (about 16 MB at most: forget the furthest)
+                if len(self._tables) > self.TILT_KEEP:      # (about 20 MB at most: forget the furthest)
                     far = max((t for t in self._tables if t not in (0, self._q)),
                               key=lambda t: min((t - want) % N, (want - t) % N))
                     self._tables.pop(far, None)
                     self._getters.pop(far, None)
                     return
+
+    def _trim(self):
+        """Keep only the usual tilt's lookup and the one shown (a few MB each)."""
+        keep = {0, self._q}
+        for t in [t for t in self._tables if t not in keep]:
+            self._tables.pop(t, None)
+            self._getters.pop(t, None)
+        self.__dict__.pop("_job_gen", None)
 
     def _getter(self, q):
         """The itemgetter for tilt step q (a few kept ready; the rest stay as compact arrays)."""
@@ -11807,9 +11841,11 @@ class PlanetSpin:
         N = self.TILT_STEPS
         shift = int((self.turn / (2 * math.pi)) % 1.0 * W) % W
         want = int(round(self.tilt / (2 * math.pi) * N)) % N
-        if want != 0 or len(self._tables) > 1:
-            if len(self._tables) < N:                       # (less while it is held: the frame comes first)
-                self._work(0.0015 if getattr(self, "dragging", False) else 0.004, want)
+        self._used = time.perf_counter()
+        if len(self._tables) < min(N, self.TILT_KEEP) or want not in self._tables:
+            # The tips round the one shown are worked out ahead, a slice a frame (even at rest, so
+            # the first drag up or down is ready); more time while it is held (frames are quick).
+            self._work(0.005 if getattr(self, "dragging", False) else 0.003, want)
             if want not in self._tables:                    # the nearest ready, on the way there
                 want = min(self._tables, key=lambda t: min((t - want) % N, (want - t) % N))
         if want != self._q:
@@ -11933,7 +11969,11 @@ def art_photo(master, key, w, h):
 
 # Ringed planets: the width of their top-down ring picture, in planet radii (tools/bake_saturn.py)
 RINGED = {"saturn": 512 / ((512 - 4) / (2 * 2.27))}
-_RING_PHOTOS = {}                # (name, size, tilt) -> (whole ring, the part in front of the globe)
+_RING_PHOTOS = collections.OrderedDict()   # (name, size, tilt) -> (whole ring, its part in front)
+RING_NEAR = PlanetSpin.TILT_NEAR   # ring pictures made ahead this many tilt steps either side
+RING_KEEP = 2 * RING_NEAR + 3
+_RING_TOPS = {}                  # (name, width) -> the ring from above, scaled (RGBA bytes)
+_RING_USED = [0.0]               # when rings were last drawn
 
 
 def ring_tilt(spin=None):
@@ -11955,13 +11995,24 @@ def ring_photos(master, name, size, tilt):
     key = (name, size, round(tilt, 4))
     got = _RING_PHOTOS.get(key)
     if got is not None:
+        _RING_PHOTOS.move_to_end(key)             # (the least recently shown go first)
         return got
     R = size * 0.42
     st, ct = math.sin(tilt), math.cos(tilt)
     w = max(2, int(round(k * R)))
     h = int(round(w * abs(st)))
     got = none
-    px = art_pixels(("planet_" + name, "ring_top"), w, h) if h >= 3 else None
+    top = _RING_TOPS.get((name, w))
+    if top is None:                               # the ring from above at this size (once)
+        top = art_pixels(("planet_" + name, "ring_top"), w, w)
+        if len(_RING_TOPS) >= 3:
+            _RING_TOPS.pop(next(iter(_RING_TOPS)))
+        _RING_TOPS[(name, w)] = top
+    px = None
+    if top is not None and h >= 3:                # squashed to h rows: each takes the row it falls on
+        stride = w * 4
+        px = bytearray(b"".join(top[r * stride:(r + 1) * stride]
+                                for r in (min(w - 1, int((y + 0.5) * w / h)) for y in range(h))))
     if px is not None:
         cxp, cyp = (w - 1) / 2, (h - 1) / 2
         lower = st * ct > 0                       # the near half is below the centre (seen from above)
@@ -11986,11 +12037,25 @@ def ring_photos(master, name, size, tilt):
             got = (back_ph, front_ph, ((fx0 + fx1 - 1) / 2 - cxp, (fy0 + fy1 - 1) / 2 - cyp))
         except tk.TclError:
             got = none
-    if len(_RING_PHOTOS) >= 6:                    # (the tilts round the one shown: a few MB each)
-        for old in list(_RING_PHOTOS)[:2]:
-            _RING_PHOTOS.pop(old, None)
+    while len(_RING_PHOTOS) >= RING_KEEP:         # (the tilts round the one shown: under 1 MB each)
+        _RING_PHOTOS.popitem(last=False)
     _RING_PHOTOS[key] = got
     return got
+
+
+def rings_ahead(cv, name, size, spin):
+    """While the planet rests, make one ring picture a frame for the tilts round the one shown
+    (nearest first), so dragging it up or down only shows pictures already made (each takes
+    Tk ~14 ms to read: made while dragging, they would stutter)."""
+    if name not in RINGED or spin is None or getattr(spin, "dragging", False):
+        return
+    N, q = PlanetSpin.TILT_STEPS, spin._q
+    for d in range(1, RING_NEAR + 1):
+        for t in ((q + d) % N, (q - d) % N):
+            tilt = PlanetSpin.TILT + 2 * math.pi * t / N
+            if (name, size, round(tilt, 4)) not in _RING_PHOTOS:
+                ring_photos(cv, name, size, tilt)
+                return
 
 
 def draw_rings(cv, name, size, cx, cy, front, tilt=None):
@@ -11998,7 +12063,15 @@ def draw_rings(cv, name, size, cx, cy, front, tilt=None):
     or the part crossing in front of it (front True: draw it last), centred at (cx, cy)."""
     if name not in RINGED:
         return
-    back_ph, front_ph, (dx, dy) = ring_photos(cv, name, size, PlanetSpin.TILT if tilt is None else tilt)
+    tilt = PlanetSpin.TILT if tilt is None else tilt
+    if getattr(cv, "_grab", None) is not None and (name, size, round(tilt, 4)) not in _RING_PHOTOS:
+        # Held and not made yet: the nearest made (within 2 steps) for now, the exact one once let go
+        step = 2 * math.pi / PlanetSpin.TILT_STEPS
+        near = [k for k in _RING_PHOTOS if k[0] == name and k[1] == size and abs(k[2] - tilt) <= 2.01 * step]
+        if near:
+            tilt = min(near, key=lambda k: abs(k[2] - tilt))[2]
+    _RING_USED[0] = time.perf_counter()
+    back_ph, front_ph, (dx, dy) = ring_photos(cv, name, size, tilt)
     if front and front_ph is not None:
         cv.create_image(cx + dx, cy + dy, image=front_ph)
     elif not front and back_ph is not None:
@@ -12172,7 +12245,14 @@ class ScanOrb(tk.Canvas):
         return f
 
     # ---- states ------------------------------------------------------------------
+    # HEADLESS: the page shows its results straight away; this screen is never put over it and
+    # draws nothing, but keeps its states ("idle", "scan", "hidden") for the page's logic.
+    HEADLESS = False
+
     def begin_scan(self, note=""):
+        if self.HEADLESS:
+            self.mode, self.final, self.note = "scan", None, note
+            return
         now = time.perf_counter()
         self.mode, self.final, self.note = "scan", None, note
         self.disp, self.scan_t0, self.done_t, self.done_n = 0.0, now, now, 0
@@ -12195,18 +12275,23 @@ class ScanOrb(tk.Canvas):
     def finish(self, total, failed):
         """The scan is done (the animation catches up, then shows the result)."""
         self.final = (total, failed)
+        if self.HEADLESS:
+            self.mode = "hidden"
+            return
         self.kick()
 
     def abort(self, note="Scan aborted"):
         """The scan was aborted: back to the start button, saying so."""
         self.mode, self.final, self.note = "idle", None, note
+        if self.HEADLESS:
+            return
         self.disp, self.ripples, self.abort_hover = 0.0, [], False
         self.configure(cursor="")
         self._draw()
         self.kick()
 
     def kick(self):
-        if self._job is None:
+        if self._job is None and not self.HEADLESS:
             self._job = self.after(self.FRAME_MS, self._tick)
 
     def _can_scan(self):
@@ -12228,6 +12313,8 @@ class ScanOrb(tk.Canvas):
 
     def drop(self):
         """Bring the screen down over the results: the results fade away over it."""
+        if self.HEADLESS:
+            return
         self.on_cover(True)
         if self.winfo_manager():
             self.place_configure(y=0)
@@ -12381,6 +12468,8 @@ class ScanOrb(tk.Canvas):
         return r, cy, hint_y, hint_y + px(96), cols, chip_h, gap, hint_y + px(46)
 
     def _draw(self):
+        if self.HEADLESS:
+            return
         self.delete("all")
         self._hits = []
         c = getattr(self.app, "c", None)
@@ -12532,6 +12621,7 @@ class ScanOrb(tk.Canvas):
                 spin.dragging = getattr(self, "_grab", None) is not None
                 spin.draw(self, cx, pc)
             draw_rings(self, self.PLANET, size, cx, pc, True, ring_tilt(spin))
+            rings_ahead(self, self.PLANET, size, spin)
         self._circle = (cx, pc, R)
         f_big = self._font("d3big", px(30))
         f_meta = self._font("d3meta", px(13), bold=False)
@@ -13155,7 +13245,10 @@ class DriverScanOrb(ScanOrb):
 
 class PackageScanOrb(ScanOrb):
     """The scan screen of the Programs, Python, .NET and VC++ pages: the page's own logo tile
-    in the orb, which takes its colours from that logo."""
+    in the orb, which takes its colours from that logo. (Design three: headless, the Updates
+    page shows its list at once.)"""
+
+    HEADLESS = True
 
     COLOURS = {   # kind: (OUTER, INNER, GLOW, RIM, RING)
         "programs": ("#2b3fc2", "#b2ada9", "#b1aca8", "#9db4ff", "#4c8dff"),
@@ -13277,7 +13370,9 @@ class PackageScanOrb(ScanOrb):
 class StartupScanOrb(ScanOrb):
     """The Startup Apps page's scan screen: an animated power symbol in the orb (see
     draw_idle_center), then three steps: the startup entries, their signatures, and
-    Windows' measured impact."""
+    Windows' measured impact. (Design three: headless, the page shows its list at once.)"""
+
+    HEADLESS = True
 
     OUTER, INNER, GLOW, RIM, RING = "#66615c", "#ada9a5", "#a09b97", "#dfdddc", "#ffa45f"
     START_LABEL = "Scan"
@@ -26101,6 +26196,8 @@ class App(tk.Tk):
         self._place_log()                       # does nothing until the log is built
         if DESIGN_THREE:
             self._section_follow(title)
+            if title in ("Programs", "Startup Apps"):
+                self.after(300, lambda t=title: self._auto_check(t))
         sub = {"Drivers": "Scan, review and update drivers. You choose what gets installed.",
                "Cleanup": "Free up disk space: clean temp files and caches now, or scan deeper for clutter.",
                "Uninstaller": "Remove programs you no longer need.",
@@ -26442,7 +26539,41 @@ class App(tk.Tk):
         if old is not None:
             old.close()
         self._orbit_menu = OrbitMenu(self, x, y)
+        self._orbit_menu_t = time.perf_counter()
         self.section_bar._draw()                       # (the logo stays lit while its menu is open)
+        if not getattr(self, "_menu_hooks", False):
+            # The menu is a borderless window: Windows often never gives it the keyboard focus,
+            # so it can't rely on losing it. Any press in the main window (it is in every widget's
+            # bindings) closes it instead, and so does moving or hiding the window.
+            self._menu_hooks = True
+            self.bind("<ButtonPress>", self._menu_outside, add="+")
+            self.bind("<Configure>", lambda e: e.widget is self and self._menu_outside(None), add="+")
+            self.bind("<Unmap>", lambda e: e.widget is self and self._menu_outside(None), add="+")
+
+    def _auto_check(self, title):
+        """Updates and Startup have no start screen: the first time one is opened, it checks."""
+        try:
+            if self.top_nb.tab(self.top_nb.select(), "text") != title or self.busy:
+                return
+        except tk.TclError:
+            return
+        if title == "Programs":
+            tab = next((t for t in self.pkg_tabs if t.label == "Programs"), None)
+            if tab is not None and not getattr(tab, "_auto_done", False) and not tab.checking and tab.enabled:
+                tab.start_check()
+        elif title == "Startup Apps":
+            st = self.startup
+            if not getattr(st, "_auto_done", False) and not st.scanning and st.enabled:
+                st._auto_done = True
+                st.start_scan()
+
+    def _menu_outside(self, _e):
+        m = getattr(self, "_orbit_menu", None)
+        if m is None:
+            return
+        if time.perf_counter() - getattr(self, "_orbit_menu_t", 0.0) < 0.25:
+            return                                     # (the right-click that opened it)
+        m.close()
 
     def toggle_keep_awake(self):
         self._keep_awake = not getattr(self, "_keep_awake", False)
@@ -28168,7 +28299,31 @@ def sprite_png(key):
     raise KeyError(key)
 
 
+def avoid_cpus():
+    """Settings "avoid_cpus": logical CPUs this PC's Orbit must not run on (a CPU core that is
+    unstable crashes programs at random with impossible errors). Applied to this process (and
+    so to the programs it starts); unset on every other PC."""
+    try:
+        bad = [int(n) for n in (load_settings().get("avoid_cpus") or [])]
+        if not bad:
+            return
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        proc_mask, sys_mask = ctypes.c_size_t(), ctypes.c_size_t()
+        if not k.GetProcessAffinityMask(ctypes.c_void_p(k.GetCurrentProcess()), ctypes.byref(proc_mask),
+                                        ctypes.byref(sys_mask)):
+            return
+        mask = sys_mask.value
+        for n in bad:
+            mask &= ~(1 << n)
+        if mask:
+            k.SetProcessAffinityMask(ctypes.c_void_p(k.GetCurrentProcess()), ctypes.c_size_t(mask))
+    except Exception:
+        pass
+
+
 def main():
+    avoid_cpus()
     install_crash_handlers()
     enable_dpi_awareness()
     load_embedded_fonts()
