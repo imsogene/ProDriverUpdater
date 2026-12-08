@@ -6938,7 +6938,10 @@ class ProgramsTab(ttk.Frame):
             self.check_done_quiet(out, cur, str(saved.get("note") or ""), None)
             self.last_check = float(saved.get("t") or time.time())
             self._auto_done = True                       # (no automatic check: Refresh checks again)
-            self.orb.mode = "hidden"
+            self.orb.mode = "hidden"                     # the page opens on the saved results
+            if self.orb.winfo_manager():
+                self.orb.place_forget()
+                self.orb.on_cover(False)
             self.refresh()
         except Exception as exc:                          # (an old or damaged save: check as usual)
             self.app.log(f"Couldn't use the saved {self.label} results: {exc}")
@@ -11705,7 +11708,8 @@ class PlanetSpin:
             air, air_k, gain = {"ocean": ((0.16, 0.36, 0.85), 0.45, 1.3), "ice": ((0.42, 0.78, 0.9), 0.6, 1.35),
                                 "rust": ((0.85, 0.5, 0.3), 0.28, 1.35),
                                 "jupiter": ((0.95, 0.85, 0.7), 0.25, 1.35),
-                                "saturn": ((0.95, 0.88, 0.7), 0.25, 1.35)}.get(self.name, ((0, 0, 0), 0.0, 1.35))
+                                "saturn": ((0.95, 0.88, 0.7), 0.25, 1.35),
+                                "venus": ((1.0, 0.86, 0.6), 0.25, 1.35)}.get(self.name, ((0, 0, 0), 0.0, 1.35))
             idx, shade = [], bytearray()
             yield
             for j in range(S):
@@ -13282,10 +13286,10 @@ class DriverScanOrb(ScanOrb):
 
 class PackageScanOrb(ScanOrb):
     """The scan screen of the Programs, Python, .NET and VC++ pages: the page's own logo tile
-    in the orb, which takes its colours from that logo. (Design three: headless, the Updates
-    page shows its list at once.)"""
+    in the orb, which takes its colours from that logo. (Design three: Venus, its poem and
+    Scan; once a check's results are saved, the page opens on them instead.)"""
 
-    HEADLESS = True
+    HEADLESS = False
 
     COLOURS = {   # kind: (OUTER, INNER, GLOW, RIM, RING)
         "programs": ("#2b3fc2", "#b2ada9", "#b1aca8", "#9db4ff", "#4c8dff"),
@@ -21986,7 +21990,8 @@ class OrbitMenu(tk.Toplevel):
 
 ABOUT_PLANETS = (   # the About panel: planet (PLANET_ART), its name, its colour, its poem
     ("ocean", "Earth", "#5b9bd8", "cleanup"), ("ice", "Uranus", "#7cc9d4", "drivers"),
-    ("rust", "Mars", "#cf6448", "uninstall"), ("rock", "Mercury", "#a3a09b", "programs"),
+    ("rust", "Mars", "#cf6448", "uninstall"), ("venus", "Venus", "#e2bd7f", "programs"),
+    ("rock", "Mercury", "#a3a09b", "installers"),
     ("moon", "Moon", "#c7c3bb", "startup"), ("jupiter", "Jupiter", "#d6a06c", "analyze"),
     ("saturn", "Saturn", "#e0c48c", "registry"),
     ("sun", "Sun", "#e8b54a", "status"),
@@ -26234,7 +26239,7 @@ class App(tk.Tk):
         self._place_log()                       # does nothing until the log is built
         if DESIGN_THREE:
             self._section_follow(title)
-            if title in ("Programs", "Startup Apps"):
+            if title == "Startup Apps":                # (Updates has its planet and Scan again)
                 self.after(300, lambda t=title: self._auto_check(t))
         sub = {"Drivers": "Scan, review and update drivers. You choose what gets installed.",
                "Cleanup": "Free up disk space: clean temp files and caches now, or scan deeper for clutter.",
@@ -28331,7 +28336,7 @@ PackageScanOrb.pkey = lambda self: self.kind                               # typ
 ToolScanOrb.pkey = lambda self: type(self.tab).__name__[:-3].lower()       # type: ignore[method-assign]
 # design three: each scan screen's planet and its line before a scan
 for _orb, _planet, _hero in ((CleanerScanOrb, "ocean", "Make some room"), (DriverScanOrb, "ice", "Check your drivers"),
-                             (UninstallScanOrb, "rust", "Your programs"), (PackageScanOrb, "rock", "Keep it up to date"),
+                             (UninstallScanOrb, "rust", "Your programs"), (PackageScanOrb, "venus", "Keep it up to date"),
                              (StartupScanOrb, "moon", "A quicker start")):
     _orb.PLANET, _orb.HERO = _planet, _hero
 ART_TABLES = (WELCOME_ART, UNINSTALL_ART, UPDATERS_ART, CLEANUP_ART, INTRO_ART, ORB_ART, PLANET_ART)

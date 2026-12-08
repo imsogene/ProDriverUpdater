@@ -76,13 +76,13 @@ def norm(v):
     return tuple(c / n for c in v)
 
 
-def globe(rgb_map):
+def globe(rgb_map, air=(0.95, 0.88, 0.7)):
     """The still picture: the lit globe (PlanetSpin's light) and its soft glow."""
     S, R = SIZE, SIZE * 0.42
     off = (S - 1) / 2
     lx, ly, lz = norm(LIGHT)
     ct, st = math.cos(TILT), math.sin(TILT)
-    air, air_k, gain = (0.95, 0.88, 0.7), 0.25, 1.35
+    air_k, gain = 0.25, 1.35
     out = bytearray(S * S * 4)
     sub = (0.25, 0.75)
     for j in range(S):
@@ -159,13 +159,13 @@ def b64_lines(b, indent):
     return [f"{indent}'{b[i:i + 100]}'" for i in range(0, len(b), 100)]
 
 
-def put_map(rgb):
+def put_map(rgb, name="saturn"):
     path = os.path.join(ROOT, "pdu_maps.py")
     src = open(path, encoding="utf-8").read()
     b = base64.b64encode(zlib.compress(rgb, 9)).decode("ascii")
-    entry = "    'saturn': (\n" + "\n".join(f"        {b[i:i + 100]!r}" for i in range(0, len(b), 100)) + "\n    ),\n"
-    if "    'saturn': (" in src:
-        a = src.index("    'saturn': (")
+    entry = f"    '{name}': (\n" + "\n".join(f"        {b[i:i + 100]!r}" for i in range(0, len(b), 100)) + "\n    ),\n"
+    if f"    '{name}': (" in src:
+        a = src.index(f"    '{name}': (")
         z = src.index("    ),\n", a) + len("    ),\n")
         src = src[:a] + entry + src[z:]
     else:
@@ -174,10 +174,10 @@ def put_map(rgb):
     open(path, "w", encoding="utf-8", newline="\n").write(src)
 
 
-def put_art(pngs):
+def put_art(pngs, name="saturn"):
     path = os.path.join(ROOT, "pdu_art.py")
     src = open(path, encoding="utf-8").read()
-    lines = ["    'planet_saturn': {"]
+    lines = [f"    'planet_{name}': {{"]
     for part, data in pngs.items():
         b = base64.b64encode(data).decode()
         lines.append(f"        '{part}': {{\"pivot\": (0.5000, 0.5000), \"png\": (")
@@ -185,8 +185,8 @@ def put_art(pngs):
         lines.append("        )},")
     lines.append("    },")
     entry = "\n".join(lines) + "\n"
-    if "    'planet_saturn': {" in src:
-        a = src.index("    'planet_saturn': {")
+    if f"    'planet_{name}': {{" in src:
+        a = src.index(f"    'planet_{name}': {{")
         z = src.index("\n    },\n", a) + len("\n    },\n")
         src = src[:a] + entry + src[z:]
     else:
