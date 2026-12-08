@@ -77,6 +77,7 @@ from pdu_core import *  # noqa: E402,F401,F403
 from pdu_core import (  # noqa: E402
     _powershell, _ps_quote, _shortcut_target,
 )
+import pdu_registry  # noqa: E402
 
 # --------------------------------------------------------------------------
 # GUI
@@ -336,16 +337,16 @@ def setup_fonts(root):
 PALETTES = {
     "dark": dict(
         bg="#08080e", surface="#111019", surface2="#1b1a27", border="#242331",
-        text="#f5f4fb", muted="#8c889f", accent="#8b5cf6", accent_hover="#a07dff",
-        accent_text="#ffffff", good="#34d399", warn="#f5b942", bad="#fb7185",
-        select="#231c44", stripe="#0d0d15", checked="#1f1940", sidebar="#0b0b13",
-        side="#0b0b13", side2="#0b0b13", side_fg="#8c889f", side_hi="#b9a3ff", orange="#ff7b4a"),
+        text="#f5f4fb", muted="#8c889f", accent="#f3f1ec", accent_hover="#ffffff",
+        accent_text="#16141a", good="#34d399", warn="#f5b942", bad="#fb7185",
+        select="#2a2830", stripe="#0d0d15", checked="#25232b", sidebar="#0b0b13",
+        side="#0b0b13", side2="#0b0b13", side_fg="#8c889f", side_hi="#f3f1ec", orange="#ff7b4a"),
     "light": dict(
-        bg="#f4f3f9", surface="#ffffff", surface2="#efedf6", border="#e4e1ef",
-        text="#1c1530", muted="#6d6888", accent="#6d28d9", accent_hover="#7c3aed",
+        bg="#f4f3f9", surface="#ffffff", surface2="#f2f1f1", border="#e9e8e7",
+        text="#1c1a22", muted="#6d6a74", accent="#1c1a22", accent_hover="#000000",
         accent_text="#ffffff", good="#13885a", warn="#b7791f", bad="#d92d20",
-        select="#ede7fe", stripe="#f8f7fc", checked="#efe8ff", sidebar="#fbfaff",
-        side="#fbfaff", side2="#fbfaff", side_fg="#6d6888", side_hi="#6d28d9", orange="#ff7a45"),
+        select="#ecebef", stripe="#f8f8f9", checked="#efeef2", sidebar="#fbfbfc",
+        side="#fbfbfc", side2="#fbfbfc", side_fg="#6d6a74", side_hi="#1c1a22", orange="#ff7a45"),
 }
 assert set(PALETTES) == set(THEME_NAMES), "pdu_core.THEME_NAMES must list PALETTES' themes"
 
@@ -1369,7 +1370,7 @@ class ModernProgress(tk.Canvas):
 
 # Gradient sets for the pill tabs (left -> right), sampled from the material-style
 # reference: coral/orange, purple/pink, violet. Tab n uses set n (cycling).
-PILL_GRADIENTS = [("#ff6f5e", "#ffa45f"), ("#7a22f4", "#ff9ec0"), ("#7720ec", "#c24cff")]
+PILL_GRADIENTS = [("#ff6f5e", "#ffa45f"), ("#918b85", "#ff9ec0"), ("#8c8680", "#aaa5a1")]
 
 
 def _hex_rgb(h):
@@ -2891,7 +2892,7 @@ class PackageTab(ttk.Frame):
 JUNK_CATS = {                          # finding category -> (name shown, colour)
     "Cache / temp": ("Caches and temp", "#1D9E75"),
     "Recycle Bin": ("Recycle Bin", "#8A8A84"),
-    "Old installer": ("Old installers", "#7F77DD"),
+    "Old installer": ("Old installers", "#aeaaa6"),
     "Leftover folder": ("Leftover folders", "#D85A30"),
     "Large unused file": ("Large unused files", "#D4537E"),
     "Duplicate": ("Duplicates", "#378ADD"),
@@ -4072,7 +4073,7 @@ UNINST_BUCKETS = (("big", "More than 1 GB", 1 << 20), ("mid", "100 MB – 1 GB",
                   ("small", "Less than 100 MB", 1), ("none", "Size unknown", 0))
 _PUB_SUFFIX_RE = re.compile(r"[,.]?\s+(corporation|corp\.?|incorporated|inc\.?|llc|l\.l\.c\.|ltd\.?|limited|"
                             r"gmbh|co\.?,?\s*ltd\.?|s\.a\.|ag|b\.v\.)$", re.I)
-_TILE_COLOURS = ("#3b82f6", "#8b5cf6", "#ec4899", "#f59e0b", "#10b981", "#06b6d4", "#ef4444", "#6366f1")
+_TILE_COLOURS = ("#3b82f6", "#14b8a6", "#9f9a95", "#f59e0b", "#10b981", "#06b6d4", "#ef4444", "#aeaaa6")
 
 
 def publisher_key(pub):
@@ -5498,9 +5499,9 @@ class HistoryDialog(tk.Toplevel):
             pass
 
 
-UPDATER_GRADIENT = ("#7c5cff", "#2f8cff")
-UPDATER_LOGOS = {"programs": ("#7c5cff", "#2f8cff"), "python": ("#4f8fe0", "#244f91"),
-                 "dotnet": ("#a97bff", "#512bd4"), "vcredist": ("#f472b6", "#8b5cf6")}
+UPDATER_GRADIENT = ("#b2ada9", "#2f8cff")
+UPDATER_LOGOS = {"programs": ("#b2ada9", "#2f8cff"), "python": ("#4f8fe0", "#244f91"),
+                 "dotnet": ("#c0bdba", "#867f79"), "vcredist": ("#b7b3af", "#ada9a5")}
 
 
 def paint_updater_tile(p, kind, cx, cy, s, spin=0.0, px=None):
@@ -7097,7 +7098,7 @@ def draw_switch(cv, x0, cy, w, h, pos, c, bg, late=False, dim=False):
     is inside an AALayer that exposes its painter (_aa_p), else with plain canvas shapes."""
     r = h / 2
     pos = max(0.0, min(1.0, pos))
-    on_col = blend(c["accent"], "#c084fc", 0.45) if late else c["accent"]
+    on_col = blend(c["accent"], "#c3c0bd", 0.45) if late else c["accent"]
     off_fill, off_edge = blend(bg, c["muted"], 0.20), blend(bg, c["muted"], 0.42)
     fill = blend(off_fill, on_col, pos)
     edge = blend(off_edge, on_col, pos)
@@ -7627,7 +7628,7 @@ class StartupList(DragScrollbar, tk.Canvas):
             if wanted and e.get("delay"):
                 chips.append((f"+{fmt_delay(e['delay'])}", c["accent"], blend(row_bg, c["accent"], 0.15)))
             if changed:
-                chips.append(("Will start" if tab.pending[e["id"]] else "Will be off", "#ffffff", c["accent"]))
+                chips.append(("Will start" if tab.pending[e["id"]] else "Will be off", c["accent_text"], c["accent"]))
             for text, fg, fill in chips:
                 if x + self.f_chip.measure(text) + px(12) > tx + room:
                     break
@@ -7958,7 +7959,7 @@ class StartupToast(tk.Canvas):
         # the rocket in its window: it lifts a little and its flame flickers
         s = px(44)
         bx, by = px(12), (H - s) / 2
-        round_rect(self, bx, by, bx + s, by + s, px(11), fill="#2a2560", outline="")
+        round_rect(self, bx, by, bx + s, by + s, px(11), fill="#46423f", outline="")
         t = time.perf_counter() - self.t0 if windows_animations_on() else 0.0
         lift = px(5) * min(1.0, t / 0.6) ** 2 + px(1.2) * math.sin(t * 9) * min(1.0, t)
         flick = 1 + 0.35 * math.sin(t * 31) * min(1.0, t * 2)
@@ -8877,8 +8878,8 @@ class StartupTab(ttk.Frame):
 
 
 CLEAN_TILES = {"temp": "#f59e0b", "chrome_cache": "#14b8a6", "edge_cache": "#3b82f6", "dumps": "#ef4444",
-               "wer": "#8b5cf6", "recycle": "#22c55e", "chrome_cookies": "#c2853a", "edge_cookies": "#d97706",
-               "dev_caches": "#0ea5e9", "junk_installers": "#a855f7", "junk_leftovers": "#64748b",
+               "wer": "#0d9488", "recycle": "#22c55e", "chrome_cookies": "#c2853a", "edge_cookies": "#d97706",
+               "dev_caches": "#0ea5e9", "junk_installers": "#eab308", "junk_leftovers": "#64748b",
                "junk_large": "#f97316", "junk_dups": "#06b6d4"}
 
 # The Cleanup scan also looks deeper (what Deep scan did): these four come from scan_junk and
@@ -8902,6 +8903,14 @@ def fmt_clean_size(n):
     return "Zero KB" if not n else fmt_bytes(n)
 
 
+def is_dark_colour(col):
+    try:
+        r, g, b = (int(col[i:i + 2], 16) for i in (1, 3, 5))
+    except (ValueError, TypeError):
+        return False
+    return 0.299 * r + 0.587 * g + 0.114 * b < 110
+
+
 def draw_tick_box(cv, x, cy, sz, state, c, px, bg=None):
     """Rounded checkbox: state 'on', 'part' (some items) or 'off'; bg: the colour behind it."""
     y0, y1 = cy - sz / 2, cy + sz / 2
@@ -8909,13 +8918,20 @@ def draw_tick_box(cv, x, cy, sz, state, c, px, bg=None):
         round_rect(cv, x, y0, x + sz, y1, px(5), fill=bg or c["surface"],
                    outline=blend(c["surface"], c["muted"], 0.6), width=max(1, px(1.5)))
         return
-    round_rect(cv, x, y0, x + sz, y1, px(5), fill=c["accent"], outline="")
+    dark = is_dark_colour(c["bg"])
+    if dark:                                      # black on the dark pages, with a fine light edge
+        round_rect(cv, x, y0, x + sz, y1, px(5), fill="#0c0a0e", outline=blend(c["surface"], "#ffffff", 0.32),
+                   width=max(1, px(1)))
+        ink = "#ffffff"
+    else:
+        round_rect(cv, x, y0, x + sz, y1, px(5), fill=c["accent"], outline="")
+        ink = c["accent_text"]
     w = max(2, px(2))
     if state == "on":
         cv.create_line(x + sz * 0.26, cy + sz * 0.02, x + sz * 0.44, cy + sz * 0.2, x + sz * 0.76, cy - sz * 0.2,
-                       fill="#ffffff", width=w, capstyle="round", joinstyle="round")
+                       fill=ink, width=w, capstyle="round", joinstyle="round")
     else:
-        cv.create_line(x + sz * 0.28, cy, x + sz * 0.72, cy, fill="#ffffff", width=w, capstyle="round")
+        cv.create_line(x + sz * 0.28, cy, x + sz * 0.72, cy, fill=ink, width=w, capstyle="round")
 
 
 def draw_clean_icon(cv, tid, cx, cy, s, px):
@@ -11272,7 +11288,7 @@ def draw_hollow_pill(p, x0, y0, x1, y1, c, bg, kind="outline", enabled=True, hov
     if not enabled:
         cols = (blend(bg, c["muted"], 0.45),) * 2
     elif kind == "primary":
-        c0, c1 = grad or ("#6444ee", "#a383ff")
+        c0, c1 = grad or ("#9e9994", "#c4c1be")
         cols = (blend(c0, "#ffffff", 0.22 * lit), blend(c1, "#ffffff", 0.22 * lit))
     else:
         rest = blend(bg, tint, 0.6) if tint else blend(bg, c["text"], 0.3)
@@ -11635,7 +11651,8 @@ class PlanetSpin:
             inner = (R - 0.7) / R                      # the still picture's own soft edge shows round it
             air, air_k, gain = {"ocean": ((0.16, 0.36, 0.85), 0.45, 1.3), "ice": ((0.42, 0.78, 0.9), 0.6, 1.35),
                                 "rust": ((0.85, 0.5, 0.3), 0.28, 1.35),
-                                "jupiter": ((0.95, 0.85, 0.7), 0.25, 1.35)}.get(self.name, ((0, 0, 0), 0.0, 1.35))
+                                "jupiter": ((0.95, 0.85, 0.7), 0.25, 1.35),
+                                "saturn": ((0.95, 0.88, 0.7), 0.25, 1.35)}.get(self.name, ((0, 0, 0), 0.0, 1.35))
             idx, shade = [], bytearray()
             yield
             for j in range(S):
@@ -11869,6 +11886,118 @@ def planet_photo(master, name, size):
     return photo
 
 
+def art_pixels(key, w, h):
+    """A baked picture (sprite_png key) scaled to w x h by GDI+ (bicubic), as RGBA bytes (red
+    first, not premultiplied), or None."""
+    try:
+        gp = _Gdip.api()
+        levels = AAPainter.sprite_bitmap(gp, key)
+        if not levels:
+            return None
+        src = next((lv for lv in reversed(levels) if lv[2] >= w), levels[0])
+        buf = (ctypes.c_ubyte * (w * h * 4))()
+        bmp, g = ctypes.c_void_p(), ctypes.c_void_p()
+        # 32bpp ARGB, not premultiplied: GDI+ undoes the premultiply itself (in C, not a Python loop)
+        if gp.CreateBitmapFromScan0(w, h, w * 4, 0x0026200A, buf, ctypes.byref(bmp)) != 0:
+            return None
+        gp.GetImageGraphicsContext(bmp, ctypes.byref(g))
+        gp.SetInterpolationMode(g, 7)
+        gp.SetPixelOffsetMode(g, 4)
+        gp.DrawImageRectRect(g, src[0], 0, 0, w, h, 0, 0, src[2], src[3], 2, None, None, None)
+        gp.DeleteGraphics(g)
+        gp.DisposeImage(bmp)
+        return bytearray(buf)                        # (red first, as the sprites are loaded)
+    except Exception:
+        return None
+
+
+def art_photo(master, key, w, h):
+    """A baked picture (sprite_png key) as a Tk picture w x h px, alpha kept; scaled once per
+    size. None if it can't be made."""
+    w, h = max(2, int(w)), max(2, int(h))
+    ck = (key, w, h)
+    if ck in _PLANET_PHOTOS:
+        return _PLANET_PHOTOS[ck]
+    px = art_pixels(key, w, h)
+    try:
+        photo = tk.PhotoImage(master=master, data=base64.b64encode(png_rgba_encode(w, h, px))) if px else None
+    except tk.TclError:
+        photo = None
+    if len(_PLANET_PHOTOS) >= 16:
+        for k in list(_PLANET_PHOTOS)[:4]:
+            _PLANET_PHOTOS.pop(k, None)
+    _PLANET_PHOTOS[ck] = photo
+    return photo
+
+
+# Ringed planets: the width of their top-down ring picture, in planet radii (tools/bake_saturn.py)
+RINGED = {"saturn": 512 / ((512 - 4) / (2 * 2.27))}
+_RING_PHOTOS = {}                # (name, size, tilt) -> (whole ring, the part in front of the globe)
+
+
+def ring_tilt(spin=None):
+    """The rings' tilt: the globe's own (PlanetSpin.TILT plus the step it is tipped to)."""
+    q = getattr(spin, "_q", 0) if spin is not None else 0
+    return PlanetSpin.TILT + 2 * math.pi * q / PlanetSpin.TILT_STEPS
+
+
+def ring_photos(master, name, size, tilt):
+    """A ringed planet's rings seen at tilt (radians; the globe's north pole tipped towards
+    the viewer): the top-down ring squashed by sin(tilt) is the whole ring (drawn before the
+    globe), and the near half where it crosses the globe is copied out (drawn after it), so
+    outside the globe there is a single ring and no seam. (None, None) when edge-on."""
+    k = RINGED.get(name)
+    if not k:
+        return None, None
+    key = (name, size, round(tilt, 4))
+    got = _RING_PHOTOS.get(key)
+    if got is not None:
+        return got
+    R = size * 0.42
+    st, ct = math.sin(tilt), math.cos(tilt)
+    w = max(2, int(round(k * R)))
+    h = int(round(w * abs(st)))
+    if h < 3:
+        got = (None, None)
+    else:
+        px = art_pixels(("planet_" + name, "ring_top"), w, h)
+        if px is None:
+            got = (None, None)
+        else:
+            front = bytearray(len(px))
+            cxp, cyp = (w - 1) / 2, (h - 1) / 2
+            lower = st * ct > 0                   # the near half is below the centre (seen from above)
+            rr = R * 1.01
+            for y in range(h):
+                dy = y - cyp
+                if (dy <= 0 if lower else dy >= 0) or abs(dy) >= rr:
+                    continue
+                half = math.sqrt(rr * rr - dy * dy)
+                x0, x1 = max(0, int(cxp - half)), min(w, int(cxp + half) + 1)
+                a, b = (y * w + x0) * 4, (y * w + x1) * 4
+                front[a:b] = px[a:b]
+            try:
+                got = (tk.PhotoImage(master=master, data=png_rgba_encode(w, h, px, 0)),       # (raw bytes, stored:
+                       tk.PhotoImage(master=master, data=png_rgba_encode(w, h, front, 0)))    # made fresh per tilt)
+            except tk.TclError:
+                got = (None, None)
+    if len(_RING_PHOTOS) >= 24:                   # (each tilt step and size: keep the newest)
+        for old in list(_RING_PHOTOS)[:6]:
+            _RING_PHOTOS.pop(old, None)
+    _RING_PHOTOS[key] = got
+    return got
+
+
+def draw_rings(cv, name, size, cx, cy, front, tilt=None):
+    """A ringed planet's rings: the whole ring behind the globe (front False: draw it first)
+    or the part crossing in front of it (front True: draw it last), centred at (cx, cy)."""
+    if name not in RINGED:
+        return
+    photo = ring_photos(cv, name, size, PlanetSpin.TILT if tilt is None else tilt)[1 if front else 0]
+    if photo is not None:
+        cv.create_image(cx, cy, image=photo)
+
+
 class ScanOrb(tk.Canvas):
     """A page's start screen and scan animation, laid over its results.
       idle:   a big glowing button that breathes, with dots orbiting it, and the scan's
@@ -11890,7 +12019,7 @@ class ScanOrb(tk.Canvas):
 
     def info_key(self):
         return self.INFO_KEY
-    GLOW, OUTER, INNER, RIM, RING = "#8b5cf6", "#4c1fc0", "#a57cff", "#c4b0ff", "#9d6bff"   # the sidebar's purple
+    GLOW, OUTER, INNER, RIM, RING = "#ada9a5", "#756f6a", "#c1bdba", "#d9d7d6", "#b9b5b1"   # the sidebar's purple
 
     # ---- what a page plugs in ------------------------------------------------------
     def steps(self):
@@ -12375,8 +12504,14 @@ class ScanOrb(tk.Canvas):
         # ---- the planet: drifts gently up and down ---------------------------------------
         bob = math.sin(t * 2 * math.pi / 7.0) * px(5)
         pc = cy + bob
-        size = int(2 * R / 0.84) // 8 * 8                # (in 8-px steps: resizing makes few sizes)
+        size = int(2 * R / 0.84 * (0.6 if self.PLANET in RINGED else 1)) // 8 * 8   # (8-px steps: few sizes)
         photo = planet_photo(self, self.PLANET, size)
+        spin = PlanetSpin.get(self, self.PLANET, size) if photo is not None else None
+        if spin is not None:
+            spin.tilt = getattr(self, "tilt_a", 0.0)
+            spin.frame()                                # (so the rings take the tilt shown)
+        if photo is not None:
+            draw_rings(self, self.PLANET, size, cx, pc, False, ring_tilt(spin))
         if photo is None:                               # (no picture: the painted sprite instead)
             with AALayer(self, self._aa_orb, bg) as p:
                 p.sprite(("planet_" + self.PLANET, "art"), cx - size / 2, pc - size / 2, size)
@@ -12384,12 +12519,12 @@ class ScanOrb(tk.Canvas):
             # The still picture, with the turning planet over it once that is ready (it turns
             # slowly at rest and speeds up while the page works; see _tick).
             self.create_image(cx, pc, image=photo)
-            spin = PlanetSpin.get(self, self.PLANET, size)
             if spin is not None:
                 spin.turn = PlanetSpin.START.get(self.PLANET, 0.0) + getattr(self, "turn_a", 0.0)
                 spin.tilt = getattr(self, "tilt_a", 0.0)
                 spin.dragging = getattr(self, "_grab", None) is not None
                 spin.draw(self, cx, pc)
+            draw_rings(self, self.PLANET, size, cx, pc, True, ring_tilt(spin))
         self._circle = (cx, pc, R)
         f_big = self._font("d3big", px(30))
         f_meta = self._font("d3meta", px(13), bold=False)
@@ -13016,10 +13151,10 @@ class PackageScanOrb(ScanOrb):
     in the orb, which takes its colours from that logo."""
 
     COLOURS = {   # kind: (OUTER, INNER, GLOW, RIM, RING)
-        "programs": ("#2b3fc2", "#7c5cff", "#6d5dfc", "#9db4ff", "#4c8dff"),
+        "programs": ("#2b3fc2", "#b2ada9", "#b1aca8", "#9db4ff", "#4c8dff"),
         "python": ("#1d3f7a", "#4f8fe0", "#3f7fd9", "#9cc3ff", "#ffd43b"),     # blue, with Python's yellow
-        "dotnet": ("#3b1fa3", "#a97bff", "#7b4fe8", "#d2bcff", "#c4a7ff"),
-        "vcredist": ("#6d2bbf", "#f472b6", "#c04fd0", "#fbc6e3", "#f9a8d4"),
+        "dotnet": ("#66615c", "#c0bdba", "#a09b97", "#dfdddc", "#d5d3d1"),
+        "vcredist": ("#7b756f", "#b7b3af", "#958f8a", "#e2e0df", "#d3d0ce"),
     }
     CHECK_STEP = {"programs": "winget: newer versions", "python": "Python releases",
                   "dotnet": ".NET releases", "vcredist": "Visual C++ versions"}
@@ -13137,7 +13272,7 @@ class StartupScanOrb(ScanOrb):
     draw_idle_center), then three steps: the startup entries, their signatures, and
     Windows' measured impact."""
 
-    OUTER, INNER, GLOW, RIM, RING = "#3b1fa3", "#8b5cf6", "#7b4fe8", "#d2bcff", "#ffa45f"
+    OUTER, INNER, GLOW, RIM, RING = "#66615c", "#ada9a5", "#a09b97", "#dfdddc", "#ffa45f"
     START_LABEL = "Scan"
 
     def __init__(self, tab):
@@ -13204,7 +13339,7 @@ class UninstallScanOrb(ScanOrb):
     """The Uninstaller's scan screen: a bin in the orb, then two steps: reading the
     installed programs, and which of them can be removed."""
 
-    OUTER, INNER, GLOW, RIM, RING = "#3b1fa3", "#8b5cf6", "#7b4fe8", "#d2bcff", "#f472b6"
+    OUTER, INNER, GLOW, RIM, RING = "#66615c", "#ada9a5", "#a09b97", "#dfdddc", "#b7b3af"
     START_LABEL = "Scan"
     MIN_SCAN_S = 2.2
     INFO_KEY = "uninstall"
@@ -16059,7 +16194,7 @@ class UpdatePanel(tk.Canvas):
     download it with a progress ring, then restart into the new version.
     States: idle, checking, current, available, downloading, ready, error, none."""
 
-    GRADS = {"accent": ("#6a2ee0", "#c84fe6"), "good": ("#0e9f6e", "#5eead4"),
+    GRADS = {"accent": ("#8d8781", "#a09a95"), "good": ("#0e9f6e", "#5eead4"),
              "bad": ("#c2410c", "#fb923c"), "muted": ("#4b4766", "#8d87a8")}
     MOVING = ("checking", "downloading", "available")       # states with an animation
 
@@ -19370,6 +19505,9 @@ def palette_items(app, q):
         ("Find junk to clean", "Cleanup · temp files, caches and the Recycle Bin", "Cleanup",
          lambda: (app.show_page(app.cleaner), app.after(120, app.cleaner.start_analyze)),
          "clean quick temp cache junk recycle"),
+        ("Clean the registry", "Registry · leftovers from removed programs", "Maintenance",
+         go("Registry", lambda: app.registry.start_scan()),
+         "registry cleaner fix broken file associations leftovers regedit invalid entries"),
         ("Scan startup apps", "Startup Apps · what runs when you sign in", "Startup Apps",
          go("Startup Apps", app.startup.start_scan), "startup apps boot sign in scan"),
         (f"Switch to {other} theme", "Settings · appearance", "Settings",
@@ -20329,15 +20467,15 @@ def png_rgba_decode(raw):
     return w, h, out
 
 
-def png_rgba_encode(w, h, pixels):
-    """An RGBA PNG (no row filters) from raw pixels."""
+def png_rgba_encode(w, h, pixels, level=6):
+    """An RGBA PNG (no row filters) from raw pixels (level 0: stored, quickest to make and read)."""
     stride = w * 4
     raw = b"".join(b"\x00" + bytes(pixels[y * stride:(y + 1) * stride]) for y in range(h))
 
     def chunk(typ, data):
         return struct.pack(">I", len(data)) + typ + data + struct.pack(">I", zlib.crc32(typ + data) & 0xffffffff)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress(raw, level)) + chunk(b"IEND", b""))
 
 
 def greyed_rgba(pixels, amount):
@@ -20385,10 +20523,10 @@ WELCOME_CARDS = (
      "fill": ("#101a33", "#2b4a8c"), "ink": "#2c63f2",
      "text": "With one click, clear temp files, browser caches and other junk to free up space on your drives."},
     {"title": "Optimization", "page": "Startup Apps", "icon": "rocket", "go": "OPEN STARTUP APPS",
-     "fill": ("#15122c", "#3d3680"), "ink": "#15122c",
+     "fill": ("#211f1d", "#605b56"), "ink": "#211f1d",
      "text": "Start Windows faster: see which apps launch when you sign in and keep only the ones you need."},
     {"title": "Updates", "page": "Programs", "icon": "sync", "go": "OPEN APP UPDATES",
-     "fill": ("#0f0c20", "#2c2558"), "ink": "#7c3aed",
+     "fill": ("#0f0c20", "#423e3b"), "ink": "#99938e",
      "text": "Keep your apps up to date: find newer versions of your programs and update them in one go."},
 )
 
@@ -20405,9 +20543,9 @@ class WelcomePage(tk.Canvas):
     Esc, or a click beside the cards, goes back. Everything follows springs, so any change
     of mind mid-animation flows on smoothly; with Windows animations off it just switches."""
 
-    SEL_COLS = {"dark": ("#8b5cf6", "#4c1d95"), "light": ("#8b5cf6", "#6427d3")}
-    HEAD_COLS = ("#6a2ee0", "#c84fe6")
-    SHADOW = {"dark": "#000000", "light": "#4c2d91"}
+    SEL_COLS = {"dark": ("#ada9a5", "#5d5955"), "light": ("#ada9a5", "#837d77")}
+    HEAD_COLS = ("#8d8781", "#a09a95")
+    SHADOW = {"dark": "#000000", "light": "#645f5a"}
     GO_COLS = ("#ff6f5e", "#ffa45f")
     ENTER_S = 1.0
 
@@ -20709,7 +20847,7 @@ class WelcomePage(tk.Canvas):
                 glow = 0.45 + 0.4 * math.sin(t * 3 + k * 1.7)
                 rr = R * 0.03
                 p.oval(cx + sx * R - rr, cy + sy * R - rr, cx + sx * R + rr, cy + sy * R + rr,
-                       fill=col(blend("#15122c", "#ffffff", glow)))
+                       fill=col(blend("#211f1d", "#ffffff", glow)))
             up = R * (0.07 * e + 0.025 * e * math.sin(t * 9))
             grow = 1 + e * (0.38 + 0.14 * math.sin(t * 31 + i))        # as the drawn flame's length
             part("flame", dy=-up, sx=1 + 0.06 * e * math.sin(t * 23 + i), sy=grow)
@@ -20754,7 +20892,7 @@ class WelcomePage(tk.Canvas):
                 glow = 0.45 + 0.4 * math.sin(t * 3 + k * 1.7)
                 rr = R * 0.03
                 p.oval(cx + sx * R - rr, cy + sy * R - rr, cx + sx * R + rr, cy + sy * R + rr,
-                       fill=col(blend("#15122c", "#ffffff", glow)))
+                       fill=col(blend("#211f1d", "#ffffff", glow)))
             up = R * (0.07 * e + 0.025 * e * math.sin(t * 9))
             y = cy - up
             fb = y + R * 0.26
@@ -20776,9 +20914,9 @@ class WelcomePage(tk.Canvas):
                     cx - R * 0.14, y - R * 0.46), fill=col("#f5f3ff"), smooth=True)
             wr = R * 0.1
             p.oval(cx - wr, y - R * 0.16 - wr, cx + wr, y - R * 0.16 + wr, fill=col("#60a5fa"),
-                   outline=col("#312e81"), width=max(1.0, R * 0.04))
+                   outline=col("#5c5753"), width=max(1.0, R * 0.04))
         else:                                  # updates: two arrows turning round a download arrow
-            pc = col("#7c3aed")
+            pc = col("#99938e")
             rr, lw = R * 0.46, max(2.0, R * 0.1)
             for base in (30, 210):
                 st, ex = base + self.spin[i], 125
@@ -20950,7 +21088,7 @@ class WelcomePage(tk.Canvas):
 
         # shadow (purple glow when chosen); none on glass, where it would smear
         if not glass:
-            sh = blend(self.SHADOW[theme], "#8b5cf6", a1)
+            sh = blend(self.SHADOW[theme], "#ada9a5", a1)
             under = 0.0                      # how dark the bigger layers already made it
             for k in (3, 2, 1, 0):
                 grow = px(2 + 4 * k) * (0.7 + 0.5 * elev)
@@ -20980,7 +21118,7 @@ class WelcomePage(tk.Canvas):
         k = hh * 0.16                       # a lighter chevron along the V
         stripe = col(blend(blend(h_top, h_bot, 0.72), "#ffffff", 0.16))
         p.poly((x0, yv - k, mx, yb - k, x1, yv - k, x1, yv, mx, yb, x0, yv), fill=stripe)
-        edge = blend(c["border"], "#a78bfa", 0.55 * max(h, a1))
+        edge = blend(c["border"], "#c6c2bf", 0.55 * max(h, a1))
         p.rrect(x0, y0, x1, y1, R, outline=col(edge), width=max(1.0, px(1.2)))
 
         # the icon in its circle. Its own small picture over the card's, as the icon keeps
@@ -21101,7 +21239,7 @@ SECTIONS = (    # section, its pages (the page notebook's tab names) in segment 
     ("Clean", ("Cleanup", "Purge", "Installers")),
     ("Apps", ("Uninstaller", "Programs", "Startup Apps")),
     ("Drivers", ("Drivers",)),
-    ("Optimize", ("Analyze", "Maintenance", "Shutdown Scheduler")),
+    ("Optimize", ("Analyze", "Registry", "Maintenance", "Shutdown Scheduler")),
     ("Status", ("Status",)),
 )
 SECTION_OF = {page: name for name, pages in SECTIONS for page in pages}
@@ -21711,6 +21849,7 @@ ABOUT_PLANETS = (   # the About panel: planet (PLANET_ART), its name, its colour
     ("ocean", "Earth", "#5b9bd8", "cleanup"), ("ice", "Uranus", "#7cc9d4", "drivers"),
     ("rust", "Mars", "#cf6448", "uninstall"), ("rock", "Mercury", "#a3a09b", "programs"),
     ("moon", "Moon", "#c7c3bb", "startup"), ("jupiter", "Jupiter", "#d6a06c", "analyze"),
+    ("saturn", "Saturn", "#e0c48c", "registry"),
     ("sun", "Sun", "#e8b54a", "status"),
 )
 ABOUT_TAGLINE = "A small world turning, calm and true;\na quiet keeper watching over you."
@@ -21832,9 +21971,12 @@ class AboutPanel(tk.Canvas):
             if not fits(y, y + rh):
                 y += rh
                 continue
-            photo = planet_photo(self, name, int(ps / 0.84))
+            psz = int(ps / 0.84 * (0.62 if name in RINGED else 1))
+            photo = planet_photo(self, name, psz)
             if photo is not None:
+                draw_rings(self, name, psz, lx + R, cy, False)
                 self.create_image(lx + R, cy, image=photo)
+                draw_rings(self, name, psz, lx + R, cy, True)
             ncol = col if dark else blend(col, "#000000", 0.25)
             self.create_text(tx, cy - px(20), text=title, anchor="w", font=self.f_name, fill=ncol)
             self.create_text(tx, cy - px(9), text=PLANET_POEMS.get(key, ""), anchor="nw", font=self.f_poem, fill=dim)
@@ -24709,6 +24851,215 @@ class InstallersTab(ToolTab):
         self.run_job(job, done)
 
 
+class RegistryTab(ToolTab):
+    """Registry cleaner (see pdu_registry for the scan's steps and safety rules): 15 cleaning
+    rules, each finding classified and rated (confidence, risk); only low-risk, high-confidence
+    findings start ticked. Fixing makes a transaction backup, checks each entry again, verifies
+    every change, rolls back a related group if one change fails, and writes a report."""
+
+    PLANET, HERO, START_LABEL = "saturn", "Clear registry leftovers", "Scan registry"
+    HINT = ("Finds registry entries left by programs that are gone. Windows' own entries are never touched, "
+            "and a backup is saved before anything is removed.")
+    FINISH_HINT = "Here's what was left behind"
+    ACTION = "Fix"
+    MIN_SCAN_S, STEP_TAU = 2.4, 2.5
+    RISK_LABEL = {"low": "Low risk", "medium": "Medium risk", "high": "High risk"}
+
+    def __init__(self, app, parent):
+        self.admin = bool(is_admin())
+        self.last_backup = self.report = None
+        super().__init__(app, parent)
+        self.report_link = ttk.Label(self.extra, text="Report", style="Link.TLabel", cursor="hand2")
+        self.report_link.bind("<Button-1>", lambda _e: self._open_report())
+        self.undo_link = ttk.Label(self.extra, text="Undo last fix", style="Link.TLabel", cursor="hand2")
+        self.undo_link.bind("<Button-1>", lambda _e: self._undo_last())
+        if not self.admin:                  # entries for all users need it
+            self._elevate_btn = GradientButton(self.extra, text="Restart as administrator", command=self._elevate)
+
+    @staticmethod
+    def folder():
+        return os.path.join(backups_dir(), "Registry")
+
+    def _elevate(self):
+        if relaunch_as_admin():
+            self.app.close_app()
+        else:
+            messagebox.showerror("Restart as administrator", "Windows didn't restart the app as administrator.",
+                                 parent=self.app)
+
+    def steps(self):
+        return [(k, t) for k, t, _r, _d in pdu_registry.RULES]
+
+    def scan(self, cancel):
+        def on_step(key, part):
+            self.step(key, f"{len(part):,} found" if part else "Nothing")
+
+        def log(line):
+            self.status_line = line
+            self.app.log(f"Registry: {line}")
+        try:
+            found, report = pdu_registry.scan(cancel=cancel.is_set, on_step=on_step, log=log,
+                                              ignore=load_settings().get("registry_ignore") or ())
+        except pdu_registry.Cancelled:
+            raise ScanCancelled()
+        for i in found:
+            if i.get("locked"):
+                i["tick"] = None                    # can't be fixed without administrator rights
+        self.report = pdu_registry.save_report(report, self.folder())
+        return found
+
+    def count(self):
+        return len(self.result or [])
+
+    def finish_lines(self, total, failed):
+        return ("Scan failed", "") if failed else (str(total), "leftover found" if total == 1 else "leftovers found")
+
+    def _chosen(self):
+        return [i for i in self.result or [] if i.get("tick")]
+
+    def header(self):
+        res, ch = self.result or [], self._chosen()
+        if not res:
+            return "Your registry is tidy", "Nothing was left behind by removed programs."
+        locked = sum(1 for i in res if i.get("tick") is None)
+        tail = (f" \u00b7 {locked} for all users need administrator rights" if locked
+                else " \u00b7 only low-risk ones start ticked, review the rest")
+        return (f"{plural(len(res), 'leftover')} in the registry",
+                f"{len(ch)} ticked \u00b7 a backup is saved first" + tail)
+
+    def action_state(self):
+        ch = self._chosen()
+        return (f"Fix {len(ch)}" if ch else "Fix"), bool(ch)
+
+    def refresh(self, keep=False):
+        super().refresh(keep)
+        for w in (self.report_link, self.undo_link):
+            w.pack_forget()
+        if self.report and os.path.isfile(self.report):
+            self.report_link.pack(side="left", padx=(0, self.px(14)))
+        if self.last_backup and os.path.isfile(self.last_backup):
+            self.undo_link.pack(side="left", padx=(0, self.px(14)))
+        btn = getattr(self, "_elevate_btn", None)
+        if btn is not None:
+            if any(i.get("tick") is None for i in self.result or []):
+                btn.pack(side="left")
+            else:
+                btn.pack_forget()
+
+    def rows(self):
+        res = self.result or []
+        if not res:
+            self.list.empty = ("Nothing to fix", "No entries left behind by removed programs were found.")
+            return []
+        out = []
+        for cat, title, _r, _d in pdu_registry.RULES:
+            items = [i for i in res if i["cat"] == cat]
+            if not items:
+                continue
+            out.append({"kind": "group", "title": title, "right": str(len(items))})
+            for i in items:
+                bits = [i["why"]]
+                if i["cat"] == "ext" and i["value"] == "":
+                    bits.append(f"Windows will use {i['alt']} instead" if i["alt"] else "Windows will ask which app to use")
+                if i.get("owner"):
+                    bits.append(f"{i['owner']} is still installed")
+                bits.append("All users" if i["machine"] else "Your account")
+                if i.get("tick") is None:
+                    bits.insert(0, "Needs administrator")
+                out.append({"kind": "item", "icon": "file" if i["value"] is not None else "folder",
+                            "title": i["title"], "sub": " \u00b7 ".join(bits), "tick": i.get("tick"),
+                            "right": self.RISK_LABEL.get(i["risk"], ""), "item": i})
+        return out
+
+    def act(self):
+        ch = self._chosen()
+        if not ch:
+            return
+        risky = sum(1 for i in ch if i["risk"] != "low")
+        if not messagebox.askyesno(
+                "Fix registry leftovers",
+                f"Remove {len(ch):,} leftover {'entry' if len(ch) == 1 else 'entries'} from the registry?\n\n"
+                + (f"{risky} of them are rated medium or high risk.\n\n" if risky else "")
+                + "Each one is checked again first, every key is backed up to a .reg file, each change is "
+                  "verified, and related changes are rolled back if one fails. You can put it all back with "
+                  "Undo (here or in History).", parent=self.app):
+            return
+
+        def job():
+            rp = None
+            if self.admin:
+                self.app.ui(lambda: self.sub.configure(text="Making a restore point first..."))
+                try:
+                    rp = create_restore_point()
+                except Exception as e:                  # the .reg backup is enough to go on
+                    rp = ("error", str(e))
+            self.app.ui(lambda: self.sub.configure(text="Backing up and fixing..."))
+            return rp, pdu_registry.fix(ch, self.folder(), log=lambda m: self.app.log(f"Registry: {m}"))
+
+        def done(out):
+            if isinstance(out, Exception):
+                self.refresh(keep=True)
+                messagebox.showerror("Fix registry leftovers", f"Nothing was removed:\n\n{out}", parent=self.app)
+                return
+            rp, r = out
+            if rp is not None:
+                self.app.log(f"Registry: restore point {rp[0]}" + (f" ({rp[1]})" if rp[1] else ""))
+            fixed = r["fixed"]
+            if r["report"]:
+                self.report = r["report"]
+            if fixed:
+                self.last_backup = r["backup"]
+                add_history(f"Fixed {plural(len(fixed), 'registry leftover')}",
+                            f"Backup: {r['backup']}", kind="clean", undo={"type": "reg", "file": r["backup"]})
+                self.app.log(f"[OK]     Registry: removed {len(fixed)} leftovers, backup {r['backup']}")
+            gone = {i["id"] for i in fixed} | {i["id"] for i in r["skipped"]}
+            self.result = [i for i in self.result or [] if i["id"] not in gone]
+            self.refresh(keep=True)
+            bad = len(r["failed"]) + len(r["stopped"])
+            self.app.status.set(f"Fixed {plural(len(fixed), 'registry leftover')}"
+                                + (f", {bad} left as they were" if bad else ""))
+            if r["failed"]:
+                lines = [f"{i['title']}: {e}" for i, e in r["failed"][:6]]
+                more = []
+                if r["rolled_back"]:
+                    more.append(f"{len(r['rolled_back'])} related changes were rolled back.")
+                if r["stopped"]:
+                    more.append(f"{len(r['stopped'])} related entries were left alone.")
+                if r["unrecovered"]:
+                    more.append(f"{len(r['unrecovered'])} related changes couldn't be rolled back: restore them "
+                                f"from the backup ({r['backup']}).")
+                messagebox.showwarning("Fix registry leftovers",
+                                       f"{len(r['failed'])} couldn't be removed:\n" + "\n".join(lines)
+                                       + ("\n\n" + " ".join(more) if more else ""), parent=self.app)
+        self.run_job(job, done)
+
+    def _open_report(self):
+        if self.report and os.path.isfile(self.report):
+            try:
+                os.startfile(self.report)
+            except OSError as e:
+                messagebox.showerror("Report", str(e), parent=self.app)
+
+    def _undo_last(self):
+        f = self.last_backup
+        if not f or not os.path.isfile(f) or self.app.busy:
+            return
+        if not messagebox.askyesno("Undo last fix", "Put back every registry entry the last fix removed?",
+                                   parent=self.app):
+            return
+
+        def done(out):
+            ok, msg = out if isinstance(out, tuple) else (False, str(out))
+            if ok:
+                self.last_backup = None
+                add_history("Put back registry leftovers", f"From {f}", kind="clean")
+                self.app.status.set("Registry entries put back. Scan again to see them.")
+            else:
+                messagebox.showerror("Undo last fix", f"Couldn't put them back:\n\n{msg}", parent=self.app)
+            self.refresh(keep=True)
+        self.run_job(lambda: pdu_registry.restore(f), done)
+
+
 class MaintenanceTab(ToolTab):
     """Windows' own refresh jobs, Mole's Optimize for Windows: tick the ones to run on the
     planet screen, press Optimize; each one's result shows as it finishes."""
@@ -25408,6 +25759,9 @@ class App(tk.Tk):
         self.startup = StartupTab(self, top)        # under TOOLS, right after Shutdown Scheduler
         top.add(self.startup, text="Startup Apps")
         if DESIGN_THREE:
+            self.registry = RegistryTab(self, top)
+            top.add(self.registry, text="Registry")
+            self.tool_tabs.append(self.registry)
             self.maintenance = MaintenanceTab(self, top)
             top.add(self.maintenance, text="Maintenance")
             self.tool_tabs.append(self.maintenance)
@@ -27098,7 +27452,7 @@ class App(tk.Tk):
     # and, where they have one, the details link.)
     BARLESS_PAGES = ("Drivers", "Programs", "Python", ".NET", "VC++", "Cleanup", "Uninstaller")
     NO_PROGRESS_PAGES = ("Welcome", "Settings", "Monitor", "Status", "Shutdown Scheduler",
-                         "Analyze", "Purge", "Installers", "Maintenance",   # their planet screens show it
+                         "Analyze", "Purge", "Installers", "Maintenance", "Registry",   # their planet screens show it
                          "Startup Apps",                 # its scan orb shows the progress
                          "Dashboard")                    # its header line says what Check everything is doing
 
@@ -27772,6 +28126,7 @@ PLANET_POEMS = {
     "purge": "The house is built, the scaffolds stay;\nlet the frost and wind take them away.",
     "installers": "The crates remain long after the move;\nlet them go: there's nothing left to prove.",
     "maintenance": "Oil the gears and sweep the floor;\nthe old machine runs as before.",
+    "registry": "Saturn sweeps its rings of stray debris;\nonly what belongs keeps turning free.",
     "shutdown": "The moon keeps watch across the night;\nat the hour you choose, it dims the light.",
     "status": "One steady light that never sleeps;\nit shows the pulse your PC keeps.",
 }
@@ -27780,6 +28135,7 @@ SCAN_TITLES = {   # design three: the line under the planet while a page works
     "startup": "Checking startup apps", "programs": "Looking for updates", "python": "Checking Python",
     "dotnet": "Checking .NET", "vcredist": "Checking Visual C++", "analyze": "Measuring your drive",
     "purge": "Finding project leftovers", "installers": "Finding old installers", "maintenance": "Running maintenance",
+    "registry": "Reading the registry",
 }
 CleanerScanOrb.PKEY, DriverScanOrb.PKEY, StartupScanOrb.PKEY, UninstallScanOrb.PKEY = (
     "cleanup", "drivers", "startup", "uninstall")

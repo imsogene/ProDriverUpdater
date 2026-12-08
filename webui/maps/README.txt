@@ -11,12 +11,14 @@ https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/examples/textures/planets/
   earth_specular_2048.jpg  where the water shines
   earth_normal_2048.jpg    mountain relief
 
-Mars, the Moon, Mercury, the Sun, Uranus, Jupiter: Solar System Scope textures (https://www.solarsystemscope.com/textures/),
+Mars, the Moon, Mercury, the Sun, Uranus, Jupiter, Saturn: Solar System Scope textures (https://www.solarsystemscope.com/textures/),
 based on NASA mission data, licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/), copied
 from Wikimedia Commons (Solarsystemscope_texture_2k_<planet>.jpg):
 
   mars_2k.jpg  moon_2k.jpg  mercury_2k.jpg  sun_2k.jpg  uranus_2k.jpg
   jupiter_2k.jpg  (from solarsystemscope.com/textures/download/2k_jupiter.jpg)
+  saturn_2k.jpg, saturn_ring_alpha_2k.png  (from solarsystemscope.com/textures/download/2k_saturn.jpg and
+  2k_saturn_ring_alpha.png; baked for the app by tools/bake_saturn.py)
 
 Credits to show in the app (for example in Settings > About):
   "Earth imagery: NASA Visible Earth / Blue Marble."
