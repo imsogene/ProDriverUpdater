@@ -998,6 +998,8 @@ class AAPainter:
         gp.AddPathLine2(path, pts, 4)
         gp.ClosePathFigure(path)
 
+    _blank = (None, 0, b"")                    # the last empty PPM painted on: (look, header length, bytes)
+
     def render(self, w, h, ox, oy, bg):
         """The recorded shapes over a solid `bg`, as PPM bytes for a Tk PhotoImage; the
         image's top-left is canvas point (ox, oy). (PPM rather than PNG with see-through
@@ -1005,12 +1007,16 @@ class AAPainter:
         gp = _Gdip.api()
         # The PPM file is built in place: its header, then the pixels, which GDI+ paints
         # straight into it (in red-first order, see _argb), starting from a solid `bg`.
-        head = b"P6\n%d %d\n255\n" % (w, h)
-        buf = (ctypes.c_ubyte * (len(head) + w * h * 3)).from_buffer_copy(head + bytes.fromhex(bg[1:7]) * (w * h))
+        blank = AAPainter._blank
+        if blank[0] != (w, h, bg):                                     # (kept: animations repeat it)
+            head = b"P6\n%d %d\n255\n" % (w, h)
+            blank = AAPainter._blank = ((w, h, bg), len(head), head + bytes.fromhex(bg[1:7]) * (w * h))
+        _look, hl, empty = blank
+        buf = (ctypes.c_ubyte * len(empty)).from_buffer_copy(empty)
         bmp, g = ctypes.c_void_p(), ctypes.c_void_p()
         # 24bpp: opaque, so nothing to strip, and the least to copy. Its rows must be a
         # multiple of 4 bytes, which AAImage ensures (w is a multiple of 4).
-        gp.CreateBitmapFromScan0(w, h, w * 3, 0x00021808, ctypes.addressof(buf) + len(head), ctypes.byref(bmp))
+        gp.CreateBitmapFromScan0(w, h, w * 3, 0x00021808, ctypes.addressof(buf) + hl, ctypes.byref(bmp))
         try:
             gp.GetImageGraphicsContext(bmp, ctypes.byref(g))
             gp.SetSmoothingMode(g, 4)                                  # anti-aliased
@@ -1060,11 +1066,17 @@ class AAPainter:
             elif kind == "rradial":
                 xs += [op[1] - 2, op[3] + 2]
                 ys += [op[2] - 2, op[4] + 2]
-            elif kind in ("sprite", "held"):                           # turned/stretched: be generous
-                _, _k, x0, y0, size, _pv, _a, sx, sy = op[:9]
-                grow = size * (max(1.0, sx, sy) * 0.5 + 0.25)
-                xs += [x0 + size / 2 - grow, x0 + size / 2 + grow]
-                ys += [y0 + size / 2 - grow, y0 + size / 2 + grow]
+            elif kind in ("sprite", "held"):
+                _, _k, x0, y0, size, pv, ang, sx, sy = op[:9]
+                cx, cy = x0 + size / 2, y0 + size / 2
+                if tuple(pv) == (0.5, 0.5):                            # turned round its middle: exact
+                    ca, sa = abs(math.cos(math.radians(ang))), abs(math.sin(math.radians(ang)))
+                    hw, hh = size * sx / 2, size * sy / 2
+                    ex, ey = hw * ca + hh * sa + 2, hw * sa + hh * ca + 2
+                else:                                                  # round another point: be generous
+                    ex = ey = size * (max(1.0, sx, sy) * 0.5 + 0.25)
+                xs += [cx - ex, cx + ex]
+                ys += [cy - ey, cy + ey]
             else:                                                      # box first, then a stroke width
                 at = {"rrect": 8, "oval": 7, "arc": 8, "pie": 9}.get(kind)    # where its stroke width is
                 pad = 2 + (op[at] / 2 if at else 0)
@@ -22375,7 +22387,7 @@ class BlackHoleWelcome(tk.Canvas):
     section. Everything is painted into one anti-aliased picture each frame, so the planets
     pass behind the hole and in front of it in the right order."""
 
-    FRAME_MS = 33
+    FRAME_MS = 16                  # ~60 fps, paced on a fixed timeline (see frame_delay)
     ORBIT_SPEED = 0.22             # radians a second: one lap in about 29 s
     # Each planet's fixed place round the hole, in fifths of a turn. They all go round
     # together, so the spacing never changes; this order keeps every pair at least
@@ -22475,8 +22487,7 @@ class BlackHoleWelcome(tk.Canvas):
         if settled and self._still:
             return                                          # paused: no frames until the pointer moves
         if self.shown and vis and anim:
-            spent = int((time.perf_counter() - now) * 1000)
-            self._job = self.after(max(1, self.FRAME_MS - spent), self._tick)
+            self._job = self.after(frame_delay(self._t0, self.FRAME_MS), self._tick)
         elif self.shown and not vis:
             self._job = self.after(300, self._tick)
 
@@ -22512,29 +22523,11 @@ class BlackHoleWelcome(tk.Canvas):
             x, y = a * math.cos(ang), a * 0.30 * math.sin(ang)
             return C[0] + x * ca - y * sa, C[1] + x * sa + y * ca, math.sin(ang)
 
-        # the view closes in on the chosen planet: everything grows round it (it stays under the pointer)
+        # pointing at a planet: the others stop, and its name and what it holds grow in (k)
         k = self.zoom * self.zoom * (3 - 2 * self.zoom)
-        fx, fy = (world(self.focus)[:2] if self.focus is not None else C)
-        s = 1.0 + 0.45 * k
-
-        def view(x, y):
-            return fx + (x - fx) * s, fy + (y - fy) * s
-
-        hx, hy = view(*C)
-        rh = U * 0.52 * s                                    # the hole's dark middle
+        hx, hy = C
+        rh = U * 0.52                                        # the hole's dark middle
         with AALayer(self, self._img, bg) as p:
-            # the sky
-            if self._stars_for != (W, H):
-                rnd = random.Random(7)
-                self._stars = [(rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(0.5, 1.5), rnd.uniform(0, 6.3),
-                                rnd.uniform(0.4, 1.3)) for _ in range(90)]
-                self._stars_for = (W, H)
-            for sx, sy, sz, ph, sp in self._stars:
-                tw = 0.5 + 0.5 * math.sin(t * sp * 1.4 + ph)
-                d = px(sz) * (1 + 0.3 * k)
-                x, y = C[0] + (sx - C[0]) * (1 + 0.08 * k), C[1] + (sy - C[1]) * (1 + 0.08 * k)
-                p.oval(x - d, y - d, x + d, y + d, fill=blend(bg, "#e6ecff" if dark else "#6b6f85", 0.15 + 0.35 * tw),
-                       smooth=False)
             sh = rh * 1.2                                    # the hole's shadow's radius on screen
             # the planets behind the hole
             spots = []
@@ -22542,10 +22535,8 @@ class BlackHoleWelcome(tk.Canvas):
             pr0 = U * 0.36
 
             def planet(i):
-                wx, wy, depth = world(i)
-                x, y = view(wx, wy)
-                grow = 1.0 + 0.9 * k if i == self.focus else 1.0
-                r = pr0 * (0.86 + 0.14 * (depth + 1) / 2) * s * grow
+                x, y, depth = world(i)
+                r = pr0 * (0.86 + 0.14 * (depth + 1) / 2)
                 size = 2 * r / 0.84
                 p.sprite(("planet_" + HOLE_PLANETS[i][1], "art"), x - size / 2, y - size / 2, size)
                 spots.append((i, x, y, r))
@@ -22563,6 +22554,26 @@ class BlackHoleWelcome(tk.Canvas):
             for i in order:
                 if world(i)[2] >= 0:
                     planet(i)
+            # the sky. Only the stars within the picture's box are painted into it (under the
+            # rest); the others are plain canvas dots, so the picture Tk has to take in every
+            # frame stays as small as the hole and its planets (that copy is most of a frame).
+            if self._stars_for != (W, H):
+                rnd = random.Random(7)
+                self._stars = [(rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(0.5, 1.5), rnd.uniform(0, 6.3),
+                                rnd.uniform(0.4, 1.3)) for _ in range(90)]
+                self._stars_for = (W, H)
+            box = p.bounds()
+            rest, p.ops = p.ops, []
+            for sx, sy, sz, ph, sp in self._stars:
+                tw = 0.5 + 0.5 * math.sin(t * sp * 1.4 + ph)
+                d = px(sz)
+                x, y = sx, sy
+                col = blend(bg, "#e6ecff" if dark else "#6b6f85", 0.15 + 0.35 * tw)
+                if box and box[0] <= x + d and x - d <= box[2] and box[1] <= y + d and y - d <= box[3]:
+                    p.oval(x - d, y - d, x + d, y + d, fill=col, smooth=False)
+                else:
+                    tk.Canvas.create_oval(self, x - d, y - d, x + d, y + d, fill=col, outline="")
+            p.ops += rest
         self._spots = spots
         # names under the planets; the chosen one says what it holds
         for i, x, y, r in spots:
