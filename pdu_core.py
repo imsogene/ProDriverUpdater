@@ -3958,6 +3958,11 @@ def load_settings():
             if _finite(alerts.get(k)):
                 a[k] = int(max(lo, min(hi, alerts[k])))
         data["alerts"] = a
+    room = saved.get("orb_room")                 # {planet page: [how much narrower, shorter than the window]}
+    if isinstance(room, dict):
+        data["orb_room"] = {str(k)[:80]: [int(v[0]), int(v[1])] for k, v in list(room.items())[:40]
+                            if isinstance(v, (list, tuple)) and len(v) == 2
+                            and all(isinstance(n, int) and not isinstance(n, bool) and 0 <= n < 4000 for n in v)}
     return data
 
 

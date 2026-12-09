@@ -12466,21 +12466,17 @@ def planet_photo(master, name, size):
             src = next((lv for lv in reversed(levels) if lv[2] >= size), levels[0])
             buf = (ctypes.c_ubyte * (size * size * 4))()
             bmp, g = ctypes.c_void_p(), ctypes.c_void_p()
-            if gp.CreateBitmapFromScan0(size, size, size * 4, 0x000E200B, buf, ctypes.byref(bmp)) == 0:
+            # Painted into plain (not premultiplied) ARGB: GDI+ undoes the premultiply itself,
+            # which a loop over every pixel here did slowly (a stutter on a page's first visit).
+            # Pixels stay red first (see sprite_bitmap), as the PNG wants.
+            if gp.CreateBitmapFromScan0(size, size, size * 4, 0x0026200A, buf, ctypes.byref(bmp)) == 0:
                 gp.GetImageGraphicsContext(bmp, ctypes.byref(g))
                 gp.SetInterpolationMode(g, 7)
                 gp.SetPixelOffsetMode(g, 4)
                 gp.DrawImageRectRect(g, src[0], 0, 0, size, size, 0, 0, src[2], src[3], 2, None, None, None)
                 gp.DeleteGraphics(g)
                 gp.DisposeImage(bmp)
-                px = bytearray(buf)                      # premultiplied, red first: undo the premultiply
-                for i in range(3, len(px), 4):
-                    a = px[i]
-                    if 0 < a < 255:
-                        px[i - 3] = min(255, px[i - 3] * 255 // a)
-                        px[i - 2] = min(255, px[i - 2] * 255 // a)
-                        px[i - 1] = min(255, px[i - 1] * 255 // a)
-                photo = tk.PhotoImage(master=master, data=base64.b64encode(png_rgba_encode(size, size, px)))
+                photo = tk.PhotoImage(master=master, data=base64.b64encode(png_rgba_encode(size, size, bytes(buf), 1)))
     except Exception:
         photo = None
     if len(_PLANET_PHOTOS) >= 40:                    # (every page's planet, a few sizes each)
@@ -13103,7 +13099,31 @@ class ScanOrb(tk.Canvas):
     def _log_box_h(self):
         return self.__dict__.get("_log_n", self.LOG_LINES) * self.px(21) + self.px(22)
 
+    def _top_pad(self):
+        """Room left empty at the top on a page without the sub-tab bar (Drivers), the bar's
+        height, so its planet sits at the same place and size as on the other pages."""
+        app = self.winfo_toplevel()
+        sub = getattr(app, "sub_tabs", None)
+        if sub is None:
+            return 0
+        bar = getattr(self, "_page_bar", None)        # (which page it is on never changes)
+        if bar is None:
+            has_bar = getattr(app, "page_has_bar", None)
+            bar = self._page_bar = has_bar(self) if has_bar else True
+            if bar is None:                           # (not placed on a page yet: ask again later)
+                self._page_bar = None
+                return 0
+        return 0 if bar else sub.winfo_reqheight() + self.px(10)
+
     def _layout_three(self, w, h, lift=0.0):
+        px = self.px
+        pad = self._top_pad()
+        if pad:                                       # laid out below the bar's room
+            out = self._layout_three_in(w, h - pad, lift)
+            return (out[0], out[1] + pad, out[2] + pad, out[3] + pad, out[4] + pad, out[5] + pad) + out[6:]
+        return self._layout_three_in(w, h, lift)
+
+    def _layout_three_in(self, w, h, lift=0.0):
         px = self.px
         n = max(1, len(self.steps()))
         cols = min(n, 2) if w <= px(700) else (5 if n == 5 and w > px(1000) else (3 if n == 5 else min(n, 4)))
@@ -16093,6 +16113,36 @@ class _PDH_ITEM(ctypes.Structure):     # PDH_FMT_COUNTERVALUE_ITEM_W with a doub
     _fields_ = [("szName", ctypes.c_wchar_p), ("CStatus", _wt.DWORD), ("doubleValue", ctypes.c_double)]
 
 
+def counters_in_background(owner, visible_attr):
+    """Make LiveCounters on a worker thread (setting them up takes Windows ~0.1 s, a stutter
+    if the page waited for it); they turn up in owner._made_counters for adopt_counters."""
+    old = getattr(owner, "_made_counters", None)
+    if old is not None:                                 # (made just as the page was left last time)
+        old.close()
+    owner._made_counters = None
+
+    def make():
+        try:
+            made = LiveCounters()
+        except Exception:
+            return
+        if getattr(owner, visible_attr, False):
+            owner._made_counters = made
+        else:
+            made.close()                                # (the page was left meanwhile)
+    threading.Thread(target=make, daemon=True).start()
+
+
+def adopt_counters(owner):
+    """Take up counters made by counters_in_background, once they are ready."""
+    made = getattr(owner, "_made_counters", None)
+    if made is not None:
+        owner._made_counters = None
+        if getattr(owner, "counters", None):
+            owner.counters.close()
+        owner.counters = made
+
+
 class LiveCounters:
     """Windows performance counters (PDH) for rates Task Manager also shows: disk read/write,
     network down/up and page file use. Wildcard counters are summed. Values are None until
@@ -16610,10 +16660,8 @@ class MonitorTab(ttk.Frame):
             self.cpu_hist, self.mem_hist = [], []
             self.procs = ProcessTracker()
             self._disk_tick = 0
-            try:
-                self.counters = LiveCounters()
-            except Exception:
-                self.counters = None
+            self.counters = None
+            counters_in_background(self, "_visible")
             self._ip = local_ip()
             self._hz = display_refresh_hz()
             w = getattr(self.app, "alerts", None)
@@ -16685,6 +16733,7 @@ class MonitorTab(ttk.Frame):
         self._job = None
         if not self._visible:
             return
+        adopt_counters(self)
         try:
             self._sample_once()
         except Exception as exc:
@@ -23838,10 +23887,8 @@ class StatusPage(tk.Canvas):
         self._job = None
         if not self.visible:
             return
-        try:
-            self.counters = LiveCounters()
-        except Exception:
-            self.counters = None
+        self.counters = None
+        counters_in_background(self, "visible")
         self._sample()
 
     def _slow_reads(self):
@@ -23898,6 +23945,7 @@ class StatusPage(tk.Canvas):
         self._job = None
         if not self.visible:
             return
+        adopt_counters(self)
         try:
             self._sample_once()
         except Exception as exc:
@@ -27334,6 +27382,10 @@ class App(tk.Tk):
                 self.apply_theme(self.theme, lazy=True)   # the section's tint (other pages: when opened)
         elif getattr(self, "c", None):
             self.section_bar._draw()
+        job = getattr(self, "_learn_job", None)        # (once the page has settled)
+        if job is not None:
+            self.after_cancel(job)
+        self._learn_job = self.after(2000, self.learn_orb_room)
 
     # ---- sidebar greyed out while a Welcome card is chosen ------------------------------
     SIDE_DIM_TO = {"dark": "#15141b", "light": "#dedbe8"}
@@ -27599,6 +27651,43 @@ class App(tk.Tk):
             self.bind("<Configure>", lambda e: e.widget is self and self._menu_outside(None), add="+")
             self.bind("<Unmap>", lambda e: e.widget is self and self._menu_outside(None), add="+")
 
+    def page_has_bar(self, widget):
+        """True if widget's page shows the sub-tab bar (its section has several pages);
+        None if that can't be told."""
+        try:
+            tabs = {str(t): t for t in self.top_nb.tabs()}
+            page = widget
+            while page is not None and str(page) not in tabs:
+                page = page.master
+            if page is None:
+                return None
+            title = self.top_nb.tab(page, "text")
+        except tk.TclError:
+            return None
+        return len(dict(SECTIONS).get(SECTION_OF.get(title) or "", ())) > 1
+
+    def learn_orb_room(self):
+        """How much smaller than the window each planet screen shown so far is (see
+        prewarm_planets), saved when it changes."""
+        self._learn_job = None
+        tabs = {str(t): self.top_nb.tab(t, "text") for t in self.top_nb.tabs()}
+        room = dict(self.settings.get("orb_room") or {})
+        stack = [self]
+        while stack:
+            w = stack.pop()
+            stack.extend(w.winfo_children())
+            if isinstance(w, ScanOrb) and not w.HEADLESS and getattr(w, "PLANET", None):
+                page = w
+                while page is not None and str(page) not in tabs:
+                    page = page.master
+                ww, hh = w.winfo_width(), w.winfo_height()
+                if page is None or not w.winfo_viewable() or ww < 200 or hh < 200:
+                    continue
+                room[f"{type(w).__name__}:{tabs[str(page)]}"] = [self.winfo_width() - ww, self.winfo_height() - hh]
+        if room != self.settings.get("orb_room"):
+            self.settings["orb_room"] = room
+            save_settings(self.settings)
+
     def _prewarm_soon(self):
         """After the window has been resized: the planets at the new sizes, once it settles."""
         job = getattr(self, "_prewarm_job", None)
@@ -27618,6 +27707,20 @@ class App(tk.Tk):
             return
         if W < 200 or H < 200:
             return
+        # A page in a section of several pages has the sub-tab bar above it, so less height
+        # than a page alone (Orbit, Settings): allow for it, or its planet is made at a size
+        # it never shows at and has to be made again when the page is first opened.
+        tabs = {str(t): self.top_nb.tab(t, "text") for t in self.top_nb.tabs()}
+
+        def has_bar(page):
+            return len(dict(SECTIONS).get(SECTION_OF.get(tabs.get(str(page), "")) or "", ())) > 1
+        bar = self.sub_tabs.winfo_reqheight() + self.px(10)
+        cur_bar = has_bar(cur)
+        # Each planet screen also shares its page with panels of its own (a list beside it,
+        # buttons below): once one has been seen, how much smaller than the window it is
+        # (learn_orb_room, kept between runs) says exactly what size it will open at.
+        room = self.settings.get("orb_room") or {}
+        AW, AH = self.winfo_width(), self.winfo_height()
         jobs, seen = [], set()
         stack = [self]
         while stack:                                   # every planet screen in the window
@@ -27625,8 +27728,17 @@ class App(tk.Tk):
             stack.extend(w.winfo_children())
             if isinstance(w, ScanOrb) and not w.HEADLESS and getattr(w, "PLANET", None):
                 ww, hh = w.winfo_width(), w.winfo_height()
-                if ww < 200 or hh < 200:               # (never shown yet: the page area's size)
-                    ww, hh = W, H
+                if not w.winfo_viewable() or ww < 200 or hh < 200:
+                    # (not on screen: its own size is the notebook's, without the bar or its
+                    # panels; work it out from the page area instead)
+                    page = w
+                    while page is not None and str(page) not in tabs:
+                        page = page.master
+                    got = room.get(f"{type(w).__name__}:{tabs.get(str(page), '')}")
+                    if got:
+                        ww, hh = AW - got[0], AH - got[1]
+                    else:                              # (never seen: about right)
+                        ww, hh = W, H + bar * (cur_bar - has_bar(page))
                 R = w._layout_three(ww, hh, 0)[0]
                 size = int(2 * R / 0.84 * (0.6 if w.PLANET in RINGED else 1)) // 8 * 8
                 if size >= 16 and (w.PLANET, size) not in seen:
