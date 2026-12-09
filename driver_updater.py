@@ -6402,28 +6402,27 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
         upd_state(self.app)
         return self.app.busy and not self.app._upd_running
 
-    PROGRESS_W = "Downloading 100%"
 
     def _progress_pill(self, x1, cy, k, us, bg, acc, c):
-        """The Update pill while its program updates: it fills with the download as it comes
-        in ('Downloading 42%'), then a glow sweeps across it while it installs, then it says
-        Updated. Returns its width."""
+        """The Update pill while its program updates, the same size as the pill: it fills with
+        the download as it comes in ('42%'), then a glow sweeps across it while it installs,
+        then it says Updated. Returns its width."""
         px = self.px
-        bw, bh = self.f_btn.measure(self.PROGRESS_W) + px(36), px(32)
+        bw, bh = self.f_btn.measure("Update") + px(40), px(32)
         x0, y0, y1 = x1 - bw, cy - bh / 2, cy + bh / 2
         phase, frac = us.get("phase"), us.get("frac")
         round_rect(self, x0, y0, x1, y1, bh / 2, fill=blend(bg, acc, 0.10), outline="")
         fill = blend(bg, acc, 0.30)
         if phase == "done":
             round_rect(self, x0, y0, x1, y1, bh / 2, fill=fill, outline="")
-            label = "✓  Updated"
+            label = "✓ Updated"
         elif phase == "download" and frac is not None or phase == "install" and frac is not None:
             shown = self._shown.get(k, 0.0)
             shown += (frac - shown) * (0.25 if windows_animations_on() else 1.0)
             self._shown[k] = shown
             w = max(bh, bw * shown)
             round_rect(self, x0, y0, x0 + w, y1, bh / 2, fill=fill, outline="")
-            label = f"Downloading {int(round(shown * 100))}%" if phase == "download" else "Installing..."
+            label = f"{int(round(shown * 100))}%" if phase == "download" else "Installing"
         elif phase in ("download", "install"):                 # can't tell how far: a sweeping glow
             seg = bw * 0.36
             t = (time.perf_counter() * 0.75) % 1.0 if windows_animations_on() else 0.5
@@ -6431,11 +6430,14 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
             sx0, sx1 = max(x0, a), min(x1, a + seg)
             if sx1 - sx0 > 2:
                 round_rect(self, sx0, y0, sx1, y1, min(bh / 2, (sx1 - sx0) / 2), fill=fill, outline="")
-            label = "Downloading..." if phase == "download" else "Installing..."
+            label = "Starting" if phase == "download" else "Installing"
         else:
             label = "Queued"
         ink = acc if phase != "queued" else blend(bg, acc, 0.6)
-        self.create_text(x0 + bw / 2, cy, text=label, font=self.f_btn, fill=ink)
+        font = self.f_btn
+        if font.measure(label) > bw - px(14):                  # (a long word in a large font: smaller)
+            font = self.f_sub
+        self.create_text(x0 + bw / 2, cy, text=label, font=font, fill=ink)
         return bw
 
     def _pill(self, x1, cy, label, what, bg, acc, enabled=True):
