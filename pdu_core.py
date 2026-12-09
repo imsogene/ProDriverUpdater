@@ -2214,18 +2214,75 @@ def fmt_size(kb):
 
 
 # ---- leftovers after uninstalling -------------------------------------------------------------
-# Folder names never offered (shared by many programs or part of Windows), at any level.
+# Folder names never offered (shared by many programs, part of Windows, or one of your own
+# folders), at any level.
 LEFTOVER_NEVER = {"windows", "microsoft", "common files", "windowsapps", "packages", "temp", "programs",
                   "microsoft shared", "windows defender", "windows nt", "system32", "installer",
                   "package cache", "nvidia", "nvidia corporation", "intel", "amd", "realtek", "google",
                   "mozilla", "apple", "adobe", "oracle", "java", "python", "steam", "dotnet", ".net",
-                  "reference assemblies", "msbuild", "internet explorer", "windows kits", "users"}
+                  "reference assemblies", "msbuild", "internet explorer", "windows kits", "users",
+                  # shared plug-in folders (one program's entry can point at the whole folder)
+                  "vstplugins", "vst plugins", "vst", "vst2", "vst3", "vst3 presets", "clap", "aax",
+                  "plug-ins", "plugins", "steinberg", "presets", "audio", "fonts",
+                  # your own folders and the profile's own parts
+                  "documents", "desktop", "downloads", "music", "pictures", "videos", "saved games",
+                  "onedrive", "appdata", "local", "locallow", "roaming", "contacts", "favorites", "links",
+                  "searches", "3d objects", "source", "repos", "projects", "start menu", "startup",
+                  "my games", "games", "bin", "lib", "data", "cache", "update", "updates", "x64", "x86"}
+_LEFTOVER_NEVER_N = None
+
+# Words dropped when matching names: company suffixes, and generic tails ("Foo Software" -> "foo").
+_PUB_FILLER = {"inc", "ltd", "llc", "corp", "corporation", "co", "company", "gmbh", "ag", "sa", "srl",
+               "software", "technology", "technologies", "team", "vr", "the", "limited", "studio", "studios"}
+_NAME_TAILS = ("software", "application", "app", "desktop", "client", "service", "services", "launcher",
+               "suite", "standalone", "x64", "x86")
 
 
 def _norm_name(s):
     """'Foo Bar 2.3 (x64)' -> 'foobar': letters and digits only, version and bitness dropped."""
     s = re.sub(r"\(.*?\)|\bv?\d+(\.\d+)+\b|\b(x64|x86|64-bit|32-bit|version)\b", " ", s.lower())
     return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _never(name):
+    global _LEFTOVER_NEVER_N
+    if _LEFTOVER_NEVER_N is None:
+        _LEFTOVER_NEVER_N = {_norm_name(n) for n in LEFTOVER_NEVER} - {""}
+    return name.lower() in LEFTOVER_NEVER or _norm_name(name.lstrip(".")) in _LEFTOVER_NEVER_N
+
+
+def _pub_variants(pub):
+    """'Avid Technology, Inc.' -> {'avidtechnologyinc', 'avid'}."""
+    pub = (pub or "").strip()
+    if not pub:
+        return set()
+    words = [w for w in (_norm_name(w) for w in re.split(r"[\s,&./-]+", pub)) if w]
+    core = [w for w in words if w not in _PUB_FILLER]
+    out = {_norm_name(pub), "".join(core)}
+    if core:
+        out.add(core[0])
+    return {v for v in out if len(v) >= 4}
+
+
+def _name_variants(e):
+    """(full, short): names a removed program's folders may carry. full: its whole name (and
+    without a generic tail like 'Software'); short: also without the publisher's words in front
+    ('Avid Pro Tools' -> 'protools'), only trusted inside the publisher's own folder."""
+    raw = re.sub(r"\(.*?\)|\bv?\d+(\.\d+)+\b|\bversion\b.*$", " ", e["name"], flags=re.I)
+    full = {_norm_name(e["name"])}
+    words = [w for w in re.split(r"[\s:_]+", raw) if _norm_name(w)]
+    pubw = {_norm_name(w) for w in re.split(r"[\s,&./-]+", e.get("publisher", ""))} - {""} - _PUB_FILLER
+    i = 0
+    while i < len(words) - 1 and _norm_name(words[i]) in pubw:
+        i += 1
+    short = {_norm_name(" ".join(words[i:]))}
+    for group in (full, short):
+        for v in list(group):
+            for tail in _NAME_TAILS:
+                if v.endswith(tail) and len(v) - len(tail) >= 4:
+                    group.add(v[:-len(tail)])
+    full = {v for v in full if len(v) >= 4}
+    return full, {v for v in short | full if len(v) >= 4}
 
 
 def _folder_size(path, limit=20000):
@@ -2242,27 +2299,63 @@ def _folder_size(path, limit=20000):
     return total
 
 
+def _shortcut_points_into(lnk, folder):
+    """Whether a .lnk file names a path inside folder (its target is stored as plain text)."""
+    try:
+        with open(lnk, "rb") as f:
+            raw = f.read(64 * 1024)
+    except OSError:
+        return False
+    want = os.path.normcase(folder.rstrip("\\/")) + "\\"
+    for text in (raw.decode("latin-1"), raw.decode("utf-16-le", "ignore")):
+        if want in text.lower():
+            return True
+    return False
+
+
 def find_leftovers(removed, installed):
-    """What the removed programs left behind: [dict(kind 'folder'|'registry', path, why, size)].
-    Only clear matches, never a shared or system place, never anything a program that is still
-    installed uses (its folder, or its publisher's folder/key)."""
+    """What the removed programs left behind: [dict(kind 'folder'|'file'|'registry', path, why,
+    size, tick)]. Only clear matches, never a shared or system place, never anything a program that
+    is still installed uses (its folder, or its publisher's folder/key). tick False: offered but
+    not ticked, because it may hold your own work (saves, projects, documents)."""
     keep_locs = [os.path.normcase(os.path.abspath(e["location"])) for e in installed if e.get("location")]
-    keep_pubs = {_norm_name(e.get("publisher", "")) for e in installed} - {""}
+    keep_pubs = set().union(*(_pub_variants(e.get("publisher", "")) for e in installed)) if installed else set()
     keep_names = {_norm_name(e["name"]) for e in installed}
     app_dir = os.path.normcase(os.path.dirname(os.path.abspath(sys.executable)))
-    roots = [os.environ.get(v, "") for v in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData",
+    home = os.environ.get("USERPROFILE", "") or os.path.expanduser("~")
+    docs = os.path.join(home, "Documents")
+    personal = [d for d in (docs, os.path.join(home, "Saved Games"), os.path.join(docs, "My Games"))
+                if os.path.isdir(d)]
+    roots = [os.environ.get(v, "") for v in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData",
                                              "LOCALAPPDATA", "APPDATA")]
+    roots.append(os.path.join(home, "AppData", "LocalLow"))
     roots = [r for r in dict.fromkeys(roots) if r and os.path.isdir(r)]
-    protected = {os.path.normcase(os.path.abspath(p)) for p in roots + [
-        os.environ.get("SystemRoot", r"C:\Windows"), os.environ.get("USERPROFILE", ""), os.path.expanduser("~")]
-        if p}
+    protected = {os.path.normcase(os.path.abspath(p)) for p in roots + personal + [
+        os.environ.get("SystemRoot", r"C:\Windows"), home, os.path.expanduser("~"), os.path.join(home, "Desktop"),
+        os.path.join(home, "AppData")] if p}
+    menus = [os.path.join(os.environ.get(v, ""), "Microsoft", "Windows", "Start Menu", "Programs")
+             for v in ("APPDATA", "ProgramData")]
+    desktops = [os.path.join(home, "Desktop"), os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop"),
+                os.path.join(os.environ.get("OneDrive", "") or os.path.join(home, "OneDrive"), "Desktop")]
+    protected |= {os.path.normcase(os.path.abspath(p)) for p in menus + desktops if p}
     out, seen = [], set()
+    listing = {}
 
-    def safe_folder(path):
+    def kids(d):
+        if d not in listing:
+            try:
+                listing[d] = os.listdir(d)
+            except OSError:
+                listing[d] = []
+        return listing[d]
+
+    def safe(path, folder=True):
         p = os.path.normcase(os.path.abspath(path))
-        if p in seen or p in protected or len(p) <= 3 or not os.path.isdir(path):
+        if p in seen or p in protected or len(p) <= 3:
             return False
-        if os.path.basename(p) in LEFTOVER_NEVER:
+        if not (os.path.isdir(path) if folder else os.path.isfile(path)):
+            return False
+        if folder and _never(os.path.basename(p)):
             return False
         if p == app_dir or app_dir.startswith(p + os.sep):          # this app itself
             return False
@@ -2271,43 +2364,72 @@ def find_leftovers(removed, installed):
                 return False
         return True
 
-    def add_folder(path, why):
-        if safe_folder(path):
+    def add(path, why, kind="folder", tick=True):
+        if safe(path, kind == "folder"):
             seen.add(os.path.normcase(os.path.abspath(path)))
-            out.append({"kind": "folder", "path": path, "why": why, "size": _folder_size(path)})
+            try:
+                size = _folder_size(path) if kind == "folder" else os.path.getsize(path)
+            except OSError:
+                size = 0
+            out.append({"kind": kind, "path": path, "why": why, "size": size, "tick": tick})
 
     for e in removed:
-        name, pub = _norm_name(e["name"]), _norm_name(e.get("publisher", ""))
-        if len(name) < 4 or name in keep_names:          # too vague, or another version still installed
+        full, short = _name_variants(e)
+        pubs = _pub_variants(e.get("publisher", ""))
+        if not full or full & keep_names:                # too vague, or another version still installed
             continue
-        if e.get("location"):
-            add_folder(e["location"], f"{e['name']}'s install folder")
-        for root in roots:
-            try:
-                kids = os.listdir(root)
-            except OSError:
-                continue
-            for d in kids:
-                nd = _norm_name(d)
-                full = os.path.join(root, d)
-                if nd == name:
-                    add_folder(full, f"Named after {e['name']}")
-                elif pub and nd == pub and os.path.isdir(full):          # Publisher\Program
-                    try:
-                        subs = os.listdir(full)
-                    except OSError:
-                        subs = []
+        loc = (e.get("location") or "").strip().strip('"').rstrip("\\/")
+        # its install folder, only when the folder is named after it: some entries point at a
+        # shared folder (all VST plug-ins, a whole publisher's folder)
+        if loc and _norm_name(os.path.basename(loc)) in short:
+            add(loc, f"{e['name']}'s install folder")
+        else:
+            loc = ""                                      # (and shortcuts into it prove nothing)
+        for root in roots + personal:
+            mine = root in personal                       # your own files: offered, not ticked
+            why = (f"{e['name']}'s files in your {os.path.basename(root)} (may hold saves or projects)"
+                   if mine else f"Named after {e['name']}")
+            for d in kids(root):
+                nd, full_path = _norm_name(d.lstrip(".")), os.path.join(root, d)
+                if nd in full:
+                    add(full_path, why, tick=not mine)
+                elif nd in pubs and os.path.isdir(full_path):            # Publisher\Program
+                    subs = kids(full_path)
                     for s in subs:
-                        if _norm_name(s) == name:
-                            add_folder(os.path.join(full, s), f"Named after {e['name']}")
-                    if pub not in keep_pubs and subs and all(_norm_name(s) == name for s in subs):
-                        add_folder(full, f"{e.get('publisher')}'s folder (only held {e['name']})")
+                        if _norm_name(s) in short:
+                            add(os.path.join(full_path, s), why, tick=not mine)
+                    if (not mine and not (pubs & keep_pubs) and subs
+                            and all(_norm_name(s) in short for s in subs)):
+                        add(full_path, f"{e.get('publisher')}'s folder (only held {e['name']})")
+        # dot-folders in your user folder (.foo)
+        for d in kids(home):
+            if d.startswith(".") and _norm_name(d) in full:
+                add(os.path.join(home, d), f"Named after {e['name']}")
+        # Start menu entries and desktop shortcuts
+        for menu in menus:
+            for d in kids(menu):
+                p = os.path.join(menu, d)
+                stem = os.path.splitext(d)[0]
+                if os.path.isdir(p):
+                    if _norm_name(stem) in full or (_norm_name(stem) in pubs and not (pubs & keep_pubs)
+                                                   and kids(p) and all(_norm_name(os.path.splitext(s)[0]) in short
+                                                                       for s in kids(p))):
+                        add(p, f"{e['name']}'s Start menu folder")
+                elif d.lower().endswith(".lnk") and (_norm_name(stem) in full
+                                                     or (loc and _shortcut_points_into(p, loc))):
+                    add(p, f"{e['name']}'s Start menu shortcut", "file")
+        for desk in desktops:
+            for d in kids(desk):
+                p = os.path.join(desk, d)
+                if d.lower().endswith(".lnk") and (_norm_name(os.path.splitext(d)[0]) in full
+                                                   or (loc and _shortcut_points_into(p, loc))):
+                    add(p, f"{e['name']}'s desktop shortcut", "file")
         # registry: Software\Publisher\Program, and the uninstall entry if it was left behind
         if winreg is not None:
             for hive, hname in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
                 for base in ("Software", r"Software\WOW6432Node"):
                     for pkey in {e.get("publisher", "").strip(), e["name"].split(" ")[0]} - {""}:
-                        if _norm_name(pkey) in LEFTOVER_NEVER or _norm_name(pkey) in keep_names:
+                        if _never(pkey) or _norm_name(pkey) in keep_names:
                             continue
                         bare = re.sub(r"\s*\(.*?\)|\s+v?\d+(\.\d+)+.*$", "", e["name"]).strip()   # no version
                         for sub in dict.fromkeys((f"{base}\\{pkey}\\{e['name']}", f"{base}\\{pkey}\\{bare}")):
@@ -2319,7 +2441,7 @@ def find_leftovers(removed, installed):
                             if path.lower() not in seen:
                                 seen.add(path.lower())
                                 out.append({"kind": "registry", "path": path, "why": f"Settings of {e['name']}",
-                                            "size": 0})
+                                            "size": 0, "tick": True})
             try:
                 winreg.OpenKey(e["hive"], UNINSTALL_KEY + "\\" + e["subkey"], 0,
                                winreg.KEY_READ | e["view"]).Close()
@@ -2328,12 +2450,12 @@ def find_leftovers(removed, installed):
                     key = re.sub(r"(?i)^software\\", r"SOFTWARE\\WOW6432Node\\", key, count=1)   # as reg.exe sees it
                 path = ("HKLM" if e["hive"] == winreg.HKEY_LOCAL_MACHINE else "HKCU") + "\\" + key + "\\" + e["subkey"]
                 out.append({"kind": "registry", "path": path, "why": f"{e['name']} is still listed as installed",
-                            "size": 0})
+                            "size": 0, "tick": True})
             except (OSError, KeyError):
                 pass
-    # a folder inside another offered folder goes with it: list only the outer one
+    # a folder or file inside another offered folder goes with it: list only the outer one
     folders = [os.path.normcase(os.path.abspath(it["path"])) for it in out if it["kind"] == "folder"]
-    return [it for it in out if it["kind"] != "folder" or not any(
+    return [it for it in out if it["kind"] == "registry" or not any(
         os.path.normcase(os.path.abspath(it["path"])).startswith(f + os.sep) for f in folders)]
 
 

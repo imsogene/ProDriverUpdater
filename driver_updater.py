@@ -5516,46 +5516,53 @@ class UninstallTab(ttk.Frame):
 
     def _uninstall_done(self, ok, skipped, failed, restart):
         app = self.app
-        app._set_busy(False, f"Finished: {ok} removed, {skipped} cancelled, {failed} failed.", ok=(failed == 0))
-        extra = "\n\nA restart is needed to finish some removals." if restart else ""
-        messagebox.showinfo("Uninstall finished",
-                            f"{ok} removed, {skipped} cancelled, {failed} failed.{extra}", parent=app)
+        summary = f"{ok} removed, {skipped} cancelled, {failed} failed."
+        if restart:
+            summary += " A restart is needed to finish some removals."
         self.selected.clear()
         removed = list(getattr(self, "_removed", []))
-        if removed:                                   # look for what the uninstallers left behind
-            app.status.set("Looking for leftovers of the removed programs...")
-
-            def work():
-                try:
-                    found = find_leftovers(removed, read_installed_programs())
-                except Exception as exc:
-                    app.log(f"Leftover scan failed: {exc}")
-                    found = []
-                app.ui(lambda: self._leftovers_found(found))
-            threading.Thread(target=work, daemon=True).start()
-        else:
+        if not removed:
+            app._set_busy(False, f"Finished: {summary}", ok=(failed == 0))
+            messagebox.showinfo("Uninstall finished", summary, parent=app)
             self.start_scan()
+            return
+        app.status.set("Looking for files and settings the removed programs left behind...")
 
-    def _leftovers_found(self, found):
+        def work():                                   # look for what the uninstallers left behind
+            try:
+                found = find_leftovers(removed, read_installed_programs())
+            except Exception as exc:
+                app.log(f"Leftover scan failed: {exc}")
+                found = []
+            app.ui(lambda: self._leftovers_found(found, removed, summary, failed))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _leftovers_found(self, found, removed, summary, failed):
         app = self.app
+        app._set_busy(False, f"Finished: {summary}", ok=(failed == 0))
         app.log(f"Leftovers found: {len(found)}." if found else "No leftovers found.")
         if found:
-            LeftoversDialog(app, found, on_close=self.start_scan)
+            LeftoversDialog(app, found, on_close=self.start_scan, summary=summary)
         else:
-            app.status.set("No leftovers found.")
+            who = removed[0]["name"] if len(removed) == 1 else f"The {len(removed)} programs"
+            messagebox.showinfo("Uninstall finished", f"{summary}\n\nNo leftovers: {who} left nothing "
+                                "behind.", parent=app)
             self.start_scan()
 
 
 class LeftoversDialog(tk.Toplevel):
-    """What uninstallers left behind, ticked for removal: folders go to the Recycle Bin and
-    registry keys are backed up to a .reg file first, so all of it can be brought back."""
+    """What uninstallers left behind, to remove or keep: folders and shortcuts go to the Recycle
+    Bin and registry keys are backed up to a .reg file first, so all of it can be brought back.
+    Things that may be your own work (in Documents, Saved Games) start unticked."""
 
-    def __init__(self, app, items, on_close=None):
+    KIND_LABEL = {"folder": "Folder  ", "file": "Shortcut  ", "registry": "Setting  "}
+
+    def __init__(self, app, items, on_close=None, summary=""):
         super().__init__(app)
         self.app, self.items, self.on_close = app, items, on_close
-        self.ticked = set(range(len(items)))
+        self.ticked = {i for i, it in enumerate(items) if it.get("tick", True)}
         c, px = app.c, app.px
-        self.title("Leftovers found")
+        self.title("Uninstall finished - leftovers found")
         self.configure(bg=c["surface"])
         self.transient(app)
         self.protocol("WM_DELETE_WINDOW", self._done)
@@ -5565,29 +5572,42 @@ class LeftoversDialog(tk.Toplevel):
         ttk.Label(body, text=f"{len(items)} leftover{'s' if len(items) != 1 else ''} found"
                   + (f" · {fmt_bytes(total)}" if total else ""),
                   style="CardText.TLabel", font=(HEAD, 13, "bold")).pack(anchor="w")
-        ttk.Label(body, text="The uninstallers left these behind. Untick anything you want to keep. Folders go "
-                             "to the Recycle Bin and settings are backed up first, so you can bring them back.",
+        if summary:
+            ttk.Label(body, text=summary, style="CardMuted.TLabel").pack(anchor="w", pady=(px(2), 0))
+        ttk.Label(body, text="The uninstallers left these behind. Tick what to remove and untick what to keep. "
+                             "Files go to the Recycle Bin and settings are backed up first, so you can bring "
+                             "them back. Anything that may hold your own work starts unticked.",
                   style="CardMuted.TLabel", wraplength=px(640), justify="left").pack(anchor="w", pady=(px(4), px(12)))
-        self.tree = ttk.Treeview(body, columns=("sel", "what", "why", "size"), show="headings", height=min(10, len(items)),
+        wrap = ttk.Frame(body, style="Card.TFrame")
+        wrap.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(wrap, columns=("sel", "what", "why", "size"), show="headings", height=min(8, len(items)),
                                  selectmode="none")
+        if len(items) > 8:
+            sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
         for col, text, w, anchor in (("sel", "", 36, "center"), ("what", "Leftover", 380, "w"),
-                                     ("why", "Why it's listed", 230, "w"), ("size", "Size", 80, "e")):
+                                     ("why", "Why it's listed", 300, "w"), ("size", "Size", 80, "e")):
             self.tree.heading(col, text=text, anchor=typing.cast(typing.Any, anchor))
             self.tree.column(col, width=px(w), anchor=typing.cast(typing.Any, anchor), stretch=(col == "what"))
         for i, it in enumerate(items):
-            label = ("Folder  " if it["kind"] == "folder" else "Setting  ") + it["path"]
-            self.tree.insert("", "end", iid=str(i), values=(CHECKED, label, it["why"],
+            label = self.KIND_LABEL.get(it["kind"], "") + it["path"]
+            self.tree.insert("", "end", iid=str(i), values=(CHECKED if i in self.ticked else UNCHECKED, label, it["why"],
                                                             fmt_bytes(it["size"]) if it["size"] else ""))
-        self.tree.pack(fill="both", expand=True)
+        self.tree.pack(side="left", fill="both", expand=True)
         self.tree.bind("<Button-1>", self._click)
         row = ttk.Frame(body, style="Card.TFrame")
         row.pack(anchor="e", pady=(px(14), 0))
-        self.btn = GradientButton(row, text=f"Remove selected ({len(items)})", style="Accent.TButton",
+        self.btn = GradientButton(row, text=f"Remove selected ({len(self.ticked)})", style="Accent.TButton",
                                   command=self._remove)
+        if not self.ticked:
+            self.btn.configure(state="disabled")
         self.btn.pack(side="left")
         GradientButton(row, text="Keep all", command=self._done).pack(side="left", padx=(px(8), 0))
         self.update_idletasks()
-        self.geometry(f"+{app.winfo_rootx() + px(120)}+{app.winfo_rooty() + px(120)}")
+        x = app.winfo_rootx() + max(0, (app.winfo_width() - self.winfo_reqwidth()) // 2)
+        y = app.winfo_rooty() + max(0, (app.winfo_height() - self.winfo_reqheight()) // 2)
+        self.geometry(f"+{x}+{y}")
         set_titlebar_dark(self, app.theme == "dark")
         self.grab_set()
 
@@ -5610,10 +5630,11 @@ class LeftoversDialog(tk.Toplevel):
             done = failed = 0
             for it in chosen:
                 try:
-                    if it["kind"] == "folder":
+                    if it["kind"] in ("folder", "file"):
                         recycle(it["path"])
                         app.log(f"[OK]     Moved to the Recycle Bin: {it['path']}")
-                        add_history("Removed a leftover folder", it["path"], "uninstall",
+                        add_history("Removed a leftover " + ("folder" if it["kind"] == "folder" else "shortcut"),
+                                    it["path"], "uninstall",
                                     {"type": "recycle", "path": it["path"]})
                     else:
                         backup = remove_registry_key(it["path"])
@@ -8461,7 +8482,7 @@ class StartupSheet(DragScrollbar, tk.Canvas):
             self.redraw()
             return
         e = self.tab.entries.get(iid)
-        start = self._pos(e) if e else (0.0 if want else 1.0)
+        start = self._pos(e)[0] if e else (0.0 if want else 1.0)
         self._anim[iid] = (time.perf_counter(), start, 1.0 if want else 0.0)
         if self._job is None:
             self._job = self.after(16, self._tick)
