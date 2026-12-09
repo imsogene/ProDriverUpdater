@@ -3911,7 +3911,7 @@ class JunkTab(ttk.Frame):
         """The drive picker, opened where the pointer is (its old button isn't shown)."""
         if not self.enabled:
             return
-        m = tk.Menu(self, tearoff=0)
+        m = PopMenu(self)
         self._drive_vars = {}
         for d in self.all_drives:
             v = tk.BooleanVar(value=d in self.drives)
@@ -3955,7 +3955,7 @@ class JunkTab(ttk.Frame):
         self.list.rebuild()
 
     def _sort_menu(self, e):
-        m = tk.Menu(self, tearoff=0)
+        m = PopMenu(self)
         for key, label in (("size", "Largest first"), ("name", "Name (A to Z)")):
             m.add_command(label=label, command=lambda k=key, t=label: self._set_sort(k, t))
         m.tk_popup(e.x_root, e.y_root)
@@ -3976,7 +3976,7 @@ class JunkTab(ttk.Frame):
     def _drives_menu(self):
         if not self.enabled:
             return
-        m = tk.Menu(self, tearoff=0)
+        m = PopMenu(self)
         self._drive_vars = {}
         for d in self.all_drives:
             v = tk.BooleanVar(value=d in self.drives)
@@ -4986,7 +4986,7 @@ class UninstallTab(ttk.Frame):
         self.btn_go = GradientButton(foot, text="Uninstall", style="Accent.TButton", command=self.start_uninstall,
                                      state="disabled", width=14)
         self.btn_go.pack(side="right")
-        self.menu = tk.Menu(self, tearoff=0)
+        self.menu = PopMenu(self)
         for key, label in (("size", "Size"), ("name", "Name"), ("date", "Date installed")):
             self.menu.add_command(label=label, command=lambda k=key: self.set_sort(k))
         self.bind("<Map>", lambda _e: self._first_show(), add="+")
@@ -6236,6 +6236,7 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
         self.tab, self.app, self.px = tab, tab.app, tab.app.px
         self.offset, self.hover, self._hits, self._imgs = 0.0, None, [], {}
         self.open = set()                         # runtimes opened to their rows
+        self._shown, self._anim_job = {}, None    # each updating pill's fill as drawn; its next frame
         self.f_head = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
         self.f_count = tkfont.Font(root=self, family=HEAD, size=10)
         self.f_title = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
@@ -6359,7 +6360,7 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
         if not what:
             return
         kind, data = what
-        if self.app.busy and kind in ("update", "all"):
+        if kind in ("update", "all") and self._locked():
             return
         if kind == "update":
             t, r = data
@@ -6396,6 +6397,47 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
         first = next((ch for ch in r["name"] if ch.isalnum()), "?")
         self.create_text(x + s / 2, cy, text=first.upper(), fill="#ffffff", font=self.f_title)
 
+    def _locked(self):
+        """Busy with something other than updates (they can be queued while updates run)."""
+        upd_state(self.app)
+        return self.app.busy and not self.app._upd_running
+
+    PROGRESS_W = "Downloading 100%"
+
+    def _progress_pill(self, x1, cy, k, us, bg, acc, c):
+        """The Update pill while its program updates: it fills with the download as it comes
+        in ('Downloading 42%'), then a glow sweeps across it while it installs, then it says
+        Updated. Returns its width."""
+        px = self.px
+        bw, bh = self.f_btn.measure(self.PROGRESS_W) + px(36), px(32)
+        x0, y0, y1 = x1 - bw, cy - bh / 2, cy + bh / 2
+        phase, frac = us.get("phase"), us.get("frac")
+        round_rect(self, x0, y0, x1, y1, bh / 2, fill=blend(bg, acc, 0.10), outline="")
+        fill = blend(bg, acc, 0.30)
+        if phase == "done":
+            round_rect(self, x0, y0, x1, y1, bh / 2, fill=fill, outline="")
+            label = "✓  Updated"
+        elif phase == "download" and frac is not None or phase == "install" and frac is not None:
+            shown = self._shown.get(k, 0.0)
+            shown += (frac - shown) * (0.25 if windows_animations_on() else 1.0)
+            self._shown[k] = shown
+            w = max(bh, bw * shown)
+            round_rect(self, x0, y0, x0 + w, y1, bh / 2, fill=fill, outline="")
+            label = f"Downloading {int(round(shown * 100))}%" if phase == "download" else "Installing..."
+        elif phase in ("download", "install"):                 # can't tell how far: a sweeping glow
+            seg = bw * 0.36
+            t = (time.perf_counter() * 0.75) % 1.0 if windows_animations_on() else 0.5
+            a = x0 + (bw + seg) * t - seg
+            sx0, sx1 = max(x0, a), min(x1, a + seg)
+            if sx1 - sx0 > 2:
+                round_rect(self, sx0, y0, sx1, y1, min(bh / 2, (sx1 - sx0) / 2), fill=fill, outline="")
+            label = "Downloading..." if phase == "download" else "Installing..."
+        else:
+            label = "Queued"
+        ink = acc if phase != "queued" else blend(bg, acc, 0.6)
+        self.create_text(x0 + bw / 2, cy, text=label, font=self.f_btn, fill=ink)
+        return bw
+
     def _pill(self, x1, cy, label, what, bg, acc, enabled=True):
         px = self.px
         bw, bh = self.f_btn.measure(label) + px(40), px(32)
@@ -6423,7 +6465,9 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
         self._clamp()
         L, R = px(14), W - px(24)
         dim, faint = blend(bg, c["text"], 0.62), blend(bg, c["text"], 0.86)
-        busy = self.app.busy or tab.checking
+        busy = self._locked() or tab.checking
+        ustate, _uq = upd_state(self.app)
+        moving = False                            # an update shows on screen: draw it again soon
         isz = px(32)
         y = -self.offset
         if not lines:
@@ -6486,9 +6530,19 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
                 tx = L + isz + px(16)
                 right = R
                 st = r["status"]
-                if st in ("update", "eol", "manual"):
+                us = ustate.get(upd_key(t, r))
+                if us and us.get("phase") != "failed":
+                    right -= self._progress_pill(R, cy, upd_key(t, r), us, bg, acc, c) + px(16)
+                    moving = moving or us.get("phase") in ("download", "install")
+                elif st in ("update", "eol", "manual"):
                     if r.get("selectable") and st == "update":
-                        right -= self._pill(R, cy, "Update", ("update", (t, r)), bg, acc, enabled=not busy) + px(16)
+                        bw = self._pill(R, cy, "Update", ("update", (t, r)), bg, acc, enabled=not busy)
+                        right -= bw + px(16)
+                        if us:                            # the last try failed: say so beside it
+                            fw = self.f_sub.measure("Failed")
+                            self.create_text(R - bw - px(12), cy, text="Failed", anchor="e", font=self.f_sub,
+                                             fill=c["bad"])
+                            right -= fw + px(12)
                     elif t.download_url(r):
                         right -= self._pill(R, cy, "Download", ("download", (t, r)), bg, acc) + px(16)
                 room = right - tx
@@ -6523,7 +6577,33 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
                                      anchor="w", font=self.f_sub, fill=dim)
                 self._hits.insert(0, (L, y, R, y + h, ("row", (t, r))))
             y += h
+        if moving and self._anim_job is None:
+            self._anim_job = self.after(40, self._anim_frame)
         self._sb_draw(c, W, H)
+
+    def _anim_frame(self):
+        self._anim_job = None
+        try:
+            self.redraw()
+        except tk.TclError:
+            pass
+
+
+_UPD_LOCK = threading.Lock()
+
+
+def upd_key(tab, r):
+    """Which update a row is, across the Updates page's lists."""
+    return (tab.label, r.get("key"))
+
+
+def upd_state(app):
+    """The updates running from the Updates page: ({upd_key: {"phase", "frac"}}, queue of
+    (tab, row)). phase: 'queued', 'download' (frac 0..1), 'install' (frac None or 0..1),
+    'done' or 'failed'."""
+    if not hasattr(app, "_upd_state"):
+        app._upd_state, app._upd_queue, app._upd_running, app._upd_tally = {}, [], False, [0, 0]
+    return app._upd_state, app._upd_queue
 
 
 class ProgramsTab(ttk.Frame):
@@ -6560,7 +6640,7 @@ class ProgramsTab(ttk.Frame):
         self.panel.pack(fill="both", expand=True)
         self.list = self.panel.list
 
-        self.menu = tk.Menu(self, tearoff=0)
+        self.menu = PopMenu(self)
         # design three: Programs is the Updates page, with Python, .NET and VC++ inside it
         self.sheet, self.extras, self.host = None, [], None
         self.filter3, self.sort3, self.query, self.search_open = "all", ("name", False), "", False
@@ -7168,8 +7248,6 @@ class ProgramsTab(ttk.Frame):
         except Exception as exc:
             ex_out, ex_cur, ex_note, ex_err = [], [], "", str(exc)
             self.app.log(f"ERROR: {ex.label} check failed: {exc}")
-        if not ex_err:
-            results_save("pkg:" + ex.label, {"out": ex_out, "cur": ex_cur, "note": ex_note})
         n = sum(1 for r in ex_out if r["status"] == "update")
         kind = ex.cfg.get("kind", ex.label)
         self.app.ui(lambda: (self._step(kind, "error" if ex_err else f"{n} update{'s' if n != 1 else ''}" if n
@@ -7194,21 +7272,6 @@ class ProgramsTab(ttk.Frame):
         todo = [(r["key"], r["icon_ref"]) for r in out + cur if r["icon_ref"] and r["key"] not in self.icons]
         if todo:
             threading.Thread(target=self._icon_worker, args=(todo,), daemon=True).start()
-
-    def restore_saved(self, saved):
-        """Show the last check's results (saved between runs) without checking again."""
-        try:
-            out, cur = list(saved.get("out") or []), list(saved.get("cur") or [])
-            self.check_done_quiet(out, cur, str(saved.get("note") or ""), None)
-            self.last_check = float(saved.get("t") or time.time())
-            self._auto_done = True                       # (no automatic check: Refresh checks again)
-            self.orb.mode = "hidden"                     # the page opens on the saved results
-            if self.orb.winfo_manager():
-                self.orb.place_forget()
-                self.orb.on_cover(False)
-            self.refresh()
-        except Exception as exc:                          # (an old or damaged save: check as usual)
-            self.app.log(f"Couldn't use the saved {self.label} results: {exc}")
 
     def abort_check(self):
         """Abort Scan. The check only reads, so nothing needs undoing. A winget or download
@@ -7258,8 +7321,6 @@ class ProgramsTab(ttk.Frame):
         self.app.dash_record("pkg:" + self.label, updates=n_up, items=len(out) + len(cur), err=bool(err))
         n_att = n_up + n_eol                                           # same count as the header
         self._badge(bool(err))
-        if not err:
-            results_save("pkg:" + self.label, {"out": out, "cur": cur, "note": note})
         if err:
             msg = f"{self.label}: check failed - see log."
             messagebox.showerror(self.label, "Couldn't check for updates:\n\n" + err[:400], parent=self.app)
@@ -7302,62 +7363,107 @@ class ProgramsTab(ttk.Frame):
         self.start_update([r for r in self._selectable() if r["key"] in self.ticked])
 
     def start_update(self, chosen):
+        """Update these at once (no asking first): each joins the queue of updates and its
+        Update pill shows how it's going (see upd_state). While updates run, more can be
+        added; they run one after another."""
         app = self.app
         chosen = [r for r in chosen if r["selectable"] and (r["id"] or r.get("cmd"))]
-        if app.busy or not chosen:
+        state, queue = upd_state(app)
+        if not chosen or (app.busy and not app._upd_running):
             return
-        names = "\n".join(f"  - {r['name']}  ({r['installed']} → {r['latest']})" for r in chosen[:15])
-        if len(chosen) > 15:
-            names += f"\n  ...and {len(chosen) - 15} more"
-        n_pip = sum(1 for r in chosen if r.get("cmd") and r["cmd"][0] != "winget")
-        how = "with winget" if not n_pip else "with pip" if n_pip == len(chosen) else "with winget and pip"
-        pip_note = "pip rows run 'python -m pip install --upgrade pip' for that Python.\n\n" if n_pip else ""
-        noun = "program" if self.label == "Programs" else "item"
-        if not messagebox.askyesno(
-                "Confirm update",
-                f"Update {len(chosen)} {noun}{'s' if len(chosen) != 1 else ''} {how}?\n\n{names}\n\n{pip_note}"
-                "Installers run silently and may ask for approval. Some programs must be closed "
-                "first, and a restart can be needed afterwards.", parent=app):
-            return
-        app._set_busy(True, "Updating... do not shut down the PC.")
-        app.run_task(self._update_worker, (chosen,), critical=True)
+        start = False
+        with _UPD_LOCK:
+            for r in chosen:
+                k = upd_key(self, r)
+                if state.get(k, {}).get("phase") in ("queued", "download", "install", "done"):
+                    continue                              # (already on its way)
+                state[k] = {"phase": "queued", "frac": 0.0}
+                queue.append((self, r))
+            if queue and not app._upd_running:
+                app._upd_running, start = True, True
+                app._upd_tally = [0, 0]
+        self.refresh()
+        if start:
+            app._set_busy(True, "Updating... do not shut down the PC.")
+            app.run_task(self._update_worker, (), critical=True)
 
-    def _update_worker(self, items):
+    def _update_worker(self):
+        """Run the queued updates one at a time until none are left (more may join meanwhile)."""
         app = self.app
-        # winget updates first and pip last: a Python update can bring back its bundled pip.
-        items = sorted(items, key=lambda r: bool(r.get("cmd")))
-        if any(not r.get("cmd") for r in items) and not winget_available():
-            app.log("ERROR: winget was not found. Install 'App Installer' from the Microsoft Store.")
-            app.ui(lambda: app._set_busy(False, "winget not found.", ok=False))
-            return
-        ok = failed = 0
-        total = len(items)
-        for i, r in enumerate(items):
-            app.progress_to(i / total, (i + 0.9) / total, 0.5)
-            app.log(f"Updating {r['name']} ({r['id']})...")
+        state, queue = upd_state(app)
+        while True:
+            with _UPD_LOCK:
+                if not queue:
+                    app._upd_running = False
+                    break
+                # winget updates first and pip last: a Python update can bring back its bundled pip
+                i = next((j for j, (_t, r) in enumerate(queue) if not r.get("cmd")), 0)
+                tab, r = queue.pop(i)
+            k = upd_key(tab, r)
             own_cmd = bool(r.get("cmd"))
-            try:
-                rc = u32(stream_command(r["cmd"], app.log) if own_cmd else run_winget_upgrade(r["id"], app.log))
-            except Exception as e:
+            st = state[k] = {"phase": "install" if own_cmd else "download", "frac": None if own_cmd else 0.0}
+
+            def heard(phase, frac, st=st):
+                if phase:
+                    st["phase"] = phase
+                st["frac"] = frac
+            app.log(f"Updating {r['name']} ({r['id']})...")
+            if not own_cmd and not winget_available():
+                app.log("ERROR: winget was not found. Install 'App Installer' from the Microsoft Store.")
                 rc = None
-                app.log(f"ERROR: {e}")
-            if rc in ((0,) if own_cmd else (0, WINGET_NO_UPGRADE)):
-                ok += 1
+            else:
+                try:
+                    rc = u32(stream_command(r["cmd"], app.log, progress=heard) if own_cmd
+                             else run_winget_upgrade(r["id"], app.log, progress=heard))
+                except Exception as e:
+                    rc = None
+                    app.log(f"ERROR: {e}")
+            good = rc in ((0,) if own_cmd else (0, WINGET_NO_UPGRADE))
+            if good:
+                app._upd_tally[0] += 1
                 app.log(f"[OK]     {r['name']}")
                 add_history(f"Updated {r['name']}" + (f" to {r['latest']}" if r.get("latest") not in (None, "", "-") else ""),
                             f"from {r['installed']}" if r.get("installed") not in (None, "", "-") else "", "update")
             else:
-                failed += 1
+                app._upd_tally[1] += 1
                 code = f"{rc:#010x}" if rc is not None else "error"
                 app.log(f"[FAILED] {r['name']} ({'exit' if own_cmd else 'winget'} code {code}).")
+            state[k] = {"phase": "done" if good else "failed", "frac": 1.0}
+            app.ui(lambda tab=tab, r=r, good=good: tab._row_updated(r, good))
+        ok, failed = app._upd_tally
         app.log(f"Done: {ok} succeeded, {failed} failed.")
         app.ui(lambda: self._update_done(ok, failed))
 
+    def _row_updated(self, r, good):
+        """One update finished: its pill says so; a moment later an updated program moves down
+        to the up-to-date list (a failed one keeps its Update pill, to try again)."""
+        self.refresh()
+        if good:
+            self.after(2200, lambda: self._settle_updated(r))
+
+    def _settle_updated(self, r):
+        state, _q = upd_state(self.app)
+        k = upd_key(self, r)
+        if state.get(k, {}).get("phase") != "done":
+            return
+        state.pop(k, None)
+        row = next((x for x in self.outdated if x.get("key") == r.get("key")), None)
+        if row is not None:
+            self.outdated.remove(row)
+            if row.get("latest") not in (None, "", "-"):
+                row["installed"] = row["latest"]
+            row["status"] = "ok"
+            self.current.append(row)
+            self.ticked.discard(row.get("key"))
+        self._badge()
+        self.refresh()
+
     def _update_done(self, ok, failed):
-        self.app._set_busy(False, f"Finished: {ok} updated, {failed} failed.", ok=(failed == 0))
-        messagebox.showinfo("Update finished", f"{ok} updated, {failed} failed.\n\n"
-                            "A restart may be needed for some changes.", parent=self.app)
-        (self.host or self).start_check()
+        if self.app._upd_running:                     # (more were added after the last one)
+            return
+        self.app._set_busy(False, f"Finished: {ok} updated, {failed} failed."
+                           + (" A restart may be needed for some changes." if ok else ""), ok=(failed == 0))
+        self.refresh()
 
 
 STARTUP_GROUPS = (
@@ -8546,7 +8652,7 @@ class StartupTab(ttk.Frame):
         self.search.trace_add("write", lambda *_a: self._update_hint())
         self.filters = StartupFilters(bar, self)
         self.filters.pack(side="left", fill="x", expand=True)
-        self.menu = tk.Menu(self, tearoff=0)
+        self.menu = PopMenu(self)
 
         area = tk.Frame(self, bd=0, highlightthickness=0)
         self.area = area
@@ -11006,11 +11112,36 @@ def draw_white_tick(cv, x, cy, sz, state, bg, c, px):
         cv.create_line(x + sz * 0.28, cy, x + sz * 0.72, cy, fill=ink, width=w, capstyle="round")
 
 
+def open_item_location(app, it):
+    """Show a cleanup item in File Explorer: its file or folder selected in the folder that
+    holds it (the first of its paths that is still there), or that folder when only it is
+    left; the Recycle Bin for a Recycle Bin item. Says so when nothing is there any more."""
+    paths = list(it.get("paths") or ([it["path"]] if it.get("path") else []))
+    try:
+        if not paths and it.get("drive"):
+            subprocess.Popen(["explorer", "shell:RecycleBinFolder"])
+            return
+        for path in paths:
+            path = os.path.normpath(path)
+            if os.path.exists(path):
+                subprocess.Popen(["explorer", "/select,", path])
+                return
+        for path in paths:
+            folder = os.path.dirname(os.path.normpath(path))
+            if folder and os.path.isdir(folder):
+                subprocess.Popen(["explorer", folder])
+                return
+    except OSError:
+        pass
+    app.status.set("That item isn't there any more.")
+
+
 class CleanSheet(DragScrollbar, tk.Canvas):
     """Design three's Cleanup results: 'Ready to clean' over one card per category (tick box,
     icon, name and how many of its items are ticked, what it is, its size, a chevron that
     opens it to its items), and along the bottom how many are ticked and the white
-    'Permanently clean' pill. The x in the corner goes back to the planet."""
+    'Permanently clean' pill. The x in the corner goes back to the planet. Pointing at an item
+    shows a folder button that opens its location in File Explorer (so does right-clicking it)."""
 
     ROW_H, ITEM_H, GAP = 76, 40, 12
 
@@ -11034,6 +11165,8 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", lambda _e: self._set_hover(None))
         self.bind("<Button-1>", self._click)
+        self.bind("<Button-3>", self._right)
+        self.menu = PopMenu(self)
         self._sb_init()
 
     # ---- what is shown --------------------------------------------------------------------------
@@ -11183,6 +11316,23 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             self.redraw()
         elif kind == "item":
             tab.toggle_item(*key)
+        elif kind == "reveal":
+            open_item_location(self.app, tab.data[key[0]]["items"][key[1]])
+
+    def _right(self, e):
+        """Right-click an item: Open file location."""
+        what = self._hit(e.x, e.y)
+        if not what or what[0] not in ("item", "reveal"):
+            return
+        tid, i = what[1]
+        it = self.tab.data[tid]["items"][i]
+        c, m = self.app.c, self.menu
+        m.delete(0, "end")
+        m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
+                    activeforeground=c["text"], bd=0, font=(FONT, 10))
+        m.add_command(label="Open the Recycle Bin" if it.get("drive") and not it.get("paths") else
+                      "Open file location", command=lambda: open_item_location(self.app, it))
+        m.tk_popup(e.x_root, e.y_root)
 
     # ---- drawing ---------------------------------------------------------------------------------
     @aa_drawn
@@ -11270,19 +11420,30 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                     continue
                 cy = y + rh / 2
                 ix0 = x0 + px(110)
-                if self.hover == ("item", key):
+                on_row = self.hover in (("item", key), ("reveal", key))
+                if on_row:
                     round_rect(self, ix0 - px(46), y + px(2), x1 - px(14), y + rh - px(2), px(8),
                                fill=blend(card_fill, c["text"], 0.05), outline="")
                 self.create_line(ix0 - px(40), y, x1 - px(20), y, fill=blend(card_fill, c["text"], 0.06))
                 draw_white_tick(self, ix0 - px(36), cy, px(18), "on" if i in tab.ticked.get(tid, ()) else "off",
                                 card_fill, c, px)
                 isz = str(fmt_clean_size(it["bytes"]))
-                room = x1 - px(56) - self.f_isize.measure(isz) - px(20) - ix0
+                sx = x1 - px(56) - self.f_isize.measure(isz)            # where the size starts
+                room = sx - px(54) - ix0                                # (room for the folder button)
                 self.create_text(ix0, cy, anchor="w", text=fit_text(it["label"], self.f_item, room),
                                  font=self.f_item, fill=c["text"])
                 self.create_text(x1 - px(56), cy, anchor="e", text=isz, font=self.f_isize,
                                  fill=blend(card_fill, c["text"], 0.75))
                 self._hits.append((ix0 - px(46), max(top, y), x1 - px(14), min(bottom, y + rh), ("item", key)))
+                if on_row:                                              # the folder button: open its location
+                    bx, br = sx - px(28), px(14)
+                    hot_b = self.hover == ("reveal", key)
+                    under = blend(card_fill, c["text"], 0.05)
+                    if hot_b:
+                        under = blend(card_fill, c["text"], 0.14)
+                        round_rect(self, bx - br, cy - br, bx + br, cy + br, px(7), fill=under, outline="")
+                    draw_info_icon(self, "folder", bx, cy, px(17), blend(under, c["text"], 0.95 if hot_b else 0.7))
+                    self._hits.append((bx - br, max(top, cy - br), bx + br, min(bottom, cy + br), ("reveal", key)))
         # (the list scrolls under the head and the foot: they are painted over it. The words
         # and pictures are canvas items above that painting, so the ones out there go.)
         for it in (self.find_overlapping(-10, -10000, W + 10, top - 1) + self.find_overlapping(-10, bottom + 1, W + 10, H + 10000)):
@@ -14495,6 +14656,198 @@ def draw_power_icon(cv, kind, cx, cy, s, col, bg):
         draw_info_icon(cv, kind, cx, cy, s, col)
 
 
+class PopMenu:
+    """A right-click / drop-down menu in Orbit's own look (the Orbit logo menu's rounded
+    panel, lit rows and staggered entrance) with the parts of tk.Menu's interface the app
+    uses: add_command, add_checkbutton, add_separator, delete, configure (ignored: it takes
+    its colours from the app) and tk_popup. Escape or a click anywhere else closes it."""
+
+    ROW_H, SEP_H, PAD = 38, 13, 8
+    STAGGER_S, ROW_IN_S = 0.025, 0.18
+
+    def __init__(self, master, tearoff=0, **_style):
+        self.master = master
+        self.entries = []                  # dicts (kind, label, command, state, var), or None (a line)
+        self.win = None
+
+    # ---- tk.Menu's interface -------------------------------------------------------------
+    def delete(self, *_args):
+        self.entries = []
+
+    def configure(self, **_kw):
+        pass
+
+    config = configure
+
+    def add_command(self, label="", command=None, state="normal", **_kw):
+        self.entries.append(dict(kind="cmd", label=label.strip(), command=command, state=state, var=None))
+
+    def add_checkbutton(self, label="", variable=None, command=None, state="normal", **_kw):
+        self.entries.append(dict(kind="check", label=label.strip(), command=command, state=state, var=variable))
+
+    def add_separator(self, **_kw):
+        self.entries.append(None)
+
+    def tk_popup(self, x, y, _entry=None):
+        self.close()
+        if not self.entries:
+            return
+        app = self.master.winfo_toplevel()
+        self.app = app
+        self.px = getattr(app, "px", lambda v: v)
+        px = self.px
+        self.win = win = tk.Toplevel(app)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.px = px
+        self.f = tkfont.Font(root=win, family=HEAD, size=10, weight="bold")
+        w = max(px(190), max((self.f.measure(e["label"]) for e in self.entries if e), default=0) + px(76))
+        h = px(self.PAD) * 2 + sum(px(self.SEP_H) if e is None else px(self.ROW_H) for e in self.entries)
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        x, y = int(x), int(y)
+        if x + w > sw - 4:                                     # keep it on the screen
+            x = max(0, x - w)
+        if y + h > sh - 4:
+            y = max(0, y - h)
+        win.geometry(f"{int(w)}x{int(h)}+{x}+{y}")
+        self.cv = tk.Canvas(win, width=w, height=h, highlightthickness=0, bd=0)
+        self.cv.pack(fill="both", expand=True)
+        self._img = AAImage(self.cv)
+        self.hover, self.rows = None, []
+        self.cv.bind("<Motion>", lambda e: self._set_hover(self._row_at(e.y)))
+        self.cv.bind("<Leave>", lambda _e: self._set_hover(None))
+        win.bind("<ButtonRelease-1>", self._release)
+        win.bind("<Button-1>", self._press)
+        win.bind("<Button-3>", self._press)
+        win.bind("<Escape>", lambda _e: self.close())
+        OrbitMenu._rounded(win)                                # (cut to a rounded rectangle)
+        self._t0 = time.perf_counter()
+        self._draw()
+        win.lift()
+        try:
+            win.grab_set()                                     # clicks elsewhere come here: close
+        except tk.TclError:
+            pass
+        win.focus_force()
+        if windows_animations_on():
+            win.after(16, self._stagger)
+
+    def close(self):
+        win, self.win = self.win, None
+        if win is not None:
+            try:
+                win.grab_release()
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    # ---- pointer ------------------------------------------------------------------------
+    def _row_at(self, y):
+        return next((i for i, y0, y1 in self.rows if y0 <= y <= y1), None)
+
+    def _set_hover(self, i):
+        if i is not None and self.entries[i]["state"] == "disabled":
+            i = None
+        if i != self.hover:
+            self.hover = i
+            self.cv.configure(cursor="hand2" if i is not None else "")
+            self._draw()
+
+    def _press(self, e):
+        win = self.win
+        if win is None:
+            return
+        if win.winfo_containing(e.x_root, e.y_root) is not self.cv:
+            self.close()                                       # a click outside the menu
+
+    def _release(self, e):
+        if self.win is None or self.win.winfo_containing(e.x_root, e.y_root) is not self.cv:
+            return
+        i = self._row_at(e.y_root - self.cv.winfo_rooty())
+        if i is None or self.entries[i]["state"] == "disabled":
+            return
+        ent = self.entries[i]
+        self.close()
+        if ent["kind"] == "check" and ent["var"] is not None:
+            try:
+                ent["var"].set(not ent["var"].get())
+            except tk.TclError:
+                pass
+        if ent["command"] is not None:
+            try:
+                ent["command"]()
+            except Exception:
+                rep = getattr(self.app, "report_error", None)
+                if rep:
+                    rep("a menu", *sys.exc_info())
+
+    # ---- drawing ------------------------------------------------------------------------
+    def _row_in(self, n):
+        if not windows_animations_on():
+            return 1.0
+        k = (time.perf_counter() - self._t0 - n * self.STAGGER_S) / self.ROW_IN_S
+        k = min(1.0, max(0.0, k))
+        return 1 - (1 - k) ** 3
+
+    def _stagger(self):
+        if self.win is None:
+            return
+        try:
+            self._draw()
+        except tk.TclError:
+            return
+        if time.perf_counter() - self._t0 < len(self.entries) * self.STAGGER_S + self.ROW_IN_S + 0.02:
+            self.win.after(16, self._stagger)
+
+    def _draw(self):
+        if self.win is None:
+            return
+        cv, px = self.cv, self.px
+        c = getattr(self.app, "c", None) or {"bg": "#ffffff", "text": "#111111", "accent": "#111111"}
+        cv.delete("all")
+        W, H = int(cv.cget("width")), int(cv.cget("height"))
+        bg = c["bg"]
+        dark = _luma(bg) < 0.5
+        panel = blend(bg, c["text"], 0.09) if dark else "#ffffff"
+        cv.configure(bg=panel)
+        self.win.configure(bg=panel)
+        with AALayer(cv, self._img, panel) as p:
+            self._paint(p, c, panel, W, H)
+
+    def _paint(self, p, c, panel, W, H):
+        cv, px = self.cv, self.px
+        r = px(13)                                             # a fine line round the panel
+        p.rrect(1.5, 1.5, W - 1.5, H - 1.5, r, outline=blend(panel, c["text"], 0.22), width=max(1.0, px(1.2)))
+        y = px(self.PAD)
+        self.rows = []
+        for i, e in enumerate(self.entries):
+            a = self._row_in(i)
+            dy = (1 - a) * px(6)
+            if e is None:
+                hgt = px(self.SEP_H)
+                cv.create_line(px(16), y + hgt / 2 + dy, W - px(16), y + hgt / 2 + dy,
+                               fill=blend(panel, c["text"], 0.10 * a))
+                y += hgt
+                continue
+            hgt = px(self.ROW_H)
+            off = e["state"] == "disabled"
+            if i == self.hover:
+                p.rrect(px(6), y + px(2) + dy, W - px(6), y + hgt - px(2) + dy, px(9),
+                        fill=blend(panel, c["text"], 0.08))
+            ink = blend(panel, c["text"], (0.38 if off else 1.0) * a)
+            cy = y + hgt / 2 + dy
+            if e["kind"] == "check":
+                try:
+                    on = bool(e["var"].get()) if e["var"] is not None else False
+                except tk.TclError:
+                    on = False
+                if on:
+                    p.line((px(18), cy, px(23), cy + px(5), px(32), cy - px(5)), ink, px(2))
+            cv.create_text(px(44), cy, text=e["label"], anchor="w", font=self.f, fill=ink)
+            self.rows.append((i, y, y + hgt))
+            y += hgt
+
+
 class DropList(tk.Toplevel):
     """A drop-down list in the app's colours, opened under a field: rows of (key, label,
     icon); the current one is ticked, the pointed-at one lit. Picking a row calls
@@ -14590,10 +14943,16 @@ class DropList(tk.Toplevel):
 class TimePicker(DropList):
     """The time drop-down: quick picks ("In 15 min" ...) across the top, then columns of
     hours, minutes (5-minute steps) and AM / PM. Clicking an hour, minute or AM / PM sets
-    it and keeps the picker open; a quick pick or Done closes it."""
+    it and keeps the picker open; a quick pick or Done closes it. Only SHOW_ROWS rows show at
+    once: the hours and minutes scroll (wheel, or the scrollbar at the right), gliding on a
+    spring that overshoots a touch and squashes the scrollbar's thumb when pushed past an end."""
 
     PRESETS = (("In 15 min", 15), ("In 30 min", 30), ("In 1 h", 60), ("In 2 h", 120))
     CELL_H = 30
+    ROWS = 12
+    SHOW_ROWS = 6                                 # rows in view (it only pokes a little past the window)
+    SPRING_K, SPRING_DAMP = 210.0, 17.0          # stiff, a little under-damped: one soft bounce
+    PAST_END = 34                                 # how far the wheel may push past an end (px)
 
     def __init__(self, app, x, y, w, tab):
         self.tab = tab
@@ -14605,7 +14964,19 @@ class TimePicker(DropList):
         self.attributes("-topmost", True)
         px = self.px
         self.W = max(w, px(330))
-        self.H = px(12) + px(34) + px(12) + px(self.CELL_H) * 12 + px(12) + px(40) + px(12)
+        full = px(self.CELL_H) * self.ROWS
+        fixed = px(12) + px(34) + px(12) + px(12) + px(40) + px(12)
+        self.view_h = px(self.CELL_H) * self.SHOW_ROWS              # a few rows; the rest scroll
+        self.max_scroll = full - self.view_h
+        self.H = fixed + self.view_h
+        # scrolling: where it is, where it's heading, its speed; the thumb's width (eased)
+        cur = tab.hour.get()
+        idx = ShutdownTab.HOURS12.index(cur) if cur in ShutdownTab.HOURS12 else 0
+        start = idx * px(self.CELL_H) - (self.view_h - px(self.CELL_H)) / 2   # the hour, in the middle
+        self.scroll = self.target = float(max(0, min(self.max_scroll, start)))
+        self.vel = 0.0
+        self.thumb_w, self.thumb_hot, self.drag = 0.0, False, None
+        self._job, self._settle_job, self._last = None, None, time.perf_counter()
         self.cv = tk.Canvas(self, width=self.W, height=self.H, highlightthickness=1, bd=0,
                             highlightbackground=blend(self.c["surface2"], self.c["text"], 0.18))
         self.cv.pack()
@@ -14616,8 +14987,12 @@ class TimePicker(DropList):
         self._hits = []
         self.geometry(f"+{int(x)}+{int(y)}")
         self.cv.bind("<Motion>", self._motion)
-        self.cv.bind("<Leave>", lambda _e: self._set_hot(None))
+        self.cv.bind("<Leave>", lambda _e: (self._set_hot(None), self._thumb_hover(False)))
         self.bind("<Button-1>", self._click)
+        self.bind("<B1-Motion>", self._drag_to)
+        self.bind("<ButtonRelease-1>", self._drag_end)
+        self.bind("<MouseWheel>", self._wheel)
+        self.cv.bind("<MouseWheel>", self._wheel)
         self.bind("<Escape>", lambda _e: self.close())
         self.draw()
         self.update_idletasks()
@@ -14628,6 +15003,114 @@ class TimePicker(DropList):
             pass
         self.focus_force()
 
+    # ---- the list's box and the scrollbar ------------------------------------------
+    def _list_top(self):
+        return self.px(12) + self.px(34) + self.px(12)
+
+    def _track(self):
+        """The scrollbar's track (x, y0, y1), or None when everything fits."""
+        if self.max_scroll <= 0:
+            return None
+        top = self._list_top()
+        return self.W - self.px(8), top + self.px(3), top + self.view_h - self.px(3)
+
+    def _thumb(self):
+        """The thumb's (y0, y1): its length shows how much is in view, and pushing past an end
+        squashes it against that end (the rubber band)."""
+        tr = self._track()
+        if tr is None:
+            return 0.0, 0.0
+        _tx, a, b = tr
+        span = b - a
+        ln = max(self.px(28), span * self.view_h / (self.view_h + self.max_scroll))
+        pos = (a + (span - ln) * self.scroll / self.max_scroll) if self.max_scroll else a
+        if self.scroll < 0:                                       # past the top
+            ln = max(self.px(12), ln + self.scroll * 0.9)
+            pos = a
+        elif self.scroll > self.max_scroll:                       # past the bottom
+            ln = max(self.px(12), ln - (self.scroll - self.max_scroll) * 0.9)
+            pos = b - ln
+        return pos, pos + ln
+
+    def _on_thumb_area(self, x, y):
+        tr = self._track()
+        return tr is not None and x >= tr[0] - self.px(10) and tr[1] - self.px(4) <= y <= tr[2] + self.px(4)
+
+    def _thumb_hover(self, on):
+        if on != self.thumb_hot:
+            self.thumb_hot = on
+            self._animate()
+
+    # ---- moving ---------------------------------------------------------------------
+    def _go(self, target, past=False):
+        """Head for target (springing there). past: it may sit a little beyond an end, then
+        spring back (the wheel's bounce)."""
+        lo, hi = (-self.px(self.PAST_END), self.max_scroll + self.px(self.PAST_END)) if past else (0, self.max_scroll)
+        self.target = max(lo, min(hi, target))
+        if past:
+            if self._settle_job is not None:
+                self.after_cancel(self._settle_job)
+            self._settle_job = self.after(130, self._settle)
+        self._animate()
+
+    def _settle(self):
+        self._settle_job = None
+        self._go(self.target)                                     # (clamped: back inside the ends)
+
+    def _wheel(self, e):
+        if self.max_scroll <= 0:
+            return "break"
+        self._go(self.target - (e.delta / 120.0) * self.px(self.CELL_H) * 1.5, past=True)
+        return "break"
+
+    def _animate(self):
+        if self._job is None:
+            self._last = time.perf_counter()
+            self._job = self.after(1, self._tick)
+
+    def _tick(self):
+        self._job = None
+        now = time.perf_counter()
+        dt, self._last = min(0.05, now - self._last), now
+        if not windows_animations_on():
+            self.scroll, self.vel = self.target, 0.0
+            self.thumb_w = 1.0 if (self.thumb_hot or self.drag) else 0.0
+        else:
+            for _ in range(4):                                    # small steps: steady at any frame rate
+                h = dt / 4
+                self.vel += ((self.target - self.scroll) * self.SPRING_K - self.vel * self.SPRING_DAMP) * h
+                self.scroll += self.vel * h
+            want = 1.0 if (self.thumb_hot or self.drag) else 0.0
+            self.thumb_w += (want - self.thumb_w) * min(1.0, dt * 14)
+            if abs(want - self.thumb_w) < 0.01:
+                self.thumb_w = want
+        done = abs(self.target - self.scroll) < 0.3 and abs(self.vel) < 4
+        if done:
+            self.scroll, self.vel = self.target, 0.0
+        try:
+            self.draw()
+        except tk.TclError:
+            return
+        if not done or self.thumb_w not in (0.0, 1.0):
+            self._job = self.after(15, self._tick)
+
+    def _drag_to(self, e):
+        tr = self._track()
+        if self.drag is None or tr is None:
+            return
+        _tx, a, b = tr
+        y0, y1 = self._thumb()
+        free = (b - a) - (y1 - y0)
+        y = e.y_root - self.cv.winfo_rooty()
+        if free > 0:
+            self._go((y - self.drag - a) / free * self.max_scroll)
+
+    def _drag_end(self, _e):
+        if self.drag is not None:
+            self.drag = None
+            self._animate()
+
+    # ---- pointer --------------------------------------------------------------------
     def _hit(self, x, y):
         for key, (x0, y0, x1, y1) in self._hits:
             if x0 <= x <= x1 and y0 <= y <= y1:
@@ -14635,13 +15118,25 @@ class TimePicker(DropList):
         return None
 
     def _motion(self, e):
-        self._set_hot(self._hit(e.x, e.y))
+        on_bar = self._on_thumb_area(e.x, e.y)
+        self._thumb_hover(on_bar)
+        self._set_hot(None if on_bar else self._hit(e.x, e.y))
 
     def _click(self, e):
         if self.winfo_containing(e.x_root, e.y_root) is not self.cv:
             self.close()
             return
-        key = self._hit(e.x_root - self.cv.winfo_rootx(), e.y_root - self.cv.winfo_rooty())
+        x, y = e.x_root - self.cv.winfo_rootx(), e.y_root - self.cv.winfo_rooty()
+        if self._on_thumb_area(x, y):
+            y0, y1 = self._thumb()
+            if y0 <= y <= y1:                                     # grab the thumb where it was pressed
+                self.drag = y - y0
+            else:                                                 # the track: a page up / down
+                step = self.view_h - self.px(self.CELL_H)
+                self._go(self.target + (step if y > y1 else -step))
+            self._animate()
+            return
+        key = self._hit(x, y)
         if key is None:
             return
         kind, val = key
@@ -14656,6 +15151,16 @@ class TimePicker(DropList):
         {"h": t.hour, "m": t.minute, "ap": t.ampm}[kind].set(val)
         self.draw()
 
+    def close(self):
+        for job in (self._job, self._settle_job):
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
+        self._job = self._settle_job = None
+        DropList.close(self)
+
     def draw(self):
         cv, c, px, t = self.cv, self.c, self.px, self.tab
         bg = c["surface2"]
@@ -14665,7 +15170,41 @@ class TimePicker(DropList):
         self._hits = []
         if not hasattr(self, "_img"):
             self._img = AAImage(cv)
+        bar = px(14) if self.max_scroll > 0 else 0               # room for the scrollbar
+        top = self._list_top()
+        bot = top + self.view_h
+        cell = px(self.CELL_H)
         with AALayer(cv, self._img, bg) as p:
+            # the three columns (hours and minutes scroll; AM / PM stays put)
+            cols = (("h", ShutdownTab.HOURS12, t.hour.get(), 0.36, True),
+                    ("m", [f"{m:02d}" for m in range(0, 60, 5)], t.minute.get(), 0.36, True),
+                    ("ap", ["AM", "PM"], t.ampm.get(), 0.28, False))
+            x = px(12)
+            for kind, vals, cur, share, scrolls in cols:
+                w = (W - px(24) - bar) * share
+                off = self.scroll if scrolls else 0.0
+                for j, v in enumerate(vals):
+                    ya = top + j * cell - off
+                    if ya + cell <= top or ya >= bot:
+                        continue
+                    key = (kind, v)
+                    on, hot = v == cur, self.hot == key
+                    if on or hot:
+                        p.rrect(x + px(4), ya + px(2), x + w - px(4), ya + cell - px(2), px(8),
+                                fill=blend(bg, c["accent"], 0.85 if on else 0.16))
+                    mid = ya + cell / 2
+                    edge = min(mid - top, bot - mid)                # the text fades out at the edges
+                    if edge > 0:
+                        fade = min(1.0, edge / (cell * 0.6))
+                        ink = c["accent_text"] if on else c["text"]
+                        cv.create_text(x + w / 2, mid, text=v, font=self.f, fill=blend(bg, ink, fade))
+                    self._hits.append((key, (x, max(top, ya), x + w, min(bot, ya + cell))))
+                if kind != "ap":
+                    p.line((x + w, top + px(4), x + w, bot - px(4)), blend(bg, c["text"], 0.1), 1)
+                x += w
+            # cover rows sliding under the quick picks and the Done button
+            p.rrect(0, 0, W + 2, top, 0, fill=bg)
+            p.rrect(0, bot, W + 2, self.H + 2, 0, fill=bg)
             # quick picks
             n = len(self.PRESETS)
             gap = px(8)
@@ -14679,30 +15218,17 @@ class TimePicker(DropList):
                         outline=blend(bg, c["accent"] if hot else c["text"], 0.9 if hot else 0.3), width=px(1.2))
                 cv.create_text(x0 + cw / 2, (y0 + y1) / 2, text=label, font=self.f_s, fill=c["text"])
                 self._hits.append((key, (x0, y0, x0 + cw, y1)))
-            # the three columns
-            top = y1 + px(12)
-            cols = (("h", "Hour", ShutdownTab.HOURS12, t.hour.get(), 0.36),
-                    ("m", "Minute", [f"{m:02d}" for m in range(0, 60, 5)], t.minute.get(), 0.36),
-                    ("ap", "", ["AM", "PM"], t.ampm.get(), 0.28))
-            x = px(12)
-            for kind, cap, vals, cur, share in cols:
-                w = (W - px(24)) * share
-                for j, v in enumerate(vals):
-                    ya = top + j * px(self.CELL_H)
-                    key = (kind, v)
-                    on, hot = v == cur, self.hot == key
-                    if on or hot:
-                        p.rrect(x + px(4), ya + px(2), x + w - px(4), ya + px(self.CELL_H) - px(2), px(8),
-                                fill=blend(bg, c["accent"], 0.85 if on else 0.16))
-                    cv.create_text(x + w / 2, ya + px(self.CELL_H) / 2, text=v, font=self.f,
-                                   fill=c["accent_text"] if on else c["text"])
-                    self._hits.append((key, (x, ya, x + w, ya + px(self.CELL_H))))
-                if kind != "ap":
-                    p.line((x + w, top + px(4), x + w, top + px(self.CELL_H) * 12 - px(4)),
-                           blend(bg, c["text"], 0.1), 1)
-                x += w
+            # the scrollbar: a faint track, and a thumb that widens when pointed at or dragged
+            tr = self._track()
+            if tr is not None:
+                tx, a, b = tr
+                k = self.thumb_w
+                hw = px(2) + px(1.6) * k
+                p.rrect(tx - hw, a, tx + hw, b, hw, fill=blend(bg, c["text"], 0.05 + 0.04 * k))
+                ty0, ty1 = self._thumb()
+                p.rrect(tx - hw, ty0, tx + hw, ty1, hw, fill=blend(bg, c["text"], 0.30 + 0.25 * k))
             # Done
-            yb0 = top + px(self.CELL_H) * 12 + px(12)
+            yb0 = bot + px(12)
             key = ("done", None)
             hv = 1.0 if self.hot == key else 0.0
             ink = draw_hollow_pill(p, W / 2 - px(70), yb0, W / 2 + px(70), yb0 + px(40), c, bg, "primary", True,
@@ -20686,8 +21212,7 @@ class DashboardTab(ttk.Frame):
     def _health_menu(self, e):
         app, c = self.app, self.app.c
         score, lost = self.health()
-        m = tk.Menu(self, tearoff=0, bg=c["surface2"], fg=c["text"], activebackground=c["accent"],
-                    activeforeground=c["accent_text"], disabledforeground=c["muted"], bd=0, font=(FONT, 10))
+        m = PopMenu(self)
         if score is None:
             m.add_command(label="Press Check everything to get a health score", command=self.check_all)
         else:
@@ -20732,8 +21257,7 @@ class DashboardTab(ttk.Frame):
 
     def _schedule_menu(self, _e=None):
         c = self.app.c
-        m = tk.Menu(self, tearoff=0, bg=c["surface2"], fg=c["text"], activebackground=c["accent"],
-                    activeforeground=c["accent_text"], disabledforeground=c["muted"], bd=0, font=(FONT, 10))
+        m = PopMenu(self)
         m.add_command(label="Run Check everything on its own and tell me what it finds:", state="disabled")
         for key, (label, _short, _args) in CHECK_PLANS.items():
             m.add_command(label=("✓  " if key == self.plan else "     ") + label, command=lambda k=key: self._set_plan(k))
@@ -22578,7 +23102,7 @@ class SettingsPanel(tk.Canvas):
         self.t0, self._job = time.perf_counter(), None
         self.autostart, self._busy_row = None, None
         self.sw_anim = SwitchAnim(self, lambda: self.redraw())
-        self.menu = tk.Menu(self, tearoff=0)
+        self.menu = PopMenu(self)
         self.f_tab = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
         self.f_title = tkfont.Font(root=self, family=HEAD, size=12, weight="bold")
         self.f_sub = tkfont.Font(root=self, family=FONT, size=10)
@@ -23225,7 +23749,7 @@ class StatusPage(tk.Canvas):
         self.query, self.search_open = "", False
         self.turn, self._sun, self._sun_size = 0.0, None, 0
         self.f = {}
-        self.menu = tk.Menu(self, tearoff=0)
+        self.menu = PopMenu(self)
         box = self.q_box = tk.Frame(self, bd=0, highlightthickness=0)
         self._q = tk.StringVar()
         self.q_entry = tk.Entry(box, textvariable=self._q, relief="flat", bd=0, highlightthickness=0, font=(FONT, 10))
@@ -24115,7 +24639,9 @@ def draw_fs_glyph(cv, kind, cx, cy, s, col, bg):
 class ToolList(DragScrollbar, tk.Canvas):
     """The tools' list: rows {kind: 'group' or 'item', title, sub, right, right2, tick (None,
     True or False), bar (0..1 or None), icon ('folder' or 'file'), open (clickable into),
-    trash (offers a bin on hover)}. Only the rows in view are drawn, so long lists stay quick."""
+    trash (offers a bin on hover)}. A row whose item is a file or folder (item['path']) offers a
+    folder button on hover, and Open file location on a right-click, to show it in File
+    Explorer. Only the rows in view are drawn, so long lists stay quick."""
 
     ROW_H, GROUP_H = 56, 38
 
@@ -24124,6 +24650,8 @@ class ToolList(DragScrollbar, tk.Canvas):
         self.app, self.px = app, app.px
         self.on_tick, self.on_open, self.on_trash = on_tick, on_open, on_trash
         self.rows, self.offset, self.hover, self.hover_bin = [], 0.0, None, False
+        self.hover_rev = False
+        self.menu = PopMenu(self)
         self.empty: "tuple[str, str]" = ("", "")
         self._ys = []
         self.f_title = tkfont.Font(root=self, family=HEAD, size=10, weight="bold")
@@ -24136,7 +24664,32 @@ class ToolList(DragScrollbar, tk.Canvas):
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", lambda _e: self._set_hover(None, False))
         self.bind("<Button-1>", self._click)
+        self.bind("<Button-3>", self._right)
         self._sb_init()
+
+    @staticmethod
+    def _file_of(row):
+        """The file or folder a row stands for (a full path), or None."""
+        path = (row.get("item") or {}).get("path") if isinstance(row.get("item"), dict) else None
+        path = path or row.get("path")
+        return path if isinstance(path, str) and re.match(r"^([A-Za-z]:\\|\\\\)", path) else None
+
+    def _rev_box(self, i):
+        """The folder button's box (left of the bin when the row has one)."""
+        right = self._bin_box(i)[0] - self.px(6) if self.rows[i].get("trash") else self.winfo_width() - self.px(24)
+        y = self._ys[i] - self.offset
+        s = self.px(30)
+        return (right - s, y + (self.px(self.ROW_H) - s) / 2, right, y + (self.px(self.ROW_H) + s) / 2)
+
+    def _right(self, e):
+        i = self._row_at(e.y)
+        path = self._file_of(self.rows[i]) if i is not None else None
+        if not path:
+            return
+        m = self.menu
+        m.delete(0, "end")
+        m.add_command(label="Open file location", command=lambda: open_item_location(self.app, {"path": path}))
+        m.tk_popup(e.x_root, e.y_root)
 
     def set_rows(self, rows, keep=False):
         self.rows = rows
@@ -24183,17 +24736,20 @@ class ToolList(DragScrollbar, tk.Canvas):
             return
         i = self._row_at(e.y)
         row = self.rows[i] if i is not None else None
-        bin_on = False
+        bin_on = rev_on = False
         if row is not None and row.get("trash"):
             b = self._bin_box(i)
             bin_on = b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]
-        clickable = row is not None and (row.get("tick") is not None or row.get("open") or bin_on)
+        if row is not None and self._file_of(row):
+            b = self._rev_box(i)
+            rev_on = b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]
+        clickable = row is not None and (row.get("tick") is not None or row.get("open") or bin_on or rev_on)
         self.configure(cursor="hand2" if clickable else "")
-        self._set_hover(i if row is not None and row.get("kind") != "group" else None, bin_on)
+        self._set_hover(i if row is not None and row.get("kind") != "group" else None, bin_on, rev_on)
 
-    def _set_hover(self, i, bin_on):
-        if (i, bin_on) != (self.hover, self.hover_bin):
-            self.hover, self.hover_bin = i, bin_on
+    def _set_hover(self, i, bin_on, rev_on=False):
+        if (i, bin_on, rev_on) != (self.hover, self.hover_bin, self.hover_rev):
+            self.hover, self.hover_bin, self.hover_rev = i, bin_on, rev_on
             self.redraw()
 
     def _click(self, e):
@@ -24203,6 +24759,12 @@ class ToolList(DragScrollbar, tk.Canvas):
         if i is None:
             return
         row = self.rows[i]
+        path = self._file_of(row)
+        if path:
+            b = self._rev_box(i)
+            if b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]:
+                open_item_location(self.app, {"path": path})
+                return
         if row.get("trash") and self.on_trash:
             b = self._bin_box(i)
             if b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]:
@@ -24262,6 +24824,13 @@ class ToolList(DragScrollbar, tk.Canvas):
                     round_rect(self, b[0], b[1], b[2], b[3], px(8), fill=blend(bg, c["bad"], 0.18), outline="")
                 draw_info_icon(self, "trash", (b[0] + b[2]) / 2, (b[1] + b[3]) / 2, px(18),
                                c["bad"] if self.hover_bin else c["muted"])
+                right_x = b[0] - px(12)
+            if i == self.hover and self._file_of(r):                  # the folder button: open its location
+                b = self._rev_box(i)
+                if self.hover_rev:
+                    round_rect(self, b[0], b[1], b[2], b[3], px(8), fill=blend(bg, c["text"], 0.10), outline="")
+                draw_info_icon(self, "folder", (b[0] + b[2]) / 2, (b[1] + b[3]) / 2, px(17),
+                               c["text"] if self.hover_rev else c["muted"])
                 right_x = b[0] - px(12)
             room = right_x - x - px(130)
             title = DriverList._fit(r.get("title", ""), self.f_title, max(px(60), room))
@@ -24609,7 +25178,7 @@ class AnalyzeView(tk.Canvas):
         self._largest = {}                        # node -> [(size, name, folder node)]
         self._zoom = None                         # (start time, from rect) while a folder opens
         self.f = {}
-        self.menu = tk.Menu(self, tearoff=0)
+        self.menu = PopMenu(self)
         self.bind("<Configure>", lambda _e: self.redraw())
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", lambda _e: self._set_hover(None))
@@ -26307,7 +26876,7 @@ class App(tk.Tk):
         self.settings_tab = SettingsTab(self, top)
         top.add(self.settings_tab, text="Settings")
         self.palette = CommandPalette(self)            # Ctrl+K from anywhere
-        self.after(50, self.restore_saved_results)     # Updates and Startup: what they found last time
+        self.after(50, self.restore_saved_results)     # Startup: what it found last time
         self.after(1500, self.prewarm_planets)         # every page's planet, ready before it is opened
         self.bind("<Configure>", lambda e: e.widget is self and self._prewarm_soon(), add="+")
         self.bind_all("<Control-k>", self.palette.toggle)
@@ -26979,12 +27548,21 @@ class App(tk.Tk):
         self._orbit_menu = OrbitMenu(self, x, y)
         self._orbit_menu_t = time.perf_counter()
         self.section_bar._draw()                       # (the logo stays lit while its menu is open)
-        if not getattr(self, "_menu_hooks", False):
-            # The menu is a borderless window: Windows often never gives it the keyboard focus,
-            # so it can't rely on losing it. Any press in the main window (it is in every widget's
-            # bindings) closes it instead, and so does moving or hiding the window.
+        # The menu is a borderless window: Windows often never gives it the keyboard focus, so
+        # it can't rely on losing it. Any press in the main window closes it instead: every
+        # widget there gets a binding tag checked before its own, so even a click its widget
+        # handles and stops (the section tabs return "break") still closes the menu.
+        self.bind_class("OrbitMenuOutside", "<ButtonPress>", self._menu_outside)
+        todo = [self]
+        while todo:
+            w = todo.pop()
+            todo.extend(w.winfo_children())
+            if w.winfo_toplevel() is self:
+                tags = w.bindtags()
+                if "OrbitMenuOutside" not in tags:
+                    w.bindtags(("OrbitMenuOutside",) + tags)
+        if not getattr(self, "_menu_hooks", False):         # moving or hiding the window too
             self._menu_hooks = True
-            self.bind("<ButtonPress>", self._menu_outside, add="+")
             self.bind("<Configure>", lambda e: e.widget is self and self._menu_outside(None), add="+")
             self.bind("<Unmap>", lambda e: e.widget is self and self._menu_outside(None), add="+")
 
@@ -27041,14 +27619,9 @@ class App(tk.Tk):
         self.after(30, self._prewarm_step)             # (about 4 ms of work every 30 ms)
 
     def restore_saved_results(self):
-        """Updates and Startup show what their last check found (saved between runs)."""
-        saved = results_load()
-        now = time.time()
-        for tab in getattr(self, "pkg_tabs", []):
-            got = saved.get("pkg:" + tab.label)
-            if isinstance(got, dict) and now - float(got.get("t") or 0) < RESULTS_MAX_AGE:
-                tab.restore_saved(got)
-        got = saved.get("startup")
+        """Startup shows what its last check found (saved between runs). Updates doesn't: it
+        always opens on its planet and Scan button."""
+        got = results_load().get("startup")
         if isinstance(got, dict) and getattr(self, "startup", None) is not None:
             self.startup.restore_saved(got)
 
@@ -28845,9 +29418,6 @@ def sprite_png(key):
         if key[0] in table:
             return table[key[0]][key[1]]["png"]
     raise KeyError(key)
-
-
-RESULTS_MAX_AGE = 7 * 86400     # saved Updates results older than this are checked again
 
 
 def results_cache_path():

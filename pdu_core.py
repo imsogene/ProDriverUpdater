@@ -1177,14 +1177,45 @@ def match_installed(rows, progs):
     return rows
 
 
-def run_winget_upgrade(pkg_id, log):
-    """Upgrade one package with winget, streaming its useful output lines to the log."""
+def run_winget_upgrade(pkg_id, log, progress=None):
+    """Upgrade one package with winget, streaming its useful output lines to the log.
+    progress(phase, fraction): see stream_command."""
     return stream_command(["winget", "upgrade", "--id", pkg_id, "--exact", "--silent",
-                           "--accept-package-agreements", "--accept-source-agreements"], log)
+                           "--accept-package-agreements", "--accept-source-agreements"], log, progress=progress)
 
 
-def stream_command(args, log, timeout=1800):
-    """Run a command, sending its output lines to the log. Returns the exit code."""
+_SIZE_UNITS = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3}
+
+
+def winget_progress(line):
+    """What one line of winget's output says about how far it has got: (phase, fraction)
+    with phase 'download' or 'install' ('' = the phase it was in) and fraction 0..1 (None
+    when it can't tell), or None when the line says nothing about it."""
+    m = re.search(r"([\d.]+)\s*(B|KB|MB|GB)\s*/\s*([\d.]+)\s*(B|KB|MB|GB)", line)
+    if m:                                           # a download bar: "12.0 MB / 30.0 MB"
+        try:
+            got = float(m.group(1)) * _SIZE_UNITS[m.group(2)]
+            full = float(m.group(3)) * _SIZE_UNITS[m.group(4)]
+        except ValueError:
+            return None
+        return "download", (max(0.0, min(1.0, got / full)) if full > 0 else None)
+    low = line.lower()
+    if low.startswith("downloading"):
+        return "download", 0.0
+    if "starting package install" in low or low.startswith("installing"):
+        return "install", None
+    if "successfully installed" in low:
+        return "install", 1.0
+    m = re.search(r"(\d{1,3})\s*%", line)
+    if m and any(ch in line for ch in "█▒"):
+        return "", min(1.0, int(m.group(1)) / 100.0)     # a bar with a percentage
+    return None
+
+
+def stream_command(args, log, timeout=1800, progress=None):
+    """Run a command, sending its output lines to the log. Returns the exit code.
+    progress(phase, fraction), if given, hears how far a winget download or install has got
+    (see winget_progress)."""
     proc = subprocess.Popen(
         args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
@@ -1194,6 +1225,13 @@ def stream_command(args, log, timeout=1800):
         for raw in proc.stdout:
             for line in raw.replace("\r", "\n").splitlines():
                 line = line.strip()
+                if progress is not None and line:
+                    got = winget_progress(line)
+                    if got is not None:
+                        try:
+                            progress(*got)
+                        except Exception:
+                            pass
                 if (not line or re.fullmatch(r"[-\\|/\s]+", line)
                         or any(ch in line for ch in "\u2588\u2592\u2501\u2578\u257a")):
                     continue            # blank lines, spinners and progress bars
