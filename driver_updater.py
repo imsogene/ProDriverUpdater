@@ -22868,7 +22868,8 @@ ABOUT_PLANETS = (   # the About panel: planet (PLANET_ART), its name, its colour
 )
 ABOUT_TAGLINE = "A small world turning, calm and true;\na quiet keeper watching over you."
 ABOUT_CREDITS = ("Planet maps: Solar System Scope (solarsystemscope.com), CC BY 4.0, from NASA data. "
-                 "Earth: NASA Blue Marble. Black hole: NASA Goddard Space Flight Center / Jeremy Schnittman.")
+                 "Earth: NASA Blue Marble. "
+                 "Black hole: NASA Goddard Space Flight Center / Jeremy Schnittman (recoloured).")
 
 
 class AboutPanel(tk.Canvas):
