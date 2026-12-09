@@ -12945,7 +12945,7 @@ class ScanOrb(tk.Canvas):
             self.lift_away()
         # the planet turns while the page works, easing up to speed and back down
         # (one turn every 12 s at rest, one every 4 s while it works)
-        want = 2 * math.pi / (7.0 if self.mode in ("scan", "clean", "finish") else 12.0)   # a little faster
+        want = 2 * math.pi / (4.0 if self.mode in ("scan", "clean", "finish") else 12.0)
         self.turn_v = getattr(self, "turn_v", 0.0)
         if getattr(self, "_grab", None) is not None:
             self.turn_v = 0.0                    # held: it turns only with the pointer
