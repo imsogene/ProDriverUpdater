@@ -4514,6 +4514,30 @@ def maint_trim_drives():
             if letters else "No SSDs to optimize")
 
 
+def maint_rebuild_search():
+    """Windows' own way to rebuild the search index: stop the Windows Search service, mark its
+    setup as not done (it then starts a fresh index) and start it again. Nothing else is
+    touched; searching is slower until the index is rebuilt in the background."""
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "$s=Get-Service WSearch -ErrorAction SilentlyContinue;"
+        "if(-not $s){'NOSERVICE';exit 0};"
+        "if($s.StartType -eq 'Disabled'){'DISABLED';exit 0};"
+        "Stop-Service WSearch -Force;"
+        "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows Search' -Name SetupCompletedSuccessfully "
+        "-Value 0 -Type DWord;"
+        "Start-Service WSearch;'OK'")
+    rc, out = _run_quiet(["powershell", "-NoProfile", "-Command", script], timeout=180)
+    text = out.strip()
+    if "NOSERVICE" in text:
+        return "Windows Search isn't installed: nothing to rebuild"
+    if "DISABLED" in text:
+        return "Windows Search is turned off: nothing to rebuild"
+    if rc or "OK" not in text:
+        raise OSError(text.splitlines()[-1] if text else f"PowerShell failed ({rc})")
+    return "Search index is being rebuilt in the background (searches are slower until it's done)"
+
+
 def plural_s(n, word):
     return f"{n} {word}" + ("" if n == 1 else "s")
 
@@ -4537,6 +4561,8 @@ MAINTENANCE = (   # key, title, what it does, needs administrator, the job
      False, maint_icon_cache),
     ("explorer", "Restart Explorer", "Restarts the taskbar and file windows, which clears most glitches. Open folders close.",
      False, maint_restart_explorer),
+    ("search", "Rebuild the search index", "Starts Windows Search's index afresh, which fixes searches that miss files. "
+     "Searching is slower for a while as it rebuilds.", True, maint_rebuild_search),
     ("trim", "Optimize drives", "Tells your SSDs which space is free (TRIM), so they stay fast.",
      True, maint_trim_drives),
     ("sfc", "Check system files", "Has Windows check its own files for damage (read-only, takes a few minutes).",

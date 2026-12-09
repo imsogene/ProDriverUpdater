@@ -15744,21 +15744,11 @@ class ShutdownTab(ttk.Frame):
             self.schedule()
 
     def schedule(self):
+        """Arm Schedule: armed at once, no asking first (Disarm undoes it)."""
         secs = self._target_from_inputs()
         if secs is None:
             return
-        when = time.time() + secs
-        action = self.action.get()
-        verb, noun, what = POWER_ACTIONS[action]
-        lose = (" so any unsaved work will be lost." if action in ("shutdown", "restart") else ".")
-        if not messagebox.askyesno(
-                f"Arm {noun.lower()}",
-                f"{noun} this PC {fmt_when(when)}?\n\n"
-                f"At that time Windows {what}{lose} This keeps working even if you close this app. "
-                "You can disarm it here before then.",
-                icon="question", default="yes", parent=self.app):
-            return
-        self._schedule(action, secs)
+        self._schedule(self.action.get(), secs)
 
     def _schedule(self, action, secs):
         ok, msg = schedule_power(action, secs)
@@ -20479,6 +20469,17 @@ class SearchResults(tk.Canvas):
             self.create_text(px(60), cy + px(10), text=it["sub"], anchor="w", fill=c["muted"], font=self.f_sub)
 
 
+MAINT_WORDS = {   # what people type to find each Maintenance job (see palette_items)
+    "dns": "flush dns cache ipconfig internet websites network",
+    "thumbs": "refresh thumbnail cache thumbnails previews pictures corrupted",
+    "icons": "refresh rebuild icon cache icons blank wrong desktop",
+    "explorer": "refresh restart windows explorer taskbar glitch",
+    "search": "rebuild search index indexer windows search find files",
+    "trim": "optimize drives ssd trim defrag",
+    "sfc": "check system files sfc scan corrupt integrity",
+}
+
+
 def palette_items(app, q):
     """What the command palette offers for query q: actions first, then pages, each matching
     every word of q (everything when q is empty)."""
@@ -20531,10 +20532,28 @@ def palette_items(app, q):
         items.append(dict(label=label, sub="Page", icon=label, run=go(label),
                           words=f"{label} {PAGE_KEYWORDS.get(label, '')}".lower()))
     items += [dict(label="Quick clean", sub="Cleanup · clear temp files and caches", icon="Cleanup",
-                   run=lambda: app.show_page(app.cleaner), words="quick clean temp cache cookies recycle bin cleaner"),
+                   run=lambda: app.show_page(app.cleaner), words="quick clean temp temporary files cache cookies recycle bin cleaner"),
               dict(label="Deep scan", sub="Cleanup · find clutter on your drives", icon="Junk",
                    run=lambda: app.show_page(app.cleaner if DESIGN_THREE else app.junk),
                    words="deep scan junk duplicates installers leftovers large files")]
+    mt = getattr(app, "maintenance", None)
+    if mt is not None:                                 # each Maintenance job: opens the page with it ticked
+        def maint(key, needs_admin):
+            def run():
+                if mt.admin or not needs_admin:        # (else the page offers Restart as administrator)
+                    mt.chosen = {key}
+                w = page("Maintenance")
+                if w is not None:
+                    app.show_page(w)
+                try:
+                    mt.orb._draw()
+                except (AttributeError, tk.TclError):
+                    pass
+            return run
+        for key, title, desc, needs_admin, _fn in MAINTENANCE:
+            sub = "Maintenance · " + ("needs administrator" if needs_admin and not mt.admin else desc.split(".")[0])
+            items.append(dict(label=title, sub=sub, icon="Maintenance",
+                              run=maint(key, needs_admin), words=f"{title} maintenance {MAINT_WORDS.get(key, '')}".lower()))
     words = q.lower().split()
     hits = [it for it in items if all(wd in it["words"] for wd in words)]
     if q:
