@@ -4279,17 +4279,24 @@ def wheel_glide(w, step, room, attr="offset", redraw=None, bounce=False):
         redraw()
         return
     px = getattr(w, "px", lambda v: v)
-    gliding = st["job"] is not None and st["aim"] is not None and st["phase"] is None
+    gliding = st["job"] is not None and st["aim"] is not None and st["phase"] in (None, "in")
     base = st["aim"] if gliding else min(max(getattr(w, attr), 0.0), room())
     want = base - step
     st["aim"] = max(0.0, min(room(), want))
     if bounce and want != st["aim"]:                   # pushed past an end: a stretch to come
         push = want - st["aim"]
         k = math.copysign(min(px(70), abs(push) * 0.55), push)
-        st["kick"] = k if st["phase"] is None else st["kick"] + k * 0.5
+        if st["phase"] in ("out", "back"):             # (pushed again while stretched: stretch on)
+            st["kick"] = max(-px(90), min(px(90), st["kick"] + k * 0.5))
+            st["phase"] = "out"
+        else:
+            st["kick"] = k
         st["edge"] = st["aim"]
-        if st["phase"] == "back":                      # (pushed again while springing back)
-            st["phase"] = None
+    elif bounce and st["phase"] in ("out", "back"):
+        # scrolled back into the list while it was stretched or springing back: that scroll
+        # used to wait until the spring had settled and was then dropped, so the list seemed
+        # stuck for a moment. Now it leaves the spring and glides straight there.
+        st["phase"], st["kick"] = "in", 0.0
     st["set"] = getattr(w, attr)
 
     def frame():
@@ -4317,6 +4324,8 @@ def wheel_glide(w, step, room, attr="offset", redraw=None, bounce=False):
             nxt = aim if abs(gap) < 0.6 else now + gap * 0.38                    # (eases out)
             if nxt == aim and st["kick"]:              # got to the end with push left over
                 st["phase"], st["edge"] = "out", aim
+            elif nxt == aim and st["phase"] == "in":   # (back inside the list from a stretch)
+                st["phase"] = None
         setattr(w, attr, nxt)
         try:
             redraw()
@@ -4333,8 +4342,9 @@ def wheel_glide(w, step, room, attr="offset", redraw=None, bounce=False):
 
 
 def springing(w):
-    """True while widget w is stretched past an end of its list or springing back (see
-    wheel_glide's bounce): its own keep-within-the-ends must leave the position alone."""
+    """True while widget w is stretched past an end of its list, springing back, or gliding
+    back in from there (see wheel_glide's bounce): its own keep-within-the-ends must leave the
+    position alone."""
     st = w.__dict__.get("_glide")
     return bool(st) and st.get("phase") is not None
 
@@ -11279,15 +11289,18 @@ CLEAN_LINE_ICON = {"temp": "clock", "wer": "alert", "dumps": "bolt", "recycle": 
                    "junk_installers": "box", "junk_leftovers": "folder", "junk_large": "disk", "junk_dups": "copy"}
 
 
-def draw_white_tick(cv, x, cy, sz, state, bg, c, px):
+def draw_white_tick(cv, x, cy, sz, state, bg, c, px, fade=1.0):
     """Design three's tick box: solid white with a dark tick (near-black with a white one on a
-    light page) when on, a soft hollow square when off, a dash when only some items are."""
+    light page) when on, a soft hollow square when off, a dash when only some items are.
+    fade: 0..1, how far it has faded in from bg."""
     y0, y1 = cy - sz / 2, cy + sz / 2
     if state == "off":
-        round_rect(cv, x, y0, x + sz, y1, sz * 0.28, fill=blend(bg, c["text"], 0.10), outline="")
+        round_rect(cv, x, y0, x + sz, y1, sz * 0.28, fill=blend(bg, c["text"], 0.10 * fade), outline="")
         return
     dark = _luma(bg) < 0.5
     fill, ink = ("#ffffff", "#141414") if dark else ("#1c1b22", "#ffffff")
+    if fade < 1.0:
+        fill, ink = blend(bg, fill, fade), blend(bg, ink, fade)
     round_rect(cv, x, y0, x + sz, y1, sz * 0.28, fill=fill, outline="")
     w = max(2, px(2))
     if state == "on":
@@ -11295,6 +11308,78 @@ def draw_white_tick(cv, x, cy, sz, state, bg, c, px):
                        fill=ink, width=w, capstyle="round", joinstyle="round")
     else:
         cv.create_line(x + sz * 0.28, cy, x + sz * 0.72, cy, fill=ink, width=w, capstyle="round")
+
+
+def clean_item_key(it):
+    """What a cleanup item is remembered by when it is protected (its first path, as Windows
+    compares paths; a Recycle Bin item by its drive)."""
+    paths = it.get("paths") or ([it["path"]] if it.get("path") else [])
+    if paths:
+        return os.path.normcase(os.path.normpath(paths[0]))
+    if it.get("drive"):
+        return "bin:" + it["drive"].lower()
+    return "label:" + it.get("label", "")
+
+
+def clean_item_where(it):
+    """The place a cleanup item lives, shown under its name: its path (the folder they share
+    for an item of several files), the drive's Recycle Bin for a Recycle Bin item."""
+    paths = list(it.get("paths") or ([it["path"]] if it.get("path") else []))
+    if not paths:
+        return os.path.join(it["drive"], "$Recycle.Bin") if it.get("drive") else ""
+    if len(paths) == 1:
+        return os.path.normpath(paths[0])
+    try:
+        return os.path.normpath(os.path.commonpath(paths))
+    except ValueError:
+        return os.path.normpath(paths[0])
+
+
+def fit_path(path, font, room):
+    """A path shortened to fit room px in font: the user's own folder becomes ~, then folders
+    from the middle give way to ... (keeping the drive and as much of the end as fits), and
+    only when even the last part is too long is that cut short."""
+    if not path:
+        return ""
+    p = os.path.normpath(path)
+    home = os.path.normpath(os.path.expanduser("~"))
+    if len(home) > 3 and (os.path.normcase(p) == os.path.normcase(home)
+                          or os.path.normcase(p).startswith(os.path.normcase(home) + os.sep)):
+        p = "~" + p[len(home):]
+    if font.measure(p) <= room:
+        return p
+    parts = p.split(os.sep)
+    for k in range(2, len(parts)):                       # drop more and more of the middle
+        cand = parts[0] + os.sep + "\u2026" + os.sep + os.sep.join(parts[k:])
+        if font.measure(cand) <= room:
+            return cand
+    return fit_text("\u2026" + os.sep + parts[-1], font, room)
+
+
+def draw_lock_box(cv, x, cy, sz, bg, c, fade=1.0):
+    """A protected item's tick box: a soft rounded square with a little padlock in it."""
+    round_rect(cv, x, cy - sz / 2, x + sz, cy + sz / 2, sz * 0.28, fill=blend(bg, c["text"], 0.16 * fade), outline="")
+    ink = blend(bg, c["text"], 0.78 * fade)
+    cx = x + sz / 2
+    bw, bh, top = sz * 0.44, sz * 0.32, cy - sz * 0.02             # the body
+    round_rect(cv, cx - bw / 2, top, cx + bw / 2, top + bh, sz * 0.07, fill=ink, outline="")
+    r = bw * 0.3                                                     # the shackle
+    cv.create_arc(cx - r, top - r * 1.55, cx + r, top + r * 0.45, start=0, extent=180, style="arc",
+                  outline=ink, width=max(1.2, sz * 0.085))
+    for sx in (-1, 1):
+        cv.create_line(cx + sx * r, top - r * 0.55, cx + sx * r, top + sz * 0.02, fill=ink, width=max(1.2, sz * 0.085))
+
+
+def draw_shield(cv, cx, cy, s, col, solid=False, ink=None):
+    """A shield about s tall: an outline, or (solid) filled in col. (ink: unused, kept for callers.)"""
+    r = s * 0.5
+    pts = (cx, cy - r, cx + r * 0.78, cy - r * 0.66, cx + r * 0.78, cy + r * 0.02, cx + r * 0.5, cy + r * 0.6,
+           cx, cy + r, cx - r * 0.5, cy + r * 0.6, cx - r * 0.78, cy + r * 0.02, cx - r * 0.78, cy - r * 0.66)
+    w = max(1.2, s * 0.085)
+    if solid:
+        cv.create_polygon(*pts, fill=col, outline=col, width=w, joinstyle="round")
+    else:
+        cv.create_line(*pts, pts[0], pts[1], fill=col, width=w, capstyle="round", joinstyle="round")
 
 
 def open_item_location(app, it):
@@ -11325,15 +11410,19 @@ class CleanSheet(DragScrollbar, tk.Canvas):
     """Design three's Cleanup results: 'Ready to clean' over one card per category (tick box,
     icon, name and how many of its items are ticked, what it is, its size, a chevron that
     opens it to its items), and along the bottom how many are ticked and the white
-    'Permanently clean' pill. The x in the corner goes back to the planet. Pointing at an item
-    shows a folder button that opens its location in File Explorer (so does right-clicking it)."""
+    'Permanently clean' pill. The x in the corner goes back to the planet. Each item shows
+    where it is under its name, and on the right its size, a shield (protect it: it is never
+    cleaned until the shield is clicked again) and a folder that opens its location in File
+    Explorer (so does right-clicking it). Opening a card unrolls it, its items fading in."""
 
-    ROW_H, ITEM_H, GAP = 76, 40, 12
+    ROW_H, ITEM_H, GAP = 76, 54, 12
+    FOLD_S = 0.2                                         # how long a card takes to open or close
 
     def __init__(self, parent, tab):
         tk.Canvas.__init__(self, parent, highlightthickness=0, bd=0)
         self.tab, self.app, self.px = tab, tab.app, tab.app.px
         self.offset, self.hover, self.open = 0.0, None, set()
+        self._fold, self._fold_job = {}, None           # tid -> [start, opening] while one unrolls
         self._hits, self._layout = [], []
         self.f_head = tkfont.Font(root=self, family=HEAD, size=19, weight="bold")
         self.f_sub = tkfont.Font(root=self, family=MONO, size=10)
@@ -11343,6 +11432,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self.f_size = tkfont.Font(root=self, family=MONO, size=11, weight="bold")
         self.f_item = tkfont.Font(root=self, family=FONT, size=10)
         self.f_isize = tkfont.Font(root=self, family=MONO, size=9)
+        self.f_where = tkfont.Font(root=self, family=MONO, size=9)
         self.f_foot = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
         self.f_btn = tkfont.Font(root=self, family=HEAD, size=12, weight="bold")
         self.bind("<Configure>", lambda _e: self.redraw())
@@ -11397,8 +11487,63 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         """(text, colour key or None) at the right of an item row."""
         return str(fmt_clean_size(it["bytes"])), None
 
+    def _item_sub(self, it):
+        """The line under an item's name ('' for none: the name sits in the middle)."""
+        return clean_item_where(it)
+
     def _can_reveal(self, it):
         return True
+
+    def _protectable(self):
+        return True
+
+    # ---- a card unrolling ----------------------------------------------------------------------
+    def _fold_frac(self, tid):
+        """0..1: how far tid's card is open (eased)."""
+        st = self._fold.get(tid)
+        if st is None:
+            return 1.0 if tid in self.open else 0.0
+        f = min(1.0, (time.perf_counter() - st[0]) / self.FOLD_S)
+        e = 1 - (1 - f) ** 3
+        return e if st[1] else 1 - e
+
+    def toggle_fold(self, tid):
+        opening = tid not in self.open or (tid in self._fold and not self._fold[tid][1])
+        if not windows_animations_on():
+            (self.open.add if opening else self.open.discard)(tid)
+            self._fold.pop(tid, None)
+        else:
+            x = self._fold_frac(tid)                     # (from where it is, if it was moving)
+            x = x if opening else 1 - x
+            f = 1 - (1 - min(max(x, 0.0), 1.0)) ** (1 / 3)
+            self._fold[tid] = [time.perf_counter() - f * self.FOLD_S, opening]
+            self.open.add(tid)
+            if not opening:                              # (scrolled down inside it: back to its head,
+                for kind, key, ry, _rh in self._rows():  # which stays put while it rolls up)
+                    if kind == "cat" and key == tid and self.offset > ry:
+                        self.offset = float(ry)
+            if self._fold_job is None:
+                self._fold_job = self.after(14, self._fold_tick)
+        self._rows()
+        self._clamp()
+        self.redraw()
+
+    def _fold_tick(self):
+        self._fold_job = None
+        now = time.perf_counter()
+        for tid, (t0, opening) in list(self._fold.items()):
+            if now - t0 >= self.FOLD_S:
+                del self._fold[tid]
+                if not opening:
+                    self.open.discard(tid)
+        try:
+            self._rows()
+            self._clamp()
+            self.redraw()
+        except tk.TclError:
+            return
+        if self._fold:
+            self._fold_job = self.after(14, self._fold_tick)
 
     def _head_texts(self, cats, n_all):
         """(heading, the line under it)."""
@@ -11465,13 +11610,22 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         """[(kind, key, y, h)] down the list, y from the list's top: 'cat' cards and the 'item'
         rows of the open ones (the item rows sit inside their card)."""
         px, rows, y = self.px, [], 0
+        self._reveal = {}                                # tid -> px of its items shown (unrolling)
         for t in self._cats():
             tid = t["id"]
             d = self.tab.data[tid]
             n = len(d["items"]) if tid in self.open and not d.get("error") else 0
-            h = px(self.ROW_H) + (n * px(self.ITEM_H) + px(10) if n else 0)
+            full = n * px(self.ITEM_H) + px(10) if n else 0
+            shown = full
+            if n and tid in self._fold:                  # unrolling: over what fits on screen
+                shown = min(full, self._view_h() + 2 * px(self.ITEM_H)) * self._fold_frac(tid)  # (a long card
+                # unrolled whole would show its first rows within a few milliseconds)
+            self._reveal[tid] = shown
+            h = px(self.ROW_H) + shown
             rows.append(("cat", tid, y, h))
             for i in range(n):
+                if i * px(self.ITEM_H) >= shown:
+                    break
                 rows.append(("item", (tid, i), y + px(self.ROW_H) + i * px(self.ITEM_H), px(self.ITEM_H)))
             y += h + px(self.GAP)
         self._total = y
@@ -11490,6 +11644,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
 
     def reset(self):
         self.offset, self.hover = 0.0, None
+        self._fold.clear()
         self.redraw()
 
     # the scrollbar runs beside the list only (between the head and the foot)
@@ -11570,20 +11725,19 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         elif kind == "tick":
             tab.toggle_category(key)
         elif kind == "fold":
-            self.open.symmetric_difference_update({key})
-            self._rows()
-            self._clamp()
-            self.redraw()
+            self.toggle_fold(key)
         elif kind == "item":
             if self._tickable():
                 tab.toggle_item(*key)
+        elif kind == "shield":
+            tab.toggle_protect(*key)
         elif kind == "reveal":
             open_item_location(self.app, tab.data[key[0]]["items"][key[1]])
 
     def _right(self, e):
         """Right-click an item: Open file location."""
         what = self._hit(e.x, e.y)
-        if not what or what[0] not in ("item", "reveal"):
+        if not what or what[0] not in ("item", "reveal", "shield"):
             return
         tid, i = what[1]
         it = self.tab.data[tid]["items"][i]
@@ -11595,7 +11749,21 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                     activeforeground=c["text"], bd=0, font=(FONT, 10))
         m.add_command(label="Open the Recycle Bin" if it.get("drive") and not it.get("paths") else
                       "Open file location", command=lambda: open_item_location(self.app, it))
+        if self._protectable():
+            m.add_command(label="Stop protecting it" if self.tab.is_protected(it) else "Protect it (never clean)",
+                          command=lambda: self.tab.toggle_protect(tid, i))
         m.tk_popup(e.x_root, e.y_root)
+
+    def _icon(self, kind, cx, cy, s, col, bg, solid=False, ink=None):
+        """A row's shield or folder, drawn once as a small picture (in the list's anti-aliased
+        layer they would make it as wide as the list, slow to paint on every scroll step)."""
+        def draw(cv, pad):
+            if kind == "shield":
+                draw_shield(cv, pad + s / 2, pad + s / 2, s, col, solid, ink)
+            else:
+                draw_info_icon(cv, "folder", pad + s / 2, pad + s / 2, s, col)
+        ph, pad = aa_photo(self, ("sheet", kind, s, col, bg, solid, ink), s, bg, draw)
+        self.create_image(cx - s / 2 - pad, cy - s / 2 - pad, anchor="nw", image=ph)
 
     # ---- drawing ---------------------------------------------------------------------------------
     @aa_drawn
@@ -11669,33 +11837,65 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 it = tab.data[tid]["items"][i]
                 if y + rh > bottom + rh or y < top - rh:
                     continue
+                # unrolling: each row fades in and slides down into place as the card's edge
+                # passes it (and back out the same way when it closes)
+                a = min(1.0, max(0.0, (self._reveal.get(tid, 0) - i * px(self.ITEM_H)) / (px(self.ITEM_H) * 2.2)))
+                if a <= 0.02:
+                    continue
+                if a < 1.0:
+                    y -= (1 - a) * px(14)
+                    a = round(a * 12) / 12                      # (a few steps: the icons are kept)
                 cy = y + rh / 2
                 ix0 = x0 + px(110)
-                on_row = self.hover in (("item", key), ("reveal", key))
+                on_row = a >= 1.0 and self.hover in (("item", key), ("reveal", key), ("shield", key))
+                row_bg = blend(card_fill, c["text"], 0.05) if on_row else card_fill
                 if on_row:
                     round_rect(self, ix0 - px(46), y + px(2), x1 - px(14), y + rh - px(2), px(8),
-                               fill=blend(card_fill, c["text"], 0.05), outline="")
-                self.create_line(ix0 - px(40), y, x1 - px(20), y, fill=blend(card_fill, c["text"], 0.06))
-                if self._tickable():
+                               fill=row_bg, outline="")
+                fa = lambda col, k=1.0: blend(row_bg, col, a * k)      # noqa: E731  (faded in by a)
+                self.create_line(ix0 - px(40), y, x1 - px(20), y, fill=blend(card_fill, c["text"], 0.06 * a))
+                guard = self._protectable() and tab.is_protected(it)
+                if guard:                                       # protected: a little lock instead of its tick box
+                    draw_lock_box(self, ix0 - px(36), cy, px(18), row_bg, c, a)
+                elif self._tickable():
                     draw_white_tick(self, ix0 - px(36), cy, px(18),
-                                    "on" if i in tab.ticked.get(tid, ()) else "off", card_fill, c, px)
+                                    "on" if i in tab.ticked.get(tid, ()) else "off", row_bg, c, px, fade=a)
                 isz, icol = self._item_right(tid, i, it)
-                sx = x1 - px(56) - self.f_isize.measure(isz)            # where the size starts
-                room = sx - px(54) - ix0                                # (room for the folder button)
-                self.create_text(ix0, cy, anchor="w", text=fit_text(self._item_text(it), self.f_item, room),
-                                 font=self.f_item, fill=c["text"])
-                self.create_text(x1 - px(56), cy, anchor="e", text=isz, font=self.f_isize,
-                                 fill=c[icol] if icol else blend(card_fill, c["text"], 0.75))
+                can_rev = self._can_reveal(it)
+                icons = (2 if self._protectable() else 0) if can_rev else 0
+                bx_fold, bx_shield = x1 - px(36), x1 - px(70)                # the folder, the shield
+                size_r = x1 - px(56) if not icons else (bx_shield if icons == 2 else bx_fold) - px(24)
+                sx = size_r - self.f_isize.measure(isz)                        # where the size starts
+                room = sx - px(18) - ix0
+                where = self._item_sub(it)                     # (not 'sub': the head's line below)
+                name = fit_text(self._item_text(it), self.f_item, room)
+                ink_name = fa(c["text"], 0.55 if guard else 1.0)
+                if where:
+                    self.create_text(ix0, cy - px(9), anchor="w", text=name, font=self.f_item, fill=ink_name)
+                    self.create_text(ix0, cy + px(10), anchor="w", text=fit_path(where, self.f_where, room),
+                                     font=self.f_where, fill=fa(c["text"], 0.42 if guard else 0.55))
+                else:
+                    self.create_text(ix0, cy, anchor="w", text=name, font=self.f_item, fill=ink_name)
+                self.create_text(size_r, cy, anchor="e", text=isz, font=self.f_isize,
+                                 fill=fa(c[icol]) if icol else fa(c["text"], 0.45 if guard else 0.75))
                 self._hits.append((ix0 - px(46), max(top, y), x1 - px(14), min(bottom, y + rh), ("item", key)))
-                if on_row and self._can_reveal(it):                                              # the folder button: open its location
-                    bx, br = sx - px(28), px(14)
-                    hot_b = self.hover == ("reveal", key)
-                    under = blend(card_fill, c["text"], 0.05)
+                br = px(15)
+                for kind_b, bx in ((("shield", bx_shield),) if icons == 2 else ()) + ((("reveal", bx_fold),) if can_rev else ()):
+                    hot_b = self.hover == (kind_b, key)
+                    under = row_bg
                     if hot_b:
-                        under = blend(card_fill, c["text"], 0.14)
-                        round_rect(self, bx - br, cy - br, bx + br, cy + br, px(7), fill=under, outline="")
-                    draw_info_icon(self, "folder", bx, cy, px(17), blend(under, c["text"], 0.95 if hot_b else 0.7))
-                    self._hits.append((bx - br, max(top, cy - br), bx + br, min(bottom, cy + br), ("reveal", key)))
+                        under = blend(row_bg, c["text"], 0.10)
+                        round_rect(self, bx - br, cy - br, bx + br, cy + br, px(8), fill=under, outline="")
+                    if kind_b == "shield":
+                        if guard:                                 # protected: a solid shield in the accent
+                            self._icon("shield", bx, cy, px(18), blend(under, c["accent"], a), under, True,
+                                       blend(under, "#ffffff", a))
+                        else:
+                            self._icon("shield", bx, cy, px(18), blend(under, c["text"], (0.95 if hot_b else 0.62) * a), under)
+                    else:
+                        self._icon("folder", bx, cy, px(18), blend(under, c["text"], (0.95 if hot_b else 0.62) * a), under)
+                    if a >= 1.0:
+                        self._hits.append((bx - br, max(top, cy - br), bx + br, min(bottom, cy + br), (kind_b, key)))
         # (the list scrolls under the head and the foot: they are painted over it. The words
         # and pictures are canvas items above that painting, so the ones out there go.)
         for it in (self.find_overlapping(-10, -10000, W + 10, top - 1) + self.find_overlapping(-10, bottom + 1, W + 10, H + 10000)):
@@ -11848,10 +12048,17 @@ class DriverSheet(CleanSheet):
     opens it to them), and how many are ticked with the Install pill along the bottom."""
 
     KIND_ICON = {"Network": "globe", "Display": "grid", "Graphics": "grid"}
+    ITEM_H = 40
 
     def __init__(self, parent, tab):
         super().__init__(parent, tab)
         self.menu_install = PopMenu(self)
+
+    def _item_sub(self, it):
+        return ""
+
+    def _protectable(self):
+        return False
 
     def _installed_mode(self):
         return self.tab.mode == "installed"
@@ -11859,6 +12066,7 @@ class DriverSheet(CleanSheet):
     def set_mode(self, mode):
         self.tab.set_mode(mode)
         self.open.clear()
+        self._fold.clear()
         self.offset, self.hover = 0.0, None
         self._rows()
         self.redraw()
@@ -14765,6 +14973,7 @@ class CleanerTab(ttk.Frame):
         self.data = {}                                    # tid -> {"items": [...], "error": str|None}
         self.cat_tick = {t["id"]: t["default"] for t in CLEAN_TARGETS}
         self.ticked = {}                                  # tid -> set of item indexes
+        self.protected = set(app.settings.get("clean_protected") or [])   # clean_item_key()s never cleaned
         self.sel = CLEAN_TARGETS[0]["id"]
         self.scanning = False
         self._auto_done = False
@@ -14830,10 +15039,43 @@ class CleanerTab(ttk.Frame):
         d = self.data.get(tid)
         if d is None or d.get("error"):
             return "on" if self.cat_tick[tid] else "off"
-        n, k = len(d["items"]), len(self.ticked.get(tid, ()))
-        if not n:
+        n, k = len(self.tickable(tid)), len(self.ticked.get(tid, ()))
+        if not d["items"]:
             return "on" if self.cat_tick[tid] else "off"
-        return "on" if k == n else "part" if k else "off"
+        if not n:
+            return "off"
+        return "on" if k >= n else "part" if k else "off"
+
+    # ---- protected items (the shield): never ticked, never cleaned ----------------------------
+    def is_protected(self, it):
+        return clean_item_key(it) in self.protected
+
+    def tickable(self, tid):
+        """The indexes of tid's items that may be ticked (all but the protected ones)."""
+        d = self.data.get(tid)
+        if not d or d.get("error"):
+            return set()
+        return {i for i, it in enumerate(d["items"]) if clean_item_key(it) not in self.protected}
+
+    def toggle_protect(self, tid, i):
+        d = self.data.get(tid)
+        if not self.enabled or not d or i >= len(d["items"]):
+            return
+        it = d["items"][i]
+        key = clean_item_key(it)
+        s = self.ticked.setdefault(tid, set())
+        if key in self.protected:
+            self.protected.discard(key)
+            s.add(i)                                     # (it can be cleaned again: ticked again)
+            self.app.status.set(f"{it['label']} can be cleaned again.")
+        else:
+            self.protected.add(key)
+            s.discard(i)
+            self.app.status.set(f"{it['label']} is protected: it won't be cleaned.")
+        self.cat_tick[tid] = bool(s) and s >= self.tickable(tid)
+        self.app.settings["clean_protected"] = sorted(self.protected)
+        save_settings(self.app.settings)
+        self.refresh()
 
     def selected_ids(self):
         out = []
@@ -14851,7 +15093,8 @@ class CleanerTab(ttk.Frame):
             tid = t["id"]
             d = self.data.get(tid)
             if d and not d.get("error"):
-                out += [(tid, d["items"][i]) for i in sorted(self.ticked.get(tid, ()))]
+                out += [(tid, d["items"][i]) for i in sorted(self.ticked.get(tid, ()))
+                        if i < len(d["items"]) and not self.is_protected(d["items"][i])]
         return out
 
     def selected_bytes(self):
@@ -14864,7 +15107,7 @@ class CleanerTab(ttk.Frame):
         on = self.cat_state(tid) != "on"
         self.cat_tick[tid] = on
         if d is not None and not d.get("error"):
-            self.ticked[tid] = set(range(len(d["items"]))) if on else set()
+            self.ticked[tid] = self.tickable(tid) if on else set()
         self.select(tid)
 
     def _on_tab(self, i):
@@ -14888,7 +15131,7 @@ class CleanerTab(ttk.Frame):
             self.cat_tick[tid] = on
             d = self.data.get(tid)
             if d is not None and not d.get("error"):
-                self.ticked[tid] = set(range(len(d["items"]))) if on else set()
+                self.ticked[tid] = self.tickable(tid) if on else set()
         self.refresh()
 
     def set_all(self, on):
@@ -14897,11 +15140,14 @@ class CleanerTab(ttk.Frame):
     def toggle_item(self, tid, i):
         if not self.enabled:
             return
+        d = self.data.get(tid)
+        if d is not None and i < len(d["items"]) and self.is_protected(d["items"][i]):
+            self.app.status.set("That one is protected. Click its shield to let it be cleaned.")
+            return
         s = self.ticked.setdefault(tid, set())
         s.symmetric_difference_update({i})
-        d = self.data.get(tid)
         if d is not None:
-            self.cat_tick[tid] = len(s) == len(d["items"]) and bool(s)
+            self.cat_tick[tid] = bool(s) and s >= self.tickable(tid)
         self.refresh()
 
     def select(self, tid):
@@ -15023,7 +15269,8 @@ class CleanerTab(ttk.Frame):
                     continue
                 name = it.get("name") or os.path.basename(it["path"].rstrip("\\")) or it["path"]
                 where = os.path.dirname(it["path"].rstrip("\\"))
-                rows.append({"label": f"{name}  ·  {where}" if where and cat != "Leftover folder" else it["path"],
+                rows.append({"label": name if DESIGN_THREE else (f"{name}  ·  {where}" if where and cat != "Leftover folder"
+                                                             else it["path"]),
                              "bytes": it["size"], "path": it["path"], "files": it.get("files", 1), "junk": True})
             rows.sort(key=lambda r: -r["bytes"])
             self.app.ui(lambda tid=tid, rows=rows: self._got(tid, rows, err))
@@ -15054,7 +15301,7 @@ class CleanerTab(ttk.Frame):
         if self._cancel.is_set():                       # arrived after Abort Scan: dropped
             return
         self.data[tid] = {"items": items, "error": err}
-        self.ticked[tid] = set(range(len(items))) if self.cat_tick[tid] else set()
+        self.ticked[tid] = self.tickable(tid) if self.cat_tick[tid] else set()
         if err:
             self.log(f"ERROR: {self._label(tid)}: could not read: {err}")
         if tid == self.sel:
