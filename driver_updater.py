@@ -26,6 +26,7 @@ import math
 import random
 import glob
 import bisect
+import array
 import ctypes
 import queue
 import hashlib
@@ -12226,7 +12227,7 @@ class PlanetSpin:
             import array as _array
             import operator
             import pdu_maps
-            W, H = pdu_maps.MAP_W, pdu_maps.MAP_H
+            W, H = getattr(pdu_maps, "MAP_SIZES", {}).get(self.name, (pdu_maps.MAP_W, pdu_maps.MAP_H))
             R = self.size * 0.42
             S = int(math.ceil(2 * R)) + 2
             off = (S - 1) / 2.0
@@ -12287,7 +12288,7 @@ class PlanetSpin:
                 png = png_rgba_encode(S, S, shade)
                 planet_cache_save(self.name, self.size, idx_arr, png)
             yield
-            self._get = operator.itemgetter(*idx_arr)
+            self._get = operator.itemgetter(*self._pixels_only(idx_arr))
             self._getters[0] = self._get
             self._tables[0] = idx_arr
             self._geo = (R, S, off, inner, W, H)
@@ -12295,10 +12296,13 @@ class PlanetSpin:
             if rows is None:                           # (once per planet, whatever its size)
                 rgb = zlib.decompress(base64.b64decode("".join(pdu_maps.PLANET_MAPS[self.name])))
                 rows = []
-                for r in range(H):
-                    if r % 16 == 0:
+                opaque = b"\xff" * W
+                for r in range(H):                     # each row as RGBA bytes
+                    if r % 64 == 0:
                         yield
-                    rows.append([rgb[(r * W + x) * 3:(r * W + x) * 3 + 3] + b"\xff" for x in range(W)])
+                    line, src = bytearray(W * 4), rgb[r * W * 3:(r + 1) * W * 3]
+                    line[0::4], line[1::4], line[2::4], line[3::4] = src[0::3], src[1::3], src[2::3], opaque
+                    rows.append(bytes(line))
                 PlanetSpin._ROWS[self.name] = rows
             self._rows = rows
             self._W, self._S = W, S
@@ -12408,12 +12412,19 @@ class PlanetSpin:
         import operator
         get = self._getters.get(q)
         if get is None:
-            get = self._getters[q] = operator.itemgetter(*self._tables[q])
+            get = self._getters[q] = operator.itemgetter(*self._pixels_only(self._tables[q]))
             if len(self._getters) > 6:                       # (keep the newest few)
                 for old in list(self._getters)[:len(self._getters) - 6]:
                     if old != q:
                         self._getters.pop(old, None)
         return get
+
+    @staticmethod
+    def _pixels_only(table):
+        """A lookup (1: a PNG row's filter byte, 0: see-through, 2 + row * W + col: the map) as
+        places in the frame's pixel block, which has the see-through pixel first and the map after
+        it: the filter bytes go, and map places move down one."""
+        return [i - 1 if i else 0 for i in table if i != 1]
 
     def frame(self):
         """Bring the picture up to self.turn and self.tilt (only redrawn when it has moved).
@@ -12441,11 +12452,14 @@ class PlanetSpin:
         if shift == self._shift:
             return
         self._shift = shift
-        flat = [b"\0\0\0\0", b"\0"]
-        for row in self._rows:
-            flat += row[shift:]
-            flat += row[:shift]
-        raw = b"".join(self._get(flat))
+        # The map, slid along by shift, as one block of 4-byte pixels; the lookup picks the
+        # disc's pixels out of it in C (a block of bytes, not a list of every pixel: a third of
+        # the time, and about the same whatever the map's size).
+        s4 = shift * 4
+        block = b"".join([b"\0\0\0\0"] + [row[s4:] + row[:s4] for row in self._rows])
+        px = array.array("I", self._get(memoryview(block).cast("I"))).tobytes()
+        S4 = self._S * 4
+        raw = b"".join([b"\0" + px[k:k + S4] for k in range(0, len(px), S4)])
         head = self.__dict__.get("_png_head")
         if head is None:
             S = self._S
