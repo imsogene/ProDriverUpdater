@@ -4262,6 +4262,45 @@ class CleanupPage(ttk.Frame):
         self.seg.set_colors(c)
 
 
+def wheel_glide(w, step, room, attr="offset", redraw=None):
+    """Scroll widget w by step px (its w.<attr>, kept within 0..room()), gliding there over a
+    few frames instead of jumping a whole notch at once (straight there with Windows
+    animations off). Notches that come while it glides add up. It stops if something else
+    moves the list (a scrollbar drag, a new search) and keeps within room() if the list
+    shrinks. redraw: what to call each frame (w.redraw by default)."""
+    redraw = redraw or w.redraw
+    st = w.__dict__.setdefault("_glide", {"aim": None, "job": None, "set": None})
+    if not windows_animations_on():
+        setattr(w, attr, max(0.0, min(room(), getattr(w, attr) - step)))
+        redraw()
+        return
+    base = st["aim"] if st["job"] is not None and st["aim"] is not None else getattr(w, attr)
+    st["aim"] = max(0.0, min(room(), base - step))
+    st["set"] = getattr(w, attr)
+
+    def frame():
+        st["job"] = None
+        aim, now = st["aim"], getattr(w, attr)
+        if aim is None or getattr(w, "_sb_drag", None) is not None or abs(now - st["set"]) > 0.5:
+            st["aim"] = None                            # (moved by something else: let it be)
+            return
+        aim = st["aim"] = max(0.0, min(room(), aim))
+        gap = aim - now
+        setattr(w, attr, aim if abs(gap) < 0.6 else now + gap * 0.38)   # (eases out over a few frames)
+        try:
+            redraw()
+        except tk.TclError:
+            st["aim"] = None
+            return
+        st["set"] = getattr(w, attr)
+        if abs(st["set"] - aim) > 0.01:
+            st["job"] = w.after(14, frame)
+        else:
+            st["aim"] = None
+    if st["job"] is None:
+        frame()
+
+
 class DragScrollbar:
     """A scrollbar drawn on a list canvas that the mouse can use: drag the thumb, or click
     above / below it to jump there. It widens and darkens while the pointer is over it.
@@ -4330,7 +4369,22 @@ class DragScrollbar:
             self._sb_drag = None
             self.redraw()
 
+    def _sb_layer(self, draw):
+        """Run draw() (the scrollbar's shapes) in a small anti-aliased picture of its own. In the
+        list's layer it stretched that layer to the right edge, so a list with anything on its
+        left painted a picture as wide as itself on every scroll step."""
+        if "create_oval" not in self.__dict__:          # (not inside a layer: as it is)
+            return draw()
+        img = self.__dict__.get("_sb_aa")
+        if img is None:
+            img = self._sb_aa = AAImage(self)
+        with AALayer(self, img, on_top=True):
+            draw()
+
     def _sb_draw(self, c, W, H):
+        self._sb_layer(lambda: self._sb_shapes(c, W, H))
+
+    def _sb_shapes(self, c, W, H):
         m = self._sb_metrics()
         if not m:
             return
@@ -4352,6 +4406,26 @@ UNINST_BUCKETS = (("big", "More than 1 GB", 1 << 20), ("mid", "100 MB – 1 GB",
 _PUB_SUFFIX_RE = re.compile(r"[,.]?\s+(corporation|corp\.?|incorporated|inc\.?|llc|l\.l\.c\.|ltd\.?|limited|"
                             r"gmbh|co\.?,?\s*ltd\.?|s\.a\.|ag|b\.v\.)$", re.I)
 _TILE_COLOURS = ("#3b82f6", "#14b8a6", "#9f9a95", "#f59e0b", "#10b981", "#06b6d4", "#ef4444", "#aeaaa6")
+_TILE_PHOTOS = {}                # (size, colour, page colour) -> the rounded tile as a small picture
+
+
+def tile_photo(master, size, col, bg):
+    """A program's letter tile (a rounded square in col, without its letter) as a small
+    picture on bg, made once. Drawn into a long list's anti-aliased layer instead, the tiles
+    on the left and the buttons on the right made that layer as wide as the list, and
+    painting it again on every scroll step was most of the step's time."""
+    size = max(4, int(round(size)))
+    key = (size, col, bg)
+    ph = _TILE_PHOTOS.get(key)
+    if ph is None:
+        if len(_TILE_PHOTOS) > 64:
+            _TILE_PHOTOS.clear()
+        p = AAPainter()
+        r = size * 0.26
+        p.rrect(0, 0, size, size, r, fill=col)
+        w = (size + 3) // 4 * 4                     # (whole 4-byte rows for GDI+; the rest is bg)
+        ph = _TILE_PHOTOS[key] = tk.PhotoImage(master=master, format="ppm", data=p.render(w, size, 0, 0, bg))
+    return ph
 
 
 def publisher_key(pub):
@@ -6358,15 +6432,18 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
         return px({"head": self.HEAD_H, "row": self.ROW_H, "more": self.LINE_H, "note": 40}[kind])
 
     def _content_h(self):
-        return sum(self._h(k) for k, _d in self.lines()) + self.px(24)
+        """The page's height, as of the last drawing (redraw works it out once from lines():
+        building the list again for every scroll step was most of a step's time)."""
+        total = self.__dict__.get("_total")
+        if total is None:
+            total = self._total = sum(self._h(k) for k, _d in self.lines()) + self.px(24)
+        return total
 
     def _clamp(self):
         self.offset = max(0.0, min(self.offset, self._content_h() - self.winfo_height()))
 
     def _wheel(self, e):
-        self.offset -= e.delta / 120 * self.px(70)
-        self._clamp()
-        self.redraw()
+        wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self.winfo_height()))
 
     # ---- the pointer ------------------------------------------------------------------------
     def _hit(self, x, y):
@@ -6427,7 +6504,7 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
             self.create_image(x + s / 2, cy, image=img)
             return
         col = _TILE_COLOURS[sum(map(ord, r["name"])) % len(_TILE_COLOURS)]
-        round_rect(self, x, cy - s / 2, x + s, cy + s / 2, s * 0.26, fill=col, outline="")
+        self.create_image(x, cy - s / 2, image=tile_photo(self, s, col, bg), anchor="nw")
         first = next((ch for ch in r["name"] if ch.isalnum()), "?")
         self.create_text(x + s / 2, cy, text=first.upper(), fill="#ffffff", font=self.f_title)
 
@@ -6498,6 +6575,7 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
         self._hits = []
         acc = self._accent(bg)
         lines = self.lines()
+        self._total = sum(self._h(k) for k, _d in lines) + px(24)
         self._clamp()
         L, R = px(14), W - px(24)
         dim, faint = blend(bg, c["text"], 0.62), blend(bg, c["text"], 0.86)
@@ -8471,9 +8549,7 @@ class StartupSheet(DragScrollbar, tk.Canvas):
         self.offset = max(0.0, min(self.offset, self._content_h() - self.winfo_height()))
 
     def _wheel(self, e):
-        self.offset -= e.delta / 120 * self.px(70)
-        self._clamp()
-        self.redraw()
+        wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self.winfo_height()))
 
     # ---- the switches slide ------------------------------------------------------------------
     def animate(self, iid, want):
@@ -8546,7 +8622,7 @@ class StartupSheet(DragScrollbar, tk.Canvas):
             self.create_image(x + s / 2, cy, image=img)
             return
         col = _TILE_COLOURS[sum(map(ord, e["name"])) % len(_TILE_COLOURS)]
-        round_rect(self, x, cy - s / 2, x + s, cy + s / 2, s * 0.26, fill=col, outline="")
+        self.create_image(x, cy - s / 2, image=tile_photo(self, s, col, bg), anchor="nw")   # (see tile_photo)
         first = next((ch for ch in e["name"] if ch.isalnum()), "?")
         self.create_text(x + s / 2, cy, text=first.upper(), fill="#ffffff", font=self.f_title)
 
@@ -9726,9 +9802,8 @@ class ResultsList(EnterAnim, DragScrollbar, tk.Canvas):
         return sum(h for _k, _key, h, _d in (lay if lay is not None else self._layout()))
 
     def _wheel(self, e):
-        room = max(0, self._content_h() - self.winfo_height())
-        self.top = max(0.0, min(room, self.top - (e.delta / 120) * self.px(self.ROW_H) * 1.5))
-        self.redraw()
+        wheel_glide(self, (e.delta / 120) * self.px(self.ROW_H) * 1.5,
+                    lambda: max(0, self._content_h() - self.winfo_height()), attr="top")
 
     def _hit(self, y):
         for kind, key, y0, y1, data in self._rows:
@@ -10013,9 +10088,7 @@ class ResultsDetail(tk.Canvas):
         self.bind("<MouseWheel>", self._wheel)
 
     def _wheel(self, e):
-        room = max(0, self._h - self.winfo_height())
-        self.top = max(0.0, min(room, self.top - (e.delta / 120) * self.px(60)))
-        self.redraw()
+        wheel_glide(self, (e.delta / 120) * self.px(60), lambda: max(0, self._h - self.winfo_height()), attr="top")
 
     def _hit(self, x, y):
         return next((i for i, (x0, y0, x1, y1, _cmd) in enumerate(self._btns) if x0 <= x <= x1 and y0 <= y <= y1), None)
@@ -11368,6 +11441,9 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         return True
 
     def _sb_draw(self, c, W, H):
+        self._sb_layer(lambda: self._sb_shapes(c, W, H))
+
+    def _sb_shapes(self, c, W, H):
         m = self._sb_metrics()
         if m:
             _H, _total, th, ty = m
@@ -11378,9 +11454,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                        fill=blend(c["bg"], c["text"], 0.45 if active else 0.25), outline="")
 
     def _wheel(self, e):
-        self.offset -= e.delta / 120 * self.px(70)
-        self._clamp()
-        self.redraw()
+        wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self._view_h()))
 
     # ---- the pointer ---------------------------------------------------------------------------
     def _hit(self, x, y):
@@ -20526,8 +20600,8 @@ class NotificationPanel(tk.Canvas):
     def _wheel(self, e):
         if self.max_scroll <= 0 or self.closed:
             return
-        self.scroll = max(0, min(self.max_scroll, self.scroll - (e.delta / 120) * self.px(48)))
-        self._draw()
+        wheel_glide(self, (e.delta / 120) * self.px(48), lambda: max(0, self.max_scroll), attr="scroll",
+                    redraw=self._draw)
         self._motion(e)
 
 
@@ -23335,8 +23409,7 @@ class AboutPanel(tk.Canvas):
             self.redraw()
 
     def _wheel(self, e):
-        self.offset = max(0.0, min(getattr(self, "_max_off", 0.0), self.offset - e.delta / 120 * self.px(60)))
-        self.redraw()
+        wheel_glide(self, e.delta / 120 * self.px(60), lambda: max(0.0, getattr(self, "_max_off", 0.0)))
 
     @aa_drawn
     def redraw(self):
@@ -25159,9 +25232,7 @@ class ToolList(DragScrollbar, tk.Canvas):
         self.offset = max(0.0, min(self.offset, self._content_h() - self.winfo_height()))
 
     def _wheel(self, e):
-        self.offset -= e.delta / 120 * self.px(60)
-        self._clamp()
-        self.redraw()
+        wheel_glide(self, e.delta / 120 * self.px(60), lambda: max(0.0, self._content_h() - self.winfo_height()))
 
     def _row_at(self, y):
         y += self.offset
@@ -25300,7 +25371,10 @@ class ToolList(DragScrollbar, tk.Canvas):
                 if r["bar"] > 0.004:
                     round_rect(self, bx0, by - px(2), bx0 + max(px(4), (bx1 - bx0) * r["bar"]), by + px(2), px(2),
                                fill=c["accent"], outline="")
-            self.create_line(px(20), y + rh - 1, W - px(20), y + rh - 1, fill=blend(bg, c["text"], 0.06))
+            # (a plain canvas line, outside the anti-aliased layer: a level 1 px line looks the
+            # same, and in the layer it made the layer as wide as the list, slowing scrolling)
+            self.create_line(px(20), y + rh - 1, W - px(20), y + rh - 1, fill=blend(bg, c["text"], 0.06),
+                             tags="divider")
         self._sb_draw(c, W, H)
 
 
