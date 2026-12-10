@@ -11228,10 +11228,79 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             threading.Thread(target=work, daemon=True).start()
         return procs
 
+    # ---- what it shows (DriverSheet fills these in for the Drivers page) ---------------------
+    def _targets(self):
+        return CLEAN_TARGETS
+
+    def _cat_icon(self, tid):
+        return CLEAN_LINE_ICON.get(tid, "folder")
+
+    def _cat_desc(self, tid, t):
+        return CLEAN_SHORT.get(tid, t.get("desc", ""))
+
+    def _cat_right(self, tid, d):
+        return str(fmt_clean_size(sum(it["bytes"] for it in d["items"])))
+
+    def _item_text(self, it):
+        return it["label"]
+
+    def _item_right(self, tid, i, it):
+        """(text, colour key or None) at the right of an item row."""
+        return str(fmt_clean_size(it["bytes"])), None
+
+    def _can_reveal(self, it):
+        return True
+
+    def _head_texts(self, cats, n_all):
+        """(heading, the line under it)."""
+        tab = self.tab
+        total = sum(it["bytes"] for t in cats if not tab.data[t["id"]].get("error")
+                    for it in tab.data[t["id"]]["items"])
+        head = "Ready to clean" if cats else "Nothing to clean"
+        running = self._running() if cats else set()
+        busy = []
+        for exe, nm in (("chrome.exe", "Chrome"), ("msedge.exe", "Edge")):
+            if exe in running and any(PROCESS_FOR.get(t["id"]) == exe for t in cats):
+                busy.append(nm)
+        sub = f"{fmt_clean_size(total)} found · {plural(n_all, 'item')}"
+        if busy:
+            sub = "Close " + ", ".join(busy) + " to clean everything · " + plural(n_all, "item")
+        if not cats:
+            sub = "Your PC is already tidy. Scan again any time."
+        return head, sub
+
+    def _main_label(self, sel):
+        b = sum(it["bytes"] for _t, it in sel)
+        return f"Permanently clean · {fmt_clean_size(b)}" if sel else "Permanently clean"
+
+    def _main_ok(self, sel):
+        tab = self.tab
+        return bool(sel) and tab.enabled and not tab.scanning and not self.app.busy
+
+    def _main_click(self):
+        self.tab.start_clean()
+
+    def _foot_text(self, sel, n_all):
+        return f"{len(sel)}/{n_all} selected"
+
+    def _tickable(self):
+        return True
+
+    def _cat_count(self, n, k):
+        """The small words beside a category's name ('' for none)."""
+        return f"{k}/{n} selected"
+
+    def _head_buttons(self):
+        """[(label, key)]: small pills in the head, left of the x (_head_click(key))."""
+        return []
+
+    def _head_click(self, key):
+        pass
+
     def _cats(self):
         """The categories with something in them (or that couldn't be read), in order."""
         out = []
-        for t in CLEAN_TARGETS:
+        for t in self._targets():
             d = self.tab.data.get(t["id"])
             if d is not None and (d.get("error") or d["items"]):
                 out.append(t)
@@ -11342,7 +11411,9 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         if kind == "close":
             tab.back_to_planet()
         elif kind == "clean":
-            tab.start_clean()
+            self._main_click()
+        elif kind == "hbtn":
+            self._head_click(key)
         elif kind == "tick":
             tab.toggle_category(key)
         elif kind == "fold":
@@ -11351,7 +11422,8 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             self._clamp()
             self.redraw()
         elif kind == "item":
-            tab.toggle_item(*key)
+            if self._tickable():
+                tab.toggle_item(*key)
         elif kind == "reveal":
             open_item_location(self.app, tab.data[key[0]]["items"][key[1]])
 
@@ -11362,6 +11434,8 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             return
         tid, i = what[1]
         it = self.tab.data[tid]["items"][i]
+        if not self._can_reveal(it):
+            return
         c, m = self.app.c, self.menu
         m.delete(0, "end")
         m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
@@ -11387,19 +11461,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         # ---- the head: 'Ready to clean', a line under it, the x ----------------------------------
         sel = tab._selection()
         n_all = sum(len(tab.data[t["id"]]["items"]) for t in cats if not tab.data[t["id"]].get("error"))
-        total = sum(it["bytes"] for t in cats if not tab.data[t["id"]].get("error")
-                    for it in tab.data[t["id"]]["items"])
-        head = "Ready to clean" if cats else "Nothing to clean"
-        running = self._running() if cats else set()
-        busy = []
-        for exe, nm in (("chrome.exe", "Chrome"), ("msedge.exe", "Edge")):
-            if exe in running and any(PROCESS_FOR.get(t["id"]) == exe for t in cats):
-                busy.append(nm)
-        sub = f"{fmt_clean_size(total)} found · {plural(n_all, 'item')}"
-        if busy:
-            sub = "Close " + ", ".join(busy) + " to clean everything · " + plural(n_all, "item")
-        if not cats:
-            sub = "Your PC is already tidy. Scan again any time."
+        head, sub = self._head_texts(cats, n_all)
         xr, xc = px(15), (R - px(4), px(46))
         hot = self.hover == ("close", None)
         k = xr * 0.36
@@ -11416,30 +11478,30 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 continue
             if kind == "cat":
                 tid = key
-                t = next(x for x in CLEAN_TARGETS if x["id"] == tid)
+                t = next(x for x in self._targets() if x["id"] == tid)
                 d = tab.data[tid]
                 hov = self.hover in (("fold", tid), ("tick", tid))
                 fill = blend(card_fill, c["text"], 0.02) if hov else card_fill
                 round_rect(self, x0, y, x1, y + rh, px(14), fill=fill, outline="")
                 cy = y + px(self.ROW_H) / 2
                 err = d.get("error")
-                if not err:
+                if not err and self._tickable():
                     draw_white_tick(self, x0 + px(22), cy, px(22), tab.cat_state(tid), fill, c, px)
                     self._hits.append((x0, y, x0 + px(60), y + px(self.ROW_H), ("tick", tid)))
-                draw_info_icon(self, CLEAN_LINE_ICON.get(tid, "folder"), x0 + px(80), cy, px(26),
+                draw_info_icon(self, self._cat_icon(tid), x0 + px(80), cy, px(26),
                                blend(fill, c["text"], 0.85))
                 tx = x0 + px(110)
                 n, kk = len(d["items"]), len(tab.ticked.get(tid, ()))
-                size = str(fmt_clean_size(sum(it["bytes"] for it in d["items"]))) if not err else "—"
+                size = self._cat_right(tid, d) if not err else "—"
                 sw = self.f_size.measure(size)
                 right = x1 - px(56) - sw - px(16)
                 title = fit_text(t["label"], self.f_title, right - tx)
                 self.create_text(tx, cy - px(12), anchor="w", text=title, font=self.f_title, fill=c["text"])
-                cnt = "couldn't read" if err else f"{kk}/{n} selected"
+                cnt = "couldn't read" if err else self._cat_count(n, kk)
                 cx_ = tx + self.f_title.measure(title) + px(10)
-                if cx_ + self.f_count.measure(cnt) < right:
+                if cnt and cx_ + self.f_count.measure(cnt) < right:
                     self.create_text(cx_, cy - px(11), anchor="w", text=cnt, font=self.f_count, fill=ink_dim)
-                desc = CLEAN_SHORT.get(tid, t.get("desc", ""))
+                desc = self._cat_desc(tid, t)
                 if err:
                     desc = f"Couldn't read this: {err}"
                 self.create_text(tx, cy + px(13), anchor="w", text=fit_text(desc, self.f_desc, right - tx),
@@ -11461,17 +11523,18 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                     round_rect(self, ix0 - px(46), y + px(2), x1 - px(14), y + rh - px(2), px(8),
                                fill=blend(card_fill, c["text"], 0.05), outline="")
                 self.create_line(ix0 - px(40), y, x1 - px(20), y, fill=blend(card_fill, c["text"], 0.06))
-                draw_white_tick(self, ix0 - px(36), cy, px(18), "on" if i in tab.ticked.get(tid, ()) else "off",
-                                card_fill, c, px)
-                isz = str(fmt_clean_size(it["bytes"]))
+                if self._tickable():
+                    draw_white_tick(self, ix0 - px(36), cy, px(18),
+                                    "on" if i in tab.ticked.get(tid, ()) else "off", card_fill, c, px)
+                isz, icol = self._item_right(tid, i, it)
                 sx = x1 - px(56) - self.f_isize.measure(isz)            # where the size starts
                 room = sx - px(54) - ix0                                # (room for the folder button)
-                self.create_text(ix0, cy, anchor="w", text=fit_text(it["label"], self.f_item, room),
+                self.create_text(ix0, cy, anchor="w", text=fit_text(self._item_text(it), self.f_item, room),
                                  font=self.f_item, fill=c["text"])
                 self.create_text(x1 - px(56), cy, anchor="e", text=isz, font=self.f_isize,
-                                 fill=blend(card_fill, c["text"], 0.75))
+                                 fill=c[icol] if icol else blend(card_fill, c["text"], 0.75))
                 self._hits.append((ix0 - px(46), max(top, y), x1 - px(14), min(bottom, y + rh), ("item", key)))
-                if on_row:                                              # the folder button: open its location
+                if on_row and self._can_reveal(it):                                              # the folder button: open its location
                     bx, br = sx - px(28), px(14)
                     hot_b = self.hover == ("reveal", key)
                     under = blend(card_fill, c["text"], 0.05)
@@ -11499,13 +11562,23 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             self.create_line(xc[0] - k, xc[1] - k * sx, xc[0] + k, xc[1] + k * sx, fill=bg,
                              width=max(2, px(2)), capstyle="round")
         self.create_line(L, px(100), R, px(100), fill=blend(bg, c["text"], 0.07))
+        hx = xc[0] - xr - px(14)                                         # the head's pills, right to left
+        for blabel, bkey in reversed(self._head_buttons()):
+            pw, ph = self.f_count.measure(blabel) + px(34), px(34)
+            on = self.hover == ("hbtn", bkey)
+            hvb = pill_hover(self, ("hbtn", bkey), on, self.redraw)
+            if self._aa_p is not None:
+                ink = draw_hollow_pill(self._aa_p, hx - pw, xc[1] - ph / 2, hx, xc[1] + ph / 2, c, bg, "outline",
+                                       True, hvb, grow=(px(3), px(2)))
+                self.create_text(hx - pw / 2, xc[1], text=blabel, font=self.f_count, fill=ink)
+            self._hits.append((hx - pw, xc[1] - ph / 2, hx, xc[1] + ph / 2, ("hbtn", bkey)))
+            hx -= pw + px(10)
         # ---- the foot: how many are ticked, and the white pill -----------------------------------
         fy = H - px(48)
         self.create_line(L, bottom + px(4), R, bottom + px(4), fill=blend(bg, c["text"], 0.07))
-        self.create_text(L, fy, anchor="w", text=f"{len(sel)}/{n_all} selected", font=self.f_foot, fill=c["text"])
-        b = sum(it["bytes"] for _t, it in sel)
-        ok = bool(sel) and tab.enabled and not tab.scanning and not self.app.busy
-        label = f"Permanently clean · {fmt_clean_size(b)}" if sel else "Permanently clean"
+        self.create_text(L, fy, anchor="w", text=self._foot_text(sel, n_all), font=self.f_foot, fill=c["text"])
+        ok = self._main_ok(sel)
+        label = self._main_label(sel)
         bw, bh = max(px(240), self.f_btn.measure(label) + px(72)), px(54)
         bx1, by0 = R, fy - bh / 2
         hv = pill_hover(self, "clean", ok and self.hover == ("clean", None), self.redraw)
@@ -11516,6 +11589,242 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             self.create_text(bx1 - bw / 2, fy, text=label, font=self.f_btn, fill=ink)
         self._hits.append((bx1 - bw, by0, bx1, by0 + bh, ("clean", None)) if ok else (0, 0, 0, 0, None))
         self._sb_draw(c, W, H)
+
+
+class DriverSheetModel:
+    """The Drivers page's updates in the shape CleanSheet reads (as CleanerTab gives them): each
+    kind of device is a category and each update an item in it; ticks are app.selected."""
+
+    scanning = False
+
+    def __init__(self, app):
+        self.app = app
+        self.mode = "updates"                          # or "installed": every driver, no ticks
+        self._key, self._data, self._targets = None, {}, []
+
+    def _installed(self):
+        return list(getattr(self.app.inst_list, "items", []) or [])
+
+    def _build(self):
+        a = self.app
+        if self.mode == "installed":
+            items = self._installed()
+            key = ("installed", len(items), id(getattr(a.inst_list, "items", None)))
+        else:
+            key = ("updates",) + tuple(sorted(a.updates))
+        if key != self._key:
+            by = {}
+            if self.mode == "installed":
+                for it in self._installed():
+                    by.setdefault(it.get("kind") or "Other", []).append(
+                        {"iid": None, "label": it["name"], "version": it.get("version") or "",
+                         "maker": it.get("provider") or "", "date": it.get("date") or ""})
+            for iid, u in (a.updates.items() if self.mode == "updates" else ()):
+                name, detail, date, size = driver_row(u)
+                by.setdefault(driver_kind(u.get("klass")), []).append(
+                    {"iid": iid, "label": name, "detail": detail, "date": date, "size": size})
+            for items in by.values():
+                items.sort(key=lambda it: it["label"].lower())
+            self._targets = [{"id": k, "label": k} for k in sorted(by, key=str.lower)]
+            self._data = {k: {"items": v, "error": None} for k, v in by.items()}
+            self._key = key
+        return self._data
+
+    @property
+    def data(self):
+        return self._build()
+
+    @property
+    def targets(self):
+        self._build()
+        return self._targets
+
+    @property
+    def ticked(self):
+        sel = self.app.selected
+        return {k: {i for i, it in enumerate(d["items"]) if it["iid"] in sel} for k, d in self.data.items()}
+
+    @property
+    def enabled(self):
+        return not self.app.busy
+
+    def cat_state(self, tid):
+        items = self.data[tid]["items"]
+        k = sum(1 for it in items if it["iid"] in self.app.selected)
+        return "on" if items and k == len(items) else "part" if k else "off"
+
+    def toggle_category(self, tid):
+        a = self.app
+        if a.busy:
+            return
+        ids = {it["iid"] for it in self.data[tid]["items"]}
+        if ids <= a.selected:
+            a.selected -= ids
+        else:
+            a.selected |= ids
+        a.drv_list._draw()
+        a._refresh_install_btn()
+
+    def toggle_item(self, tid, i):
+        self.app._toggle(self.data[tid]["items"][i]["iid"])
+
+    def _selection(self):
+        sel = self.app.selected
+        return [(k, it) for k, d in self.data.items() for it in d["items"] if it["iid"] in sel]
+
+    def set_mode(self, mode):
+        self.mode, self._key = mode, None
+
+    def start_clean(self):
+        self.app.start_install()
+
+    def back_to_planet(self):
+        """The x: back to the planet screen (its Scan Drivers button)."""
+        a = self.app
+        if a.busy:
+            return
+        orb = a.drv_orb
+        orb.mode, orb.final, orb.note = "idle", None, ""
+        orb.drop()
+        orb.kick()
+
+
+class DriverSheet(CleanSheet):
+    """The Drivers page's results in the Cleanup page's style (CleanSheet): 'Ready to update',
+    one card per kind of device (tick box, icon, its drivers, how many updates, a chevron that
+    opens it to them), and how many are ticked with the Install pill along the bottom."""
+
+    KIND_ICON = {"Network": "globe", "Display": "grid", "Graphics": "grid"}
+
+    def __init__(self, parent, tab):
+        super().__init__(parent, tab)
+        self.menu_install = PopMenu(self)
+
+    def _installed_mode(self):
+        return self.tab.mode == "installed"
+
+    def set_mode(self, mode):
+        self.tab.set_mode(mode)
+        self.open.clear()
+        self.offset, self.hover = 0.0, None
+        self._rows()
+        self.redraw()
+
+    def _targets(self):
+        return self.tab.targets
+
+    def _cat_icon(self, tid):
+        return self.KIND_ICON.get(tid, "chip")
+
+    def _tickable(self):
+        return not self._installed_mode()
+
+    def _cat_count(self, n, k):
+        return "" if self._installed_mode() else super()._cat_count(n, k)
+
+    def _item_text(self, it):
+        if self._installed_mode() and it.get("maker"):
+            return f"{it['label']}  \u00b7  {it['maker']}"
+        return it["label"]
+
+    def _head_buttons(self):
+        a = self.app
+        if self._installed_mode():
+            return []                                   # (Back to updates is the big pill below)
+        out = [(f"Restore point first: {'On' if a.restore_var.get() else 'Off'}", "restore")]
+        n = len(self.tab._installed())
+        if n:
+            out.append((f"Installed drivers \u00b7 {n}", "installed"))
+        return out
+
+    def _head_click(self, key):
+        a = self.app
+        if key == "restore":
+            if a.busy:
+                return
+            a.restore_var.set(not a.restore_var.get())
+            a.drv_list._draw()
+            a._drv_panel_sync()
+        elif key in ("installed", "updates"):
+            self.set_mode(key)
+
+    def _main_ok(self, sel):
+        if self._installed_mode():
+            return True
+        return super()._main_ok(sel)
+
+    def _main_click(self):
+        if self._installed_mode():
+            self.set_mode("updates")
+        else:
+            super()._main_click()
+
+    def _foot_text(self, sel, n_all):
+        if self._installed_mode():
+            return f"{n_all} drivers on this PC"
+        return super()._foot_text(sel, n_all)
+
+    def _right(self, e):
+        """Right-click an update: install just that one."""
+        what = self._hit(e.x, e.y)
+        if self._installed_mode() or not what or what[0] != "item" or self.app.busy:
+            return
+        tid, i = what[1]
+        it = self.tab.data[tid]["items"][i]
+        c, m = self.app.c, self.menu_install
+        m.delete(0, "end")
+        m.configure(bg=c["surface2"], fg=c["text"], activebackground=blend(c["surface2"], c["text"], 0.12),
+                    activeforeground=c["text"], bd=0, font=(FONT, 10))
+        m.add_command(label="Install just this one", command=lambda: self.app.drv_src._install_one(it["iid"]))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def _cat_desc(self, tid, t):
+        names = [it["label"] for it in self.tab.data[tid]["items"]]
+        if len(names) == 1:
+            return names[0]
+        return f"{names[0]} and {plural(len(names) - 1, 'more driver')}"
+
+    def _cat_right(self, tid, d):
+        return plural(len(d["items"]), "driver" if self._installed_mode() else "update")
+
+    def _item_right(self, tid, i, it):
+        if self._installed_mode():
+            return it["version"], None
+        kind, text = self.app.drv_list.status.get(it["iid"], (None, ""))
+        if kind:
+            return text, {"ok": "good", "failed": "bad", "busy": "accent"}.get(kind)
+        return it["date"] or it["size"] or "", None
+
+    def _can_reveal(self, it):
+        return False
+
+    def _head_texts(self, cats, n_all):
+        a = self.app
+        if self._installed_mode():
+            return "Installed drivers", (f"{plural(n_all, 'driver')} in {plural(len(cats), 'kind')} of device"
+                                         " \u00b7 the version of each on the right")
+        state = a._drv["state"]
+        installed = len(getattr(a.inst_list, "items", []) or [])
+        if state == "installing":
+            head = "Installing drivers\u2026"
+        elif cats:
+            head = "Ready to update"
+        elif state == "error":
+            head = "Couldn't check for updates"
+        else:
+            head = "Your drivers are up to date"
+        if state == "error" and not cats:
+            return head, "Windows Update didn't give an answer. Try again in a moment."
+        if cats:
+            return head, f"{plural(n_all, 'driver update')} found \u00b7 tick the ones you want, then install"
+        return head, (f"All {installed} drivers on this PC are current" if installed else "Scan again any time.")
+
+    def _main_label(self, sel):
+        if self._installed_mode():
+            return "Back to updates"
+        if self.app._drv["state"] == "installing":
+            return "Installing\u2026"
+        return f"Install {plural(len(sel), 'driver')}" if sel else "Install"
 
 
 CLEAN_SHORT = {   # one line under each category's name in CleanSheet
@@ -26848,7 +27157,10 @@ class App(tk.Tk):
         self.drv_src = DriverResults(self)
         self.drv_panel = ResultsPanel(page, self, self.drv_src, "Driver updates", self.drv_src.tabs(),
                                       placeholder="Search drivers")
-        self.drv_panel.pack(fill="both", expand=True)
+        # Design three: the results in the Cleanup page's style (DriverSheet) instead of the
+        # panel (still built and kept up to date, not shown).
+        self.drv_sheet = DriverSheet(page, DriverSheetModel(self)) if DESIGN_THREE else None
+        (self.drv_sheet or self.drv_panel).pack(fill="both", expand=True)
 
         # Status card: one sentence about where things stand, and the one action that fits
         # (Scan now, Install N drivers, Rescan...). See _drv_render. (Not shown; see above.)
@@ -28625,7 +28937,8 @@ class App(tk.Tk):
         s.configure("TNotebook", background=c["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0),
                     bordercolor=c["border"], lightcolor=c["border"], darkcolor=c["border"])
         page_job(self.drivers_page, lambda c: (self.seg_tabs.set_colors(c), self.drv_list.set_colors(c),
-                                               self.drv_panel.apply_colors(c)))
+                                               self.drv_panel.apply_colors(c),
+                                               self.drv_sheet is not None and self.drv_sheet.redraw()))
 
         s.configure("Top.TNotebook", background=c["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0),
                     bordercolor=c["bg"], lightcolor=c["bg"], darkcolor=c["bg"])
@@ -28946,6 +29259,11 @@ class App(tk.Tk):
 
     def _drv_panel_sync(self):
         """Redraw the Drivers results panel from the page's current state."""
+        sh = getattr(self, "drv_sheet", None)
+        if sh is not None and getattr(self, "c", None):
+            sh._rows()
+            sh._clamp()
+            sh.redraw()
         p = getattr(self, "drv_panel", None)
         if p is not None and getattr(self, "c", None):
             if self.drv_src.view == 0 and self.drv_src.sel not in self.updates:
