@@ -4262,43 +4262,81 @@ class CleanupPage(ttk.Frame):
         self.seg.set_colors(c)
 
 
-def wheel_glide(w, step, room, attr="offset", redraw=None):
+def wheel_glide(w, step, room, attr="offset", redraw=None, bounce=False):
     """Scroll widget w by step px (its w.<attr>, kept within 0..room()), gliding there over a
     few frames instead of jumping a whole notch at once (straight there with Windows
     animations off). Notches that come while it glides add up. It stops if something else
     moves the list (a scrollbar drag, a new search) and keeps within room() if the list
-    shrinks. redraw: what to call each frame (w.redraw by default)."""
+    shrinks. redraw: what to call each frame (w.redraw by default).
+    bounce: a push past the top or the bottom stretches the list a little beyond its end (the
+    harder the push, the further, up to a limit, like a rubber band) and it springs back with
+    a small bounce; the scrollbar's thumb squashes against the end meanwhile (_sb_metrics)."""
     redraw = redraw or w.redraw
-    st = w.__dict__.setdefault("_glide", {"aim": None, "job": None, "set": None})
+    st = w.__dict__.setdefault("_glide", {"aim": None, "job": None, "set": None, "kick": 0.0,
+                                          "phase": None, "v": 0.0, "edge": 0.0})
     if not windows_animations_on():
         setattr(w, attr, max(0.0, min(room(), getattr(w, attr) - step)))
         redraw()
         return
-    base = st["aim"] if st["job"] is not None and st["aim"] is not None else getattr(w, attr)
-    st["aim"] = max(0.0, min(room(), base - step))
+    px = getattr(w, "px", lambda v: v)
+    gliding = st["job"] is not None and st["aim"] is not None and st["phase"] is None
+    base = st["aim"] if gliding else min(max(getattr(w, attr), 0.0), room())
+    want = base - step
+    st["aim"] = max(0.0, min(room(), want))
+    if bounce and want != st["aim"]:                   # pushed past an end: a stretch to come
+        push = want - st["aim"]
+        k = math.copysign(min(px(70), abs(push) * 0.55), push)
+        st["kick"] = k if st["phase"] is None else st["kick"] + k * 0.5
+        st["edge"] = st["aim"]
+        if st["phase"] == "back":                      # (pushed again while springing back)
+            st["phase"] = None
     st["set"] = getattr(w, attr)
 
     def frame():
         st["job"] = None
-        aim, now = st["aim"], getattr(w, attr)
-        if aim is None or getattr(w, "_sb_drag", None) is not None or abs(now - st["set"]) > 0.5:
-            st["aim"] = None                            # (moved by something else: let it be)
+        now = getattr(w, attr)
+        if getattr(w, "_sb_drag", None) is not None or abs(now - st["set"]) > 0.5:
+            st["aim"], st["phase"], st["kick"] = None, None, 0.0     # (moved by something else: let it be)
             return
-        aim = st["aim"] = max(0.0, min(room(), aim))
-        gap = aim - now
-        setattr(w, attr, aim if abs(gap) < 0.6 else now + gap * 0.38)   # (eases out over a few frames)
+        if st["phase"] == "out":                       # stretching past the end
+            target = st["edge"] + st["kick"]
+            nxt = now + (target - now) * 0.42
+            if abs(target - nxt) < 1.0:
+                nxt, st["phase"], st["v"] = target, "back", 0.0
+        elif st["phase"] == "back":                    # springing back, with a small bounce
+            st["v"] = (st["v"] + (st["edge"] - now) * 0.16) * 0.74
+            nxt = now + st["v"]
+            if abs(st["edge"] - nxt) < 0.4 and abs(st["v"]) < 0.4:
+                nxt, st["phase"], st["kick"], st["aim"] = st["edge"], None, 0.0, None
+        else:
+            aim = st["aim"]
+            if aim is None:
+                return
+            aim = st["aim"] = max(0.0, min(room(), aim))
+            gap = aim - now
+            nxt = aim if abs(gap) < 0.6 else now + gap * 0.38                    # (eases out)
+            if nxt == aim and st["kick"]:              # got to the end with push left over
+                st["phase"], st["edge"] = "out", aim
+        setattr(w, attr, nxt)
         try:
             redraw()
         except tk.TclError:
-            st["aim"] = None
+            st["aim"], st["phase"] = None, None
             return
         st["set"] = getattr(w, attr)
-        if abs(st["set"] - aim) > 0.01:
+        if st["phase"] is not None or (st["aim"] is not None and abs(st["set"] - st["aim"]) > 0.01):
             st["job"] = w.after(14, frame)
         else:
             st["aim"] = None
     if st["job"] is None:
         frame()
+
+
+def springing(w):
+    """True while widget w is stretched past an end of its list or springing back (see
+    wheel_glide's bounce): its own keep-within-the-ends must leave the position alone."""
+    st = w.__dict__.get("_glide")
+    return bool(st) and st.get("phase") is not None
 
 
 class DragScrollbar:
@@ -4328,7 +4366,12 @@ class DragScrollbar:
         if total <= H or H < 20:
             return None
         th = max(self.px(36), H * H / total)
-        ty = (H - th) * (self.offset / (total - H))
+        room = total - H
+        over = -self.offset if self.offset < 0 else self.offset - room if self.offset > room else 0.0
+        if over > 0:                                     # stretched past an end (wheel_glide bounce):
+            th = max(self.px(12), th - over * 1.3)        # the thumb squashes against that end
+            return H, total, th, (0.0 if self.offset < 0 else H - th)
+        ty = (H - th) * (self.offset / room)
         return H, total, th, ty
 
     def _sb_hit(self, x):
@@ -6465,10 +6508,13 @@ class UpdatesSheet(DragScrollbar, tk.Canvas):
         return total
 
     def _clamp(self):
+        if springing(self):
+            return
         self.offset = max(0.0, min(self.offset, self._content_h() - self.winfo_height()))
 
     def _wheel(self, e):
-        wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self.winfo_height()))
+        wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self.winfo_height()),
+                    bounce=True)
 
     # ---- the pointer ------------------------------------------------------------------------
     def _hit(self, x, y):
@@ -8571,10 +8617,13 @@ class StartupSheet(DragScrollbar, tk.Canvas):
         return self.px(self.HEAD_H) + len(self.shown()) * self.px(self.ROW_H) + self.px(16)
 
     def _clamp(self):
+        if springing(self):
+            return
         self.offset = max(0.0, min(self.offset, self._content_h() - self.winfo_height()))
 
     def _wheel(self, e):
-        wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self.winfo_height()))
+        wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self.winfo_height()),
+                    bounce=True)
 
     # ---- the switches slide ------------------------------------------------------------------
     def animate(self, iid, want):
@@ -9828,7 +9877,7 @@ class ResultsList(EnterAnim, DragScrollbar, tk.Canvas):
 
     def _wheel(self, e):
         wheel_glide(self, (e.delta / 120) * self.px(self.ROW_H) * 1.5,
-                    lambda: max(0, self._content_h() - self.winfo_height()), attr="top")
+                    lambda: max(0, self._content_h() - self.winfo_height()), attr="top", bounce=True)
 
     def _hit(self, y):
         for kind, key, y0, y1, data in self._rows:
@@ -9937,7 +9986,8 @@ class ResultsList(EnterAnim, DragScrollbar, tk.Canvas):
             return
         lay = self._layout()
         total = self._content_h(lay)
-        self.top = max(0.0, min(self.top, max(0, total - H)))
+        if not springing(self):
+            self.top = max(0.0, min(self.top, max(0, total - H)))
         hair = blend(base, c["text"], 0.08)
         hi = c.get("side_hi", c["accent"])
         sel = src.rp_selected()
@@ -10113,7 +10163,8 @@ class ResultsDetail(tk.Canvas):
         self.bind("<MouseWheel>", self._wheel)
 
     def _wheel(self, e):
-        wheel_glide(self, (e.delta / 120) * self.px(60), lambda: max(0, self._h - self.winfo_height()), attr="top")
+        wheel_glide(self, (e.delta / 120) * self.px(60), lambda: max(0, self._h - self.winfo_height()), attr="top",
+                    bounce=True)
 
     def _hit(self, x, y):
         return next((i for i, (x0, y0, x1, y1, _cmd) in enumerate(self._btns) if x0 <= x <= x1 and y0 <= y <= y1), None)
@@ -11433,6 +11484,8 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         return max(1, self._list_bottom() - self._list_top())
 
     def _clamp(self):
+        if springing(self):
+            return
         self.offset = max(0.0, min(self.offset, self._content_h() - self._view_h()))
 
     def reset(self):
@@ -11479,7 +11532,8 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                        fill=blend(c["bg"], c["text"], 0.45 if active else 0.25), outline="")
 
     def _wheel(self, e):
-        wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self._view_h()))
+        wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self._view_h()),
+                    bounce=True)
 
     # ---- the pointer ---------------------------------------------------------------------------
     def _hit(self, x, y):
@@ -20626,7 +20680,7 @@ class NotificationPanel(tk.Canvas):
         if self.max_scroll <= 0 or self.closed:
             return
         wheel_glide(self, (e.delta / 120) * self.px(48), lambda: max(0, self.max_scroll), attr="scroll",
-                    redraw=self._draw)
+                    redraw=self._draw, bounce=True)
         self._motion(e)
 
 
@@ -23434,7 +23488,7 @@ class AboutPanel(tk.Canvas):
             self.redraw()
 
     def _wheel(self, e):
-        wheel_glide(self, e.delta / 120 * self.px(60), lambda: max(0.0, getattr(self, "_max_off", 0.0)))
+        wheel_glide(self, e.delta / 120 * self.px(60), lambda: max(0.0, getattr(self, "_max_off", 0.0)), bounce=True)
 
     @aa_drawn
     def redraw(self):
@@ -25254,10 +25308,13 @@ class ToolList(DragScrollbar, tk.Canvas):
         return getattr(self, "_total", 0) + self.px(8)
 
     def _clamp(self):
+        if springing(self):
+            return
         self.offset = max(0.0, min(self.offset, self._content_h() - self.winfo_height()))
 
     def _wheel(self, e):
-        wheel_glide(self, e.delta / 120 * self.px(60), lambda: max(0.0, self._content_h() - self.winfo_height()))
+        wheel_glide(self, e.delta / 120 * self.px(60), lambda: max(0.0, self._content_h() - self.winfo_height()),
+                    bounce=True)
 
     def _row_at(self, y):
         y += self.offset
