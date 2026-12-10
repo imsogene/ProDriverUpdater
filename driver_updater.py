@@ -4268,35 +4268,27 @@ def wheel_glide(w, step, room, attr="offset", redraw=None, bounce=False):
     animations off). Notches that come while it glides add up. It stops if something else
     moves the list (a scrollbar drag, a new search) and keeps within room() if the list
     shrinks. redraw: what to call each frame (w.redraw by default).
-    bounce: a push past the top or the bottom stretches the list a little beyond its end (the
-    harder the push, the further, up to a limit, like a rubber band) and it springs back with
-    a small bounce; the scrollbar's thumb squashes against the end meanwhile (_sb_metrics)."""
+    bounce: a push past the top or the bottom squashes the scrollbar's thumb against that end
+    (a little more while the push goes on, giving in less and less), and it eases back to its
+    size once the pushing stops (sb_squash). The list itself stays put at its end.
+    Any scroll also shows the scrollbar, which fades away again once left alone (_sb_poke)."""
     redraw = redraw or w.redraw
     st = w.__dict__.setdefault("_glide", {"aim": None, "job": None, "set": None, "kick": 0.0,
                                           "phase": None, "v": 0.0, "edge": 0.0})
+    poke = getattr(w, "_sb_poke", None)
+    if poke is not None:
+        poke()
     if not windows_animations_on():
         setattr(w, attr, max(0.0, min(room(), getattr(w, attr) - step)))
         redraw()
         return
-    px = getattr(w, "px", lambda v: v)
-    gliding = st["job"] is not None and st["aim"] is not None and st["phase"] in (None, "in")
+    gliding = st["job"] is not None and st["aim"] is not None
     base = st["aim"] if gliding else min(max(getattr(w, attr), 0.0), room())
     want = base - step
     st["aim"] = max(0.0, min(room(), want))
-    if bounce and want != st["aim"]:                   # pushed past an end: a stretch to come
-        push = want - st["aim"]
-        k = math.copysign(min(px(70), abs(push) * 0.55), push)
-        if st["phase"] in ("out", "back"):             # (pushed again while stretched: stretch on)
-            st["kick"] = max(-px(90), min(px(90), st["kick"] + k * 0.5))
-            st["phase"] = "out"
-        else:
-            st["kick"] = k
-        st["edge"] = st["aim"]
-    elif bounce and st["phase"] in ("out", "back"):
-        # scrolled back into the list while it was stretched or springing back: that scroll
-        # used to wait until the spring had settled and was then dropped, so the list seemed
-        # stuck for a moment. Now it leaves the spring and glides straight there.
-        st["phase"], st["kick"] = "in", 0.0
+    st["phase"], st["kick"] = None, 0.0
+    if bounce and abs(want - st["aim"]) > 0.5:         # pushed past an end: the thumb squashes
+        _squash_push(w, -1 if want < st["aim"] else 1, redraw)
     st["set"] = getattr(w, attr)
 
     def frame():
@@ -4341,6 +4333,52 @@ def wheel_glide(w, step, room, attr="offset", redraw=None, bounce=False):
         frame()
 
 
+SB_IDLE_S, SB_FADE_S = 0.9, 0.35          # a scrollbar left alone: how long it stays, then fades
+SQUASH_MAX = 22                            # logical px a thumb can squash by at most
+
+
+def _squash_push(w, direction, redraw):
+    """One push past an end of w's list (direction -1 the top, 1 the bottom): its scrollbar
+    thumb squashes a little further against that end, giving in less the more it already
+    has, and once the pushes stop it eases back to its full length."""
+    st = w.__dict__.setdefault("_squash", {"amt": 0.0, "dir": 0, "t": 0.0, "job": None})
+    px = getattr(w, "px", lambda v: v)
+    if st["dir"] != direction:
+        st["amt"] = 0.0
+    st["dir"], st["t"] = direction, time.perf_counter()
+    st["amt"] += (px(SQUASH_MAX) - st["amt"]) * 0.4
+
+    def frame():
+        st["job"] = None
+        if time.perf_counter() - st["t"] > 0.14:      # the pushing stopped: back to its size
+            st["amt"] *= 0.74
+            if st["amt"] < 0.5:
+                st["amt"] = 0.0
+        try:
+            redraw()
+        except tk.TclError:
+            return
+        if st["amt"] > 0:
+            st["job"] = w.after(16, frame)
+    if st["job"] is None:
+        frame()
+
+
+def sb_squash(w):
+    """(how many px w's thumb is squashed by, -1 at the top / 1 at the bottom)."""
+    st = w.__dict__.get("_squash")
+    return (st["amt"], st["dir"]) if st and st["amt"] > 0 else (0.0, 0)
+
+
+def sb_squashed(w, H, total, th, ty):
+    """A thumb's (H, total, th, ty) with sb_squash applied: shorter, against the pushed end."""
+    amt, d = sb_squash(w)
+    if amt > 0:
+        th = max(getattr(w, "px", lambda v: v)(16), th - amt)
+        ty = 0.0 if d < 0 else H - th
+    return H, total, th, ty
+
+
 def springing(w):
     """True while widget w is stretched past an end of its list, springing back, or gliding
     back in from there (see wheel_glide's bounce): its own keep-within-the-ends must leave the
@@ -4362,6 +4400,7 @@ class DragScrollbar:
     winfo_width: "typing.Any"
     _content_h: "typing.Any"
     redraw: "typing.Any"
+    after: "typing.Any"
     if typing.TYPE_CHECKING:
         def __init__(self, *a: typing.Any, **k: typing.Any) -> None: ...
 
@@ -4375,14 +4414,40 @@ class DragScrollbar:
         H, total = self.winfo_height(), self._content_h()
         if total <= H or H < 20:
             return None
-        th = max(self.px(36), H * H / total)
-        room = total - H
-        over = -self.offset if self.offset < 0 else self.offset - room if self.offset > room else 0.0
-        if over > 0:                                     # stretched past an end (wheel_glide bounce):
-            th = max(self.px(12), th - over * 1.3)        # the thumb squashes against that end
-            return H, total, th, (0.0 if self.offset < 0 else H - th)
-        ty = (H - th) * (self.offset / room)
-        return H, total, th, ty
+        th = max(self.px(44), H * H / total)
+        ty = (H - th) * min(1.0, max(0.0, self.offset / (total - H)))
+        return sb_squashed(self, H, total, th, ty)
+
+    def _sb_alpha(self):
+        """1 while the scrollbar is in use (scrolled lately, pointed at, dragged), fading to 0
+        after it has been left alone for SB_IDLE_S."""
+        if self._sb_hover or self._sb_drag is not None:
+            return 1.0
+        k = time.perf_counter() - self.__dict__.get("_sb_seen", -99.0) - SB_IDLE_S
+        return 1.0 if k <= 0 else max(0.0, 1.0 - k / SB_FADE_S)
+
+    def _sb_poke(self):
+        """The list was just scrolled: show the scrollbar, and fade it away once left alone."""
+        self._sb_seen = time.perf_counter()
+        if self.__dict__.get("_sb_fade_job") is None:
+            self._sb_fade_job = self.after(int(SB_IDLE_S * 1000) + 20, self._sb_fade)
+
+    def _sb_fade(self):
+        self._sb_fade_job = None
+        left = SB_IDLE_S - (time.perf_counter() - self.__dict__.get("_sb_seen", -99.0))
+        if left > 0:                                     # (scrolled again meanwhile: wait on)
+            self._sb_fade_job = self.after(int(left * 1000) + 20, self._sb_fade)
+            return
+        a = self._sb_alpha()
+        try:
+            self.redraw()
+        except tk.TclError:
+            return
+        if a > 0 and windows_animations_on():
+            self._sb_fade_job = self.after(30, self._sb_fade)
+        elif a > 0:                                      # (animations off: just gone)
+            self._sb_seen = -99.0
+            self.redraw()
 
     def _sb_hit(self, x):
         return self._sb_metrics() is not None and x >= self.winfo_width() - self.px(self.SB_ZONE)
@@ -4408,6 +4473,7 @@ class DragScrollbar:
         m = self._sb_metrics()
         if not m:
             return
+        self._sb_poke()
         H, total, th, _ty = m
         ty = min(max(0.0, y - self._sb_drag), H - th)
         self.offset = ty / (H - th) * (total - H) if H > th else 0
@@ -4443,14 +4509,17 @@ class DragScrollbar:
             return
         px = self.px
         _H, _total, th, ty = m
+        a = self._sb_alpha()
+        if a <= 0:                                       # (left alone: faded away)
+            return
         active = self._sb_hover or self._sb_drag is not None
         surf = c["surface"]
         if active:                                       # faint track while it can be grabbed
-            round_rect(self, W - px(12), px(2), W - px(2), H - px(2), px(5),
+            round_rect(self, W - px(14), px(2), W - px(2), H - px(2), px(6),
                        fill=blend(surf, c["muted"], 0.10), outline="")
-        x0 = W - (px(11) if active else px(7))
-        round_rect(self, x0, ty + px(2), W - px(3), ty + th - px(2), px(4) if active else px(2),
-                   fill=blend(surf, c["muted"], 0.75 if self._sb_drag is not None else 0.6 if active else 0.45),
+        x0 = W - (px(13) if active else px(11))          # (medium: 8 px, 10 while pointed at)
+        round_rect(self, x0, ty + px(2), W - px(3), ty + th - px(2), px(5) if active else px(4),
+                   fill=blend(surf, c["muted"], (0.75 if self._sb_drag is not None else 0.6 if active else 0.5) * a),
                    outline="")
 
 
@@ -11434,20 +11503,21 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self._press = None                               # the card bar held down (its words dim till let go)
         self._tip_on, self._tip_job, self._icon_at = None, None, {}   # the shield / folder tooltip
         self.f_tip = tkfont.Font(root=self, family=FONT, size=10)
-        self.f_link = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
-        self.f_link_u = tkfont.Font(root=self, family=HEAD, size=11, weight="bold", underline=True)
+        self.f_link = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold")
+        self.f_link_u = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold", underline=True)
         self._hits, self._layout = [], []
-        self.f_head = tkfont.Font(root=self, family=HEAD, size=19, weight="bold")
-        self.f_sub = tkfont.Font(root=self, family=MONO, size=10)
-        self.f_title = tkfont.Font(root=self, family=HEAD, size=12, weight="bold")
-        self.f_count = tkfont.Font(root=self, family=MONO, size=9)
-        self.f_desc = tkfont.Font(root=self, family=FONT, size=10)
-        self.f_size = tkfont.Font(root=self, family=MONO, size=11, weight="bold")
-        self.f_item = tkfont.Font(root=self, family=FONT, size=10)
-        self.f_isize = tkfont.Font(root=self, family=MONO, size=9)
-        self.f_where = tkfont.Font(root=self, family=MONO, size=9)
-        self.f_foot = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
-        self.f_btn = tkfont.Font(root=self, family=HEAD, size=12, weight="bold")
+        # (sizes in px, matched to the reference: lighter than the point sizes they replace)
+        self.f_head = tkfont.Font(root=self, family=HEAD, size=-self.px(23), weight="bold")
+        self.f_sub = tkfont.Font(root=self, family=FONT, size=-self.px(13))
+        self.f_title = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold")
+        self.f_count = tkfont.Font(root=self, family=FONT, size=-self.px(11))
+        self.f_desc = tkfont.Font(root=self, family=FONT, size=-self.px(12))
+        self.f_size = tkfont.Font(root=self, family=FONT, size=-self.px(14), weight="bold")
+        self.f_item = tkfont.Font(root=self, family=FONT, size=-self.px(13))
+        self.f_isize = tkfont.Font(root=self, family=FONT, size=-self.px(12))
+        self.f_where = tkfont.Font(root=self, family=LOG_MONO, size=-self.px(11))   # (paths: monospace)
+        self.f_foot = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold")
+        self.f_btn = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold")
         self.bind("<Configure>", lambda _e: self.redraw())
         self.bind("<MouseWheel>", self._wheel)
         self.bind("<Motion>", self._motion)
@@ -11626,10 +11696,10 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         return out
 
     def _list_top(self):
-        return self.px(104)
+        return self.px(84)
 
     def _list_bottom(self):
-        return self.winfo_height() - self.px(96)
+        return self.winfo_height() - self.px(70)
 
     def _rows(self):
         """[(kind, key, y, h)] down the list, y from the list's top: 'cat' cards and the 'item'
@@ -11677,13 +11747,14 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         H, total, top = self._view_h(), self._content_h(), self._list_top()
         if total <= H or H < 20:
             return None
-        th = max(self.px(36), H * H / total)
-        return H, total, th, (H - th) * (self.offset / (total - H))
+        th = max(self.px(44), H * H / total)
+        return sb_squashed(self, H, total, th, (H - th) * min(1.0, max(0.0, self.offset / (total - H))))
 
     def _sb_move(self, y):
         m = self._sb_metrics()
         if m:
             H, total, th, _ty = m
+            self._sb_poke()
             ty = min(max(0.0, y - self._list_top() - self._sb_drag), H - th)
             self.offset = ty / (H - th) * (total - H) if H > th else 0
             self.redraw()
@@ -11706,10 +11777,13 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         if m:
             _H, _total, th, ty = m
             top, px = self._list_top(), self.px
+            a = self._sb_alpha()
+            if a <= 0:                                   # (left alone: faded away)
+                return
             active = self._sb_hover or self._sb_drag is not None
-            x0 = W - (px(11) if active else px(7))
-            round_rect(self, x0, top + ty + px(2), W - px(3), top + ty + th - px(2), px(4) if active else px(2),
-                       fill=blend(c["bg"], c["text"], 0.45 if active else 0.25), outline="")
+            x0 = W - (px(13) if active else px(11))      # (medium: 8 px, 10 while pointed at)
+            round_rect(self, x0, top + ty + px(2), W - px(3), top + ty + th - px(2), px(5) if active else px(4),
+                       fill=blend(c["bg"], c["text"], (0.45 if active else 0.3) * a), outline="")
 
     def _wheel(self, e):
         self._tip_on = None
@@ -11872,7 +11946,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         sel = tab._selection()
         n_all = sum(len(tab.data[t["id"]]["items"]) for t in cats if not tab.data[t["id"]].get("error"))
         head, sub = self._head_texts(cats, n_all)
-        xr, xc = px(15), (R - px(4), px(46))
+        xr, xc = px(14), (R - px(14), px(32))
         hot = self.hover == ("close", None)
         k = xr * 0.36
         # ---- the cards -------------------------------------------------------------------------
@@ -11880,7 +11954,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         rows = self._rows()
         self._clamp()
         card_fill = blend(bg, c["text"], 0.045)
-        x0, x1 = L + px(16), R - px(16)
+        x0, x1 = L, R                                   # (the cards line up with the heading)
         for kind, key, ry, rh in rows:
             y = top + ry - self.offset + px(10)
             if y > bottom or y + rh < top:
@@ -11996,15 +12070,14 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self.create_rectangle(0, 0, W, top, fill=bg, outline="")
         self.create_rectangle(0, bottom, W, H, fill=bg, outline="")
         self._hits.append((xc[0] - xr, xc[1] - xr, xc[0] + xr, xc[1] + xr, ("close", None)))
-        self.create_text(L, px(44), anchor="w", text=head, font=self.f_head, fill=c["text"])
-        self.create_text(L, px(76), anchor="w", text=fit_text(sub, self.f_sub, R - L - px(60)), font=self.f_sub,
+        self.create_text(L, px(30), anchor="w", text=head, font=self.f_head, fill=c["text"])
+        self.create_text(L, px(60), anchor="w", text=fit_text(sub, self.f_sub, R - L - px(60)), font=self.f_sub,
                          fill=c["muted"])
         self.create_oval(xc[0] - xr, xc[1] - xr, xc[0] + xr, xc[1] + xr,
                          fill=blend(bg, c["text"], 0.30 if hot else 0.18), outline="")
         for sx in (-1, 1):
             self.create_line(xc[0] - k, xc[1] - k * sx, xc[0] + k, xc[1] + k * sx, fill=bg,
                              width=max(2, px(2)), capstyle="round")
-        self.create_line(L, px(100), R, px(100), fill=blend(bg, c["text"], 0.07))
         hx = xc[0] - xr - px(14)                                         # the head's pills, right to left
         for blabel, bkey in reversed(self._head_buttons()):
             pw, ph = self.f_count.measure(blabel) + px(34), px(34)
@@ -12017,8 +12090,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             self._hits.append((hx - pw, xc[1] - ph / 2, hx, xc[1] + ph / 2, ("hbtn", bkey)))
             hx -= pw + px(10)
         # ---- the foot: how many are ticked, and the white pill -----------------------------------
-        fy = H - px(48)
-        self.create_line(L, bottom + px(4), R, bottom + px(4), fill=blend(bg, c["text"], 0.07))
+        fy = H - px(30)                                  # the foot: down in the corners
         self.create_text(L, fy, anchor="w", text=self._foot_text(sel, n_all), font=self.f_foot, fill=c["text"])
         links = self._foot_links() if cats else []
         if links:
@@ -12039,13 +12111,13 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 lx += lw
         ok = self._main_ok(sel)
         label = self._main_label(sel)
-        bw, bh = max(px(240), self.f_btn.measure(label) + px(72)), px(54)
+        bw, bh = max(px(190), self.f_btn.measure(label) + px(48)), px(42)
         bx1, by0 = R, fy - bh / 2
         hv = pill_hover(self, "clean", ok and self.hover == ("clean", None), self.redraw)
         p = self._aa_p
         if p is not None:
             ink = draw_hollow_pill(p, bx1 - bw, by0, bx1, by0 + bh, c, bg, "primary", ok, hv,
-                                   grow=(px(5), px(3)))
+                                   grow=(px(4), px(2)))
             self.create_text(bx1 - bw / 2, fy, text=label, font=self.f_btn, fill=ink)
         self._hits.append((bx1 - bw, by0, bx1, by0 + bh, ("clean", None)) if ok else (0, 0, 0, 0, None))
         self._draw_tip(c, W)
@@ -28586,6 +28658,7 @@ class App(tk.Tk):
             sub.pack(anchor="w", fill="x", pady=(0, self.px(10)), before=self.top_nb)
         elif not want and sub.winfo_manager():
             sub.pack_forget()
+        self._show_page_progress()
 
     def open_section(self, key):
         """A tab bar click: a section opens on the page last used in it."""
@@ -30087,7 +30160,8 @@ class App(tk.Tk):
         if not hasattr(self, "prog_box"):
             return
         title = self._current_page()
-        if title in self.NO_PROGRESS_PAGES:
+        quiet = (not self.busy and str(self.top_nb.select()) in self.__dict__.get("_results_pages", ()))
+        if title in self.NO_PROGRESS_PAGES or quiet:     # (results showing: they say it all themselves)
             self.prog_box.pack_forget()
             return
         if not self.prog_box.winfo_manager():
