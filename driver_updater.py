@@ -4549,7 +4549,7 @@ def aa_photo(master, key, size, bg, draw):
         w = (n + 3) // 4 * 4                        # (whole 4-byte rows for GDI+; the rest is bg)
         ph = tk.PhotoImage(master=master, format="ppm", data=layer.p.render(w, n, 0, 0, bg))
         _AA_PHOTOS[key] = ph
-        while len(_AA_PHOTOS) > 300:
+        while len(_AA_PHOTOS) > 1500:
             _AA_PHOTOS.popitem(last=False)
     else:
         _AA_PHOTOS.move_to_end(key)
@@ -11390,12 +11390,18 @@ def draw_white_tick(cv, x, cy, sz, state, bg, c, px, fade=1.0):
 def clean_item_key(it):
     """What a cleanup item is remembered by when it is protected (its first path, as Windows
     compares paths; a Recycle Bin item by its drive)."""
+    k = it.get("_key")
+    if k is not None:
+        return k
     paths = it.get("paths") or ([it["path"]] if it.get("path") else [])
     if paths:
-        return os.path.normcase(os.path.normpath(paths[0]))
-    if it.get("drive"):
-        return "bin:" + it["drive"].lower()
-    return "label:" + it.get("label", "")
+        k = os.path.normcase(os.path.normpath(paths[0]))
+    elif it.get("drive"):
+        k = "bin:" + it["drive"].lower()
+    else:
+        k = "label:" + it.get("label", "")
+    it["_key"] = k
+    return k
 
 
 def clean_item_where(it):
@@ -11431,6 +11437,61 @@ def fit_path(path, font, room):
         if font.measure(cand) <= room:
             return cand
     return fit_text("\u2026" + os.sep + parts[-1], font, room)
+
+
+def _corner_photo(cv, r, fill, bg, right, low):
+    """One anti-aliased corner of a rounded box (radius r, fill on bg), made once."""
+    def draw(c2, pad):
+        cx, cy = pad + (0 if right else r), pad + (0 if low else r)
+        dx, dy = (-1 if right else 1), (-1 if low else 1)        # towards the box's inside
+        big = 4 * r + 4 * pad + 20
+
+        def span(at, d):
+            return (at, big) if d > 0 else (-big, at)
+        c2.create_oval(cx - r, cy - r, cx + r, cy + r, fill=fill, outline="")
+        xa, ya = span(cx, dx), span(cy - dy * r, dy)
+        c2.create_rectangle(xa[0], ya[0], xa[1], ya[1], fill=fill, outline="")
+        xb, yb = span(cx - dx * r, dx), span(cy, dy)
+        c2.create_rectangle(xb[0], yb[0], xb[1], yb[1], fill=fill, outline="")
+    return aa_photo(cv, ("corner", r, fill, bg, right, low), r, bg, draw)
+
+
+def flat_rrect(cv, x0, y0, x1, y1, r, fill, bg):
+    """A filled rounded box drawn as two plain canvas rectangles and four small anti-aliased
+    corner pictures (each made once). Inside a list's anti-aliased layer a box as wide as
+    the list made that layer as big as the list, and painting it again on every frame
+    (scrolling, a card opening, the pointer moving) was most of each frame's time."""
+    x0, y0, x1, y1 = int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1))
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return
+    r = int(max(1, min(round(r), (x1 - x0) // 2, (y1 - y0) // 2)))
+    cv.create_rectangle(x0 + r, y0, x1 - r, y1, fill=fill, outline="", width=0, tags=("flat",))
+    if y1 - y0 > 2 * r:
+        cv.create_rectangle(x0, y0 + r, x1, y1 - r, fill=fill, outline="", width=0, tags=("flat",))
+    for right in (0, 1):
+        for low in (0, 1):
+            ph, pad = _corner_photo(cv, r, fill, bg, right, low)
+            cv.create_image((x1 - r if right else x0) - pad, (y1 - r if low else y0) - pad, anchor="nw", image=ph)
+
+
+def tick_photo(cv, x, cy, sz, state, bg, c, px, fade=1.0, lock=False):
+    """draw_white_tick (or, lock, draw_lock_box) as a small picture made once."""
+    key = ("tickbox", lock, round(sz, 1), state, bg, c["text"], round(fade, 3))
+
+    def draw(c2, pad):
+        if lock:
+            draw_lock_box(c2, pad, pad + sz / 2, sz, bg, c, fade)
+        else:
+            draw_white_tick(c2, pad, pad + sz / 2, sz, state, bg, c, px, fade)
+    ph, pad = aa_photo(cv, key, sz, bg, draw)
+    cv.create_image(x - pad, cy - sz / 2 - pad, anchor="nw", image=ph)
+
+
+def info_photo(cv, kind, cx, cy, s, col, bg):
+    """draw_info_icon as a small picture made once."""
+    ph, pad = aa_photo(cv, ("info", kind, round(s, 1), col, bg), s, bg,
+                       lambda c2, pad: draw_info_icon(c2, kind, pad + s / 2, pad + s / 2, s, col))
+    cv.create_image(cx - s / 2 - pad, cy - s / 2 - pad, anchor="nw", image=ph)
 
 
 def draw_copy_icon(cv, cx, cy, s, col, w):
@@ -12006,6 +12067,13 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                           command=lambda: self.tab.toggle_protect(tid, i))
         m.tk_popup(e.x_root, e.y_root)
 
+    def _small_img(self, name):
+        img = self.__dict__.get(name)
+        if img is None:
+            img = AAImage(self)
+            setattr(self, name, img)
+        return img
+
     def _icon(self, kind, cx, cy, s, col, bg, solid=False, ink=None):
         """A row's shield or folder, drawn once as a small picture (in the list's anti-aliased
         layer they would make it as wide as the list, slow to paint on every scroll step)."""
@@ -12054,15 +12122,15 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 d = tab.data[tid]
                 hov = self.hover in (("fold", tid), ("tick", tid))
                 fill = blend(card_fill, c["text"], 0.02) if hov else card_fill
-                round_rect(self, x0, y, x1, y + rh, px(14), fill=fill, outline="")
+                flat_rrect(self, x0, y, x1, y + rh, px(14), fill, bg)
                 cy = y + px(self.ROW_H) / 2
                 err = d.get("error")
                 held = self._press == ("fold", tid)
                 ink = lambda k: blend(fill, c["text"], k * (0.5 if held else 1.0))   # noqa: E731
                 if not err and self._tickable():
-                    draw_white_tick(self, x0 + px(24), cy, px(14), tab.cat_state(tid), fill, c, px)
+                    tick_photo(self, x0 + px(24), cy, px(14), tab.cat_state(tid), fill, c, px)
                     self._hits.append((x0, y, x0 + px(60), y + px(self.ROW_H), ("tick", tid)))
-                draw_info_icon(self, self._cat_icon(tid), x0 + px(80), cy, px(16), ink(0.85))
+                info_photo(self, self._cat_icon(tid), x0 + px(80), cy, px(16), ink(0.85), fill)
                 tx = x0 + px(110)
                 n, kk = len(d["items"]), len(tab.ticked.get(tid, ()))
                 size = self._cat_right(tid, d) if not err else "—"
@@ -12081,8 +12149,8 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                                  font=self.f_desc, fill=ink(0.62))
                 self.create_text(x1 - px(56), cy, anchor="e", text=size, font=self.f_size, fill=ink(1.0))
                 if not err and n:
-                    draw_info_icon(self, "chev_down" if tid not in self.open else "chev_up", x1 - px(28), cy,
-                                   px(14), ink(0.8))
+                    info_photo(self, "chev_down" if tid not in self.open else "chev_up", x1 - px(28), cy,
+                               px(14), ink(0.8), fill)
                     self._hits.append((x0 + px(60), y, x1, y + px(self.ROW_H), ("fold", tid)))
             else:
                 tid, i = key
@@ -12105,16 +12173,16 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 on_row = a >= 1.0 and self.hover in (("item", key), ("reveal", key), ("shield", key))
                 row_bg = blend(card_fill, c["text"], 0.05) if on_row else card_fill
                 if on_row:
-                    round_rect(self, ix0 - px(46), y + px(2), x1 - px(14), y + rh - px(2), px(8),
-                               fill=row_bg, outline="")
+                    flat_rrect(self, ix0 - px(46), y + px(2), x1 - px(14), y + rh - px(2), px(8), row_bg, card_fill)
                 fa = lambda col, k=1.0: blend(row_bg, col, a * k)      # noqa: E731  (faded in by a)
-                self.create_line(ix0 - px(40), y, x1 - px(20), y, fill=blend(card_fill, c["text"], 0.06 * a))
+                self.create_line(ix0 - px(40), int(y), x1 - px(20), int(y), fill=blend(card_fill, c["text"], 0.06 * a),
+                                 tags=("flat",))
                 guard = self._protectable() and tab.is_protected(it)
                 if guard:                                       # protected: a little lock instead of its tick box
-                    draw_lock_box(self, ix0 - px(36), cy, px(13), row_bg, c, a)
+                    tick_photo(self, ix0 - px(36), cy, px(13), "lock", row_bg, c, px, a, lock=True)
                 elif self._tickable():
-                    draw_white_tick(self, ix0 - px(36), cy, px(13),
-                                    "on" if i in tab.ticked.get(tid, ()) else "off", row_bg, c, px, fade=a)
+                    tick_photo(self, ix0 - px(36), cy, px(13),
+                               "on" if i in tab.ticked.get(tid, ()) else "off", row_bg, c, px, fade=a)
                 isz, icol = self._item_right(tid, i, it)
                 can_rev = self._can_reveal(it)
                 icons = (2 if self._protectable() else 0) if can_rev else 0
@@ -12140,7 +12208,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                     under = row_bg
                     if hot_b:
                         under = blend(row_bg, c["text"], 0.10)
-                        round_rect(self, bx - br, cy - br, bx + br, cy + br, px(8), fill=under, outline="")
+                        flat_rrect(self, bx - br, cy - br, bx + br, cy + br, px(8), under, row_bg)
                     if kind_b == "shield":
                         if guard:                                 # protected: a solid shield in the accent
                             self._icon("shield", bx, cy, px(13), blend(under, c["accent"], a), under, True,
@@ -12152,43 +12220,50 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                     if a >= 1.0:
                         self._hits.append((bx - br, max(top, cy - br), bx + br, min(bottom, cy + br), (kind_b, key)))
                         self._icon_at[(kind_b, key)] = (bx, cy)
-        # (the list scrolls under the head and the foot: they are painted over it. The words
-        # and pictures are canvas items above that painting, so the ones out there go.)
-        for it in (self.find_overlapping(-10, -10000, W + 10, top - 1) + self.find_overlapping(-10, bottom + 1, W + 10, H + 10000)):
-            if self.type(it) in ("text", "image"):
-                bb = self.bbox(it)
-                if bb and (bb[1] < top or bb[3] > bottom):
-                    self.delete(it)
-        self.create_rectangle(0, 0, W, top, fill=bg, outline="")
-        self.create_rectangle(0, bottom, W, H, fill=bg, outline="")
+        # (the list scrolls under the head and the foot: plain strips above it hide its ends)
+        self.create_rectangle(0, 0, W, top, fill=bg, outline="", width=0, tags=("flat",))
+        self.create_rectangle(0, bottom, W, H, fill=bg, outline="", width=0, tags=("flat",))
         self._hits.append((xc[0] - xr, xc[1] - xr, xc[0] + xr, xc[1] + xr, ("close", None)))
         self._icon_at[("close", None)] = (xc[0], xc[1] + px(4))
         self.create_text(L, px(30), anchor="w", text=head, font=self.f_head, fill=c["text"])
         self.create_text(L, px(60), anchor="w", text=fit_text(sub, self.f_sub, R - L - px(60)), font=self.f_sub,
                          fill=c["muted"])
-        self.create_oval(xc[0] - xr, xc[1] - xr, xc[0] + xr, xc[1] + xr,
-                         fill=blend(bg, c["text"], 0.68 if hot else 0.52), outline="")
-        for sx in (-1, 1):
-            self.create_line(xc[0] - k, xc[1] - k * sx, xc[0] + k, xc[1] + k * sx, fill=bg,
-                             width=max(2, px(2.2)), capstyle="round")
+        xfill = blend(bg, c["text"], 0.68 if hot else 0.52)
+
+        def draw_x(c2, pad):
+            q = pad + xr
+            c2.create_oval(pad, pad, pad + 2 * xr, pad + 2 * xr, fill=xfill, outline="")
+            for sx in (-1, 1):
+                c2.create_line(q - k, q - k * sx, q + k, q + k * sx, fill=bg, width=max(2, px(2.2)), capstyle="round")
+        xph, xpad = aa_photo(self, ("sheet_x", xr, xfill, bg), 2 * xr, bg, draw_x)
+        self.create_image(xc[0] - xr - xpad, xc[1] - xr - xpad, anchor="nw", image=xph)
         # left of the x: the circular arrow (scan again) and the copy icon (the list, copied)
         hx = xc[0] - xr
         for ikey in ("hscan", "hcopy"):
             icx = hx - px(26)
             on = self.hover == (ikey, None)
-            if on:
-                round_rect(self, icx - px(12), xc[1] - px(12), icx + px(12), xc[1] + px(12), px(8),
-                           fill=blend(bg, c["text"], 0.08), outline="")
             ink = blend(bg, c["text"], 0.92 if on else 0.62)
-            if ikey == "hscan":
-                draw_refresh_icon(self, icx, xc[1], px(12), ink, max(1.5, px(1.4)))
-            else:
+            shape, f = ikey, 1.0
+            if ikey == "hcopy":
                 st = self.__dict__.get("_copied")
                 if self._copied_now() and st is not None:
+                    shape = "tick"
                     f = min(1.0, (time.perf_counter() - st[0]) / 0.25) if windows_animations_on() else 1.0
-                    draw_tick_part(self, icx, xc[1], px(12), ink, max(1.5, px(1.6)), 1 - (1 - f) ** 2)
+                    f = round((1 - (1 - f) ** 2) * 10) / 10
+            S = px(24)
+
+            def draw_icon(c2, pad, on=on, ink=ink, shape=shape, f=f, S=S):
+                m = pad + S / 2
+                if on:
+                    round_rect(c2, pad, pad, pad + S, pad + S, px(8), fill=blend(bg, c["text"], 0.08), outline="")
+                if shape == "hscan":
+                    draw_refresh_icon(c2, m, m, px(12), ink, max(1.5, px(1.4)))
+                elif shape == "tick":
+                    draw_tick_part(c2, m, m, px(12), ink, max(1.5, px(1.6)), f)
                 else:
-                    draw_copy_icon(self, icx, xc[1], px(12), ink, max(1.5, px(1.3)))
+                    draw_copy_icon(c2, m, m, px(12), ink, max(1.5, px(1.3)))
+            iph, ipad = aa_photo(self, ("sheet_icon", shape, on, ink, f, bg, S), S, bg, draw_icon)
+            self.create_image(icx - S / 2 - ipad, xc[1] - S / 2 - ipad, anchor="nw", image=iph)
             self._hits.append((icx - px(12), xc[1] - px(12), icx + px(12), xc[1] + px(12), (ikey, None)))
             self._icon_at[(ikey, None)] = (icx, xc[1] + px(4))
             hx = icx - px(14)
@@ -12197,10 +12272,10 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             pw, ph = self.f_count.measure(blabel) + px(34), px(34)
             on = self.hover == ("hbtn", bkey)
             hvb = pill_hover(self, ("hbtn", bkey), on, self.redraw)
-            if self._aa_p is not None:
-                ink = draw_hollow_pill(self._aa_p, hx - pw, xc[1] - ph / 2, hx, xc[1] + ph / 2, c, bg, "outline",
+            with AALayer(self, self._small_img("_hpill_" + str(bkey)), bg, on_top=True) as hp:
+                ink = draw_hollow_pill(hp, hx - pw, xc[1] - ph / 2, hx, xc[1] + ph / 2, c, bg, "outline",
                                        True, hvb, grow=(px(3), px(2)))
-                self.create_text(hx - pw / 2, xc[1], text=blabel, font=self.f_count, fill=ink)
+            self.create_text(hx - pw / 2, xc[1], text=blabel, font=self.f_count, fill=ink)
             self._hits.append((hx - pw, xc[1] - ph / 2, hx, xc[1] + ph / 2, ("hbtn", bkey)))
             hx -= pw + px(10)
         # ---- the foot: how many are ticked, and the white pill -----------------------------------
@@ -12228,11 +12303,10 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         bw, bh = max(px(190), self.f_btn.measure(label) + px(48)), px(42)
         bx1, by0 = R, fy - bh / 2
         hv = pill_hover(self, "clean", ok and self.hover == ("clean", None), self.redraw)
-        p = self._aa_p
-        if p is not None:
-            ink = draw_hollow_pill(p, bx1 - bw, by0, bx1, by0 + bh, c, bg, "primary", ok, hv,
+        with AALayer(self, self._small_img("_pill_img"), bg, on_top=True) as pp:   # (its own small picture)
+            ink = draw_hollow_pill(pp, bx1 - bw, by0, bx1, by0 + bh, c, bg, "primary", ok, hv,
                                    grow=(px(4), px(2)))
-            self.create_text(bx1 - bw / 2, fy, text=label, font=self.f_btn, fill=ink)
+        self.create_text(bx1 - bw / 2, fy, text=label, font=self.f_btn, fill=ink)
         self._hits.append((bx1 - bw, by0, bx1, by0 + bh, ("clean", None)) if ok else (0, 0, 0, 0, None))
         self._draw_tip(c, W)
         self._sb_draw(c, W, H)
@@ -14120,14 +14194,15 @@ class ScanOrb(tk.Canvas):
             self.lift_away()
         # the planet turns while the page works, easing up to speed and back down
         # (one turn every 12 s at rest, one every 2 s while it works, up to speed within about
-        # a second of pressing Scan)
-        working = self.mode in ("scan", "clean", "finish")
+        # a second of pressing Scan; back to its resting pace as the total found shows)
+        working = self.mode in ("scan", "clean")
         want = 2 * math.pi / (2.0 if working else 12.0)
         self.turn_v = getattr(self, "turn_v", 0.0)
         if getattr(self, "_grab", None) is not None:
             self.turn_v = 0.0                    # held: it turns only with the pointer
         else:                                    # (a fast flick slows down slowly, like a globe)
-            rate = 0.7 if abs(self.turn_v) > 2 * want else (3.2 if working else 1.8)
+            rate = (3.2 if working else 2.4 if self.mode == "finish"
+                    else 0.7 if abs(self.turn_v) > 2 * want else 1.8)
             self.turn_v += (want - self.turn_v) * (min(1.0, dt * rate) if anim else 1.0)
         if anim:
             self.turn_a = getattr(self, "turn_a", 0.0) + self.turn_v * dt
@@ -24918,6 +24993,10 @@ class SectionBar(tk.Canvas):
         k = self._hit(e.x, e.y)
         if k is None:
             return None                       # the window drag (bound after this) takes it
+        if k == "Welcome":                    # the Orbit mark: its menu (there is no landing page)
+            if time.perf_counter() - getattr(self.app, "_orbit_menu_shut_t", 0.0) < 0.2:
+                return "break"                # (this click just closed it: it stays closed)
+            return self._menu(e)
         self.app.open_section(k)
         return "break"
 
@@ -28183,8 +28262,11 @@ class App(tk.Tk):
         self.foot_nav.pack(fill="x")
         top.pack(fill="both", expand=True)
         # landing page, first in the sidebar (design three: the black hole and its planets)
-        self.welcome = BlackHoleWelcome(self, top) if DESIGN_THREE else WelcomePage(self, top)
-        top.add(self.welcome, text="Welcome")
+        # (design three has no landing page any more: the Orbit mark on the tab bar opens the
+        # Orbit menu, and the app opens on Clean. BlackHoleWelcome is kept for later use.)
+        self.welcome = None if DESIGN_THREE else WelcomePage(self, top)
+        if self.welcome is not None:
+            top.add(self.welcome, text="Welcome")
         self.dashboard = DashboardTab(self, top)
         top.add(self.dashboard, text="Dashboard")
         page = ttk.Frame(top, style="App.TFrame", padding=(0, px(6), 0, 0))
@@ -28395,6 +28477,10 @@ class App(tk.Tk):
         self.side_nav.refresh()
         self.foot_nav.refresh()
         self.seg_tabs.refresh()
+        if DESIGN_THREE:                                 # it opens on Clean
+            first = self.page_widget("Cleanup")
+            if first is not None:
+                top.select(first)
         top.bind("<<NotebookTabChanged>>", self._on_nav_change, add="+")
         self._on_nav_change()
 
@@ -29281,6 +29367,7 @@ class App(tk.Tk):
         if time.perf_counter() - getattr(self, "_orbit_menu_t", 0.0) < 0.25:
             return                                     # (the right-click that opened it)
         m.close()
+        self._orbit_menu_shut_t = time.perf_counter()   # (a click on the Orbit mark: just closes it)
 
     def toggle_keep_awake(self):
         self._keep_awake = not getattr(self, "_keep_awake", False)
@@ -30129,7 +30216,7 @@ class App(tk.Tk):
                                                self.drv_orb._draw() if hasattr(self, "drv_orb") else None))
         if getattr(self, "_side_dim", 0.0) > 0:  # a Welcome card is chosen: keep the panel greyed
             self._paint_sidebar()
-        if hasattr(self, "welcome"):
+        if getattr(self, "welcome", None) is not None:
             page_job(self.welcome, lambda c: self.welcome._draw())
         set_titlebar_dark(self, name == "dark")
         set_frame_colour(self, c["bg"])
