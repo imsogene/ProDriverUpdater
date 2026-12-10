@@ -12769,6 +12769,7 @@ class PlanetSpin:
             self._rows = rows
             self._W, self._S = W, S
             yield
+            self._shade_raw = png                       # (kept: see-through copies, shade_faded)
             shade_png = base64.b64encode(png)
         except Exception:
             self.failed = True
@@ -12911,15 +12912,18 @@ class PlanetSpin:
             want = min(self._tables, key=lambda t: min((t - want) % N, (want - t) % N))
         if want != self._q:
             self._get, self._q, self._shift = self._getter(want), want, None
-        if shift == self._shift:
+        fade = self.__dict__.get("fade", 1.0)
+        if shift == self._shift and fade == self.__dict__.get("_fade_drawn", 1.0):
             return
-        self._shift = shift
+        self._shift, self._fade_drawn = shift, fade
         # The map, slid along by shift, as one block of 4-byte pixels; the lookup picks the
         # disc's pixels out of it in C (a block of bytes, not a list of every pixel: a third of
         # the time, and about the same whatever the map's size).
         s4 = shift * 4
         block = b"".join([b"\0\0\0\0"] + [row[s4:] + row[:s4] for row in self._rows])
         px = array.array("I", self._get(memoryview(block).cast("I"))).tobytes()
+        if fade < 1.0:                                  # (fading in: every pixel's alpha scaled)
+            px = scale_alpha(px, fade)
         S4 = self._S * 4
         raw = b"".join([b"\0" + px[k:k + S4] for k in range(0, len(px), S4)])
         head = self.__dict__.get("_png_head")
@@ -12937,6 +12941,22 @@ class PlanetSpin:
         except tk.TclError:
             pass
 
+    def shade_faded(self, k):
+        """The light-and-shade layer with its alpha scaled by k (for a fade-in; made once per
+        twentieth, so a fade makes at most twenty)."""
+        k = round(max(0.0, min(1.0, k)) * 20) / 20
+        if k >= 1.0 or not self.__dict__.get("_shade_raw"):
+            return self.shade
+        got = self.__dict__.setdefault("_shade_fades", {})
+        ph = got.get(k)
+        if ph is None:
+            dec = png_rgba_decode(self._shade_raw)
+            if dec is None:
+                return self.shade
+            w, h, rgba = dec
+            ph = got[k] = tk.PhotoImage(master=self.master, data=png_rgba_encode(w, h, scale_alpha(rgba, k), 0))
+        return ph
+
     def draw(self, cv, cx, cy):
         """Put the turning planet and its light on canvas cv, centred at (cx, cy)."""
         self.frame()
@@ -12945,6 +12965,39 @@ class PlanetSpin:
 
 
 _PLANET_PHOTOS = {}             # (name, size) -> tk.PhotoImage with real see-through edges
+_ALPHA_TABLES = {}
+_PLANET_FADES = {}              # (name, size, twentieths) -> the still picture, see-through
+
+
+def scale_alpha(rgba, k):
+    """RGBA bytes with every alpha multiplied by k (0..1): the picture made see-through. Done
+    in C (bytes.translate over every fourth byte), so a whole planet takes a moment."""
+    key = int(round(k * 255))
+    table = _ALPHA_TABLES.get(key)
+    if table is None:
+        table = _ALPHA_TABLES[key] = bytes(min(255, int(i * key / 255 + 0.5)) for i in range(256))
+    out = bytearray(rgba)
+    out[3::4] = bytes(out[3::4]).translate(table)
+    return bytes(out)
+
+
+def planet_photo_faded(master, name, size, k):
+    """planet_photo with its alpha scaled by k (made once per twentieth): the planet fading in
+    over whatever is behind it. The full one (k 1) is planet_photo itself."""
+    k = round(max(0.0, min(1.0, k)) * 20) / 20
+    if k >= 1.0:
+        return planet_photo(master, name, size)
+    key = (name, int(size), k)
+    ph = _PLANET_FADES.get(key)
+    if ph is None:
+        rgba = art_pixels(("planet_" + name, "art"), int(size), int(size))
+        if rgba is None:
+            return None
+        if len(_PLANET_FADES) > 60:
+            _PLANET_FADES.clear()
+        ph = _PLANET_FADES[key] = tk.PhotoImage(master=master, data=png_rgba_encode(int(size), int(size),
+                                                                                   scale_alpha(rgba, k), 0))
+    return ph
 
 
 def planet_photo(master, name, size):
@@ -13090,6 +13143,9 @@ def ring_photos(master, name, size, tilt):
             x0, x1 = max(fx0, int(cxp - half)), min(fx1, int(cxp + half) + 1)
             if x1 > x0:
                 front[((y - fy0) * fw + x0 - fx0) * 4:((y - fy0) * fw + x1 - fx0) * 4] = px[(y * w + x0) * 4:(y * w + x1) * 4]
+        _RING_RAW[key] = (w, h, bytes(px), fw, fh, bytes(front))            # (for ring_photos_faded)
+        while len(_RING_RAW) > 4:
+            _RING_RAW.pop(next(iter(_RING_RAW)))
         try:
             back_ph = tk.PhotoImage(master=master, data=png_rgba_encode(w, h, px, 0))   # (raw bytes, stored:
             front_ph = (tk.PhotoImage(master=master, data=png_rgba_encode(fw, fh, front, 0))   # made per tilt)
@@ -13100,6 +13156,34 @@ def ring_photos(master, name, size, tilt):
     while len(_RING_PHOTOS) >= RING_KEEP:         # (the tilts round the one shown: under 1 MB each)
         _RING_PHOTOS.popitem(last=False)
     _RING_PHOTOS[key] = got
+    return got
+
+
+_RING_RAW = {}                  # ring_photos key -> (w, h, whole ring RGBA, fw, fh, front part RGBA)
+_RING_FADES = {}                # (ring key, twentieths) -> see-through ring pictures
+
+
+def ring_photos_faded(master, name, size, tilt, k):
+    """ring_photos with every alpha scaled by k (made once per twentieth): the rings fading in
+    with their planet."""
+    k = round(max(0.0, min(1.0, k)) * 20) / 20
+    full = ring_photos(master, name, size, tilt)
+    key = (name, size, round(tilt, 4))
+    raw = _RING_RAW.get(key)
+    if k >= 1.0 or raw is None or full[0] is None:
+        return full
+    got = _RING_FADES.get((key, k))
+    if got is None:
+        w, h, px, fw, fh, front = raw
+        try:
+            back_ph = tk.PhotoImage(master=master, data=png_rgba_encode(w, h, scale_alpha(px, k), 0))
+            front_ph = (tk.PhotoImage(master=master, data=png_rgba_encode(fw, fh, scale_alpha(front, k), 0))
+                        if fw > 0 and fh > 0 else None)
+        except tk.TclError:
+            return full
+        if len(_RING_FADES) > 40:
+            _RING_FADES.clear()
+        got = _RING_FADES[(key, k)] = (back_ph, front_ph, full[2])
     return got
 
 
@@ -13118,9 +13202,10 @@ def rings_ahead(cv, name, size, spin):
                 return
 
 
-def draw_rings(cv, name, size, cx, cy, front, tilt=None):
+def draw_rings(cv, name, size, cx, cy, front, tilt=None, fade=1.0):
     """A ringed planet's rings: the whole ring behind the globe (front False: draw it first)
-    or the part crossing in front of it (front True: draw it last), centred at (cx, cy)."""
+    or the part crossing in front of it (front True: draw it last), centred at (cx, cy).
+    fade: see-through, for a fade-in (ring_photos_faded)."""
     if name not in RINGED:
         return
     tilt = PlanetSpin.TILT if tilt is None else tilt
@@ -13131,7 +13216,8 @@ def draw_rings(cv, name, size, cx, cy, front, tilt=None):
         if near:
             tilt = min(near, key=lambda k: abs(k[2] - tilt))[2]
     _RING_USED[0] = time.perf_counter()
-    back_ph, front_ph, (dx, dy) = ring_photos(cv, name, size, tilt)
+    back_ph, front_ph, (dx, dy) = (ring_photos(cv, name, size, tilt) if fade >= 1.0 else
+                                   ring_photos_faded(cv, name, size, tilt, fade))
     if front and front_ph is not None:
         cv.create_image(cx + dx, cy + dy, image=front_ph)
     elif not front and back_ph is not None:
@@ -13319,6 +13405,52 @@ class ScanOrb(tk.Canvas):
         self.ripples, self.last_ripple = [], 0.0
         self.drop()
         self.kick()
+
+    # The entrance after a clean: the poem comes back a word at a time, then the planet and
+    # the Scan button fade in together (with a short note under the button).
+    INTRO_WAIT, INTRO_WORD, INTRO_WORD_S, INTRO_GAP, INTRO_REST_S = 0.35, 0.16, 0.55, 0.15, 0.75
+
+    def begin_intro(self, note=""):
+        """Back to the planet screen with the entrance (straight there with animations off)."""
+        self.mode, self.final, self.note = "idle", None, note
+        self._intro = time.perf_counter() if windows_animations_on() else None
+        self.turn_a, self.turn_v, self.tilt_a, self.tilt_v = 0.0, 0.0, 0.0, 0.0   # (still until it shows)
+        self.drop()
+        self.kick()
+
+    def _intro_parts(self, words):
+        """(seconds since the entrance began, when the poem is all in, how far the planet and
+        button have faded in 0..1), or None when there is no entrance going on."""
+        t0 = self.__dict__.get("_intro")
+        if t0 is None:
+            return None
+        e = time.perf_counter() - t0
+        poem_in = self.INTRO_WAIT + max(0, words - 1) * self.INTRO_WORD + self.INTRO_WORD_S
+        k = max(0.0, min(1.0, (e - poem_in - self.INTRO_GAP) / self.INTRO_REST_S))
+        if k >= 1.0:
+            self._intro = None
+        return e, poem_in, k * k * (3 - 2 * k)
+
+    def _poem_words(self, cx, cy, poem, font, col, bg, e):
+        """The poem, centred on (cx, cy) as one text would be, each word fading in a moment
+        after the one before it (e: seconds since the entrance began)."""
+        lines = poem.split("\n")
+        lh = font.metrics("linespace")
+        sp = font.measure(" ")
+        y = cy - lh * len(lines) / 2 + lh / 2
+        k = 0
+        for line in lines:
+            words = line.split(" ")
+            widths = [font.measure(wd) for wd in words]
+            x = cx - (sum(widths) + sp * (len(words) - 1)) / 2
+            for wd, ww in zip(words, widths):
+                a = (e - self.INTRO_WAIT - k * self.INTRO_WORD) / self.INTRO_WORD_S
+                a = max(0.0, min(1.0, a))
+                if a > 0:
+                    self.create_text(x, y, text=wd, font=font, fill=blend(bg, col, a * a * (3 - 2 * a)), anchor="w")
+                x += ww + sp
+                k += 1
+            y += lh
 
     def begin_clean(self):
         """Cleaning has started: the screen comes down and the planet turns while it works
@@ -13685,17 +13817,36 @@ class ScanOrb(tk.Canvas):
         bob = math.sin(t * 2 * math.pi / 7.0) * px(5)
         pc = cy + bob
         size = int(2 * R / 0.84 * (0.6 if self.PLANET in RINGED else 1)) // 8 * 8   # (8-px steps: few sizes)
-        photo = planet_photo(self, self.PLANET, size)
+        poem_text = self.poem() if self.mode == "idle" else ""
+        intro = self._intro_parts(len(poem_text.split())) if self.mode == "idle" else None
+        if intro is not None:                           # the entrance: the planet fades in last, still
+            self.turn_a, self.turn_v = 0.0, 0.0
+            k = intro[2]
+            still = planet_photo_faded(self, self.PLANET, size, k) if k > 0.004 else None
+            if still is not None:                       # the very planet it will be, just see-through,
+                sp = PlanetSpin.get(self, self.PLANET, size)   # so nothing jumps when it is fully in
+                if sp is not None:
+                    sp.turn, sp.tilt, sp.dragging = PlanetSpin.START.get(self.PLANET, 0.0), 0.0, False
+                    sp.fade = k
+                    sp.frame()
+                draw_rings(self, self.PLANET, size, cx, pc, False, ring_tilt(sp), fade=k)
+                self.create_image(cx, pc, image=still)
+                if sp is not None:
+                    self.create_image(cx, pc, image=sp.photo)
+                    self.create_image(cx, pc, image=sp.shade_faded(k))
+                draw_rings(self, self.PLANET, size, cx, pc, True, ring_tilt(sp), fade=k)
+        photo = None if intro is not None else planet_photo(self, self.PLANET, size)
         spin = PlanetSpin.get(self, self.PLANET, size) if photo is not None else None
         if spin is not None:
+            spin.fade = 1.0                             # (after an entrance: solid again)
             spin.tilt = getattr(self, "tilt_a", 0.0)
             spin.frame()                                # (so the rings take the tilt shown)
         if photo is not None:
             draw_rings(self, self.PLANET, size, cx, pc, False, ring_tilt(spin))
-        if photo is None:                               # (no picture: the painted sprite instead)
+        if photo is None and intro is None:             # (no picture: the painted sprite instead)
             with AALayer(self, self._aa_orb, bg) as p:
                 p.sprite(("planet_" + self.PLANET, "art"), cx - size / 2, pc - size / 2, size)
-        else:
+        elif photo is not None:
             # The still picture, with the turning planet over it once that is ready (it turns
             # slowly at rest and speeds up while the page works; see _tick).
             self.create_image(cx, pc, image=photo)
@@ -13720,11 +13871,15 @@ class ScanOrb(tk.Canvas):
                 note = "Another task is running. You can scan when it finishes."
             elif self.note:
                 note = f"{self.note}."
-            poem = self.poem()
+            poem = poem_text
             if poem:
                 f_poem = self._poem_font(px(17))
-                self.create_text(cx, (big_y - px(40) + cta_y - px(14)) / 2, text=poem, font=f_poem,
-                                 fill=blend(bg, c["text"], 0.84), justify="center", anchor="center")
+                py_ = (big_y - px(40) + cta_y - px(14)) / 2
+                if intro is not None:
+                    self._poem_words(cx, py_, poem, f_poem, blend(bg, c["text"], 0.84), bg, intro[0])
+                else:
+                    self.create_text(cx, py_, text=poem, font=f_poem,
+                                     fill=blend(bg, c["text"], 0.84), justify="center", anchor="center")
             cta = ("solid", self.START_LABEL, self._can_scan())
         elif self.mode == "scan":
             big = SCAN_TITLES.get(self.pkey(), "Scanning")
@@ -13754,6 +13909,9 @@ class ScanOrb(tk.Canvas):
                                      int((h - px(22) - top_room - px(22)) // px(21))))
             self._log_box(c, w, cx, max(top_room, h - px(22) - self._log_box_h()), lift, now, anim)
         self._abort = self._cta = None
+        shown = intro[2] if intro is not None else 1.0  # (the button and note fade in with the planet)
+        if cta and shown <= 0.004:
+            cta = None
         if cta:
             kind, label, ok = cta
             f_cta = self._font("d3cta", px(15))
@@ -13767,16 +13925,18 @@ class ScanOrb(tk.Canvas):
                     if ok and hv > 0:                   # pointed at: a soft halo round it
                         p.line((x0 + bh / 2 - g, y0 + bh / 2, x0 + bw - bh / 2 + g, y0 + bh / 2),
                                blend(bg, fill, 0.18 * hv), bh + 2 * g + px(10))
-                    p.line((x0 + bh / 2 - g, y0 + bh / 2, x0 + bw - bh / 2 + g, y0 + bh / 2), fill, bh + 2 * g)
+                    p.line((x0 + bh / 2 - g, y0 + bh / 2, x0 + bw - bh / 2 + g, y0 + bh / 2), blend(bg, fill, shown),
+                           bh + 2 * g)
                     ink = ("#141414" if dark else "#ffffff") if ok else blend(bg, c["text"], 0.55)
+                    ink = blend(bg, ink, shown)
                 else:
                     ink = draw_hollow_pill(p, x0, y0, x0 + bw, y0 + bh, c, bg, hover=hv, tint=c["bad"])
             self.create_text(cx, y0 + bh / 2, text=label, font=f_cta, fill=ink)
-            self._cta = (x0, y0, x0 + bw, y0 + bh)
+            self._cta = (x0, y0, x0 + bw, y0 + bh) if shown >= 1.0 else None   # (clickable once it's in)
             if self.mode == "scan":
                 self._abort = self._cta
-        if note:
-            self.create_text(cx, cta_y + px(46) + px(18), text=note, font=f_meta, fill=c["muted"],
+        if note and shown > 0.004:
+            self.create_text(cx, cta_y + px(46) + px(18), text=note, font=f_meta, fill=blend(bg, c["muted"], shown),
                              justify="center", anchor="n", width=min(w - px(80), px(560)))
 
     def _log_lines(self, now):
@@ -14980,8 +15140,11 @@ class CleanerTab(ttk.Frame):
             self.cleaning, self.clean_frac = False, 1.0
             self.app._set_busy(False, msg + "." if not failed else msg + " - some items failed, see log.",
                                ok=not failed)
-            self._freed = f"Freed {fmt_clean_size(freed)}"   # shown while the rescan runs
-            self.after(300, self.start_analyze)           # show what is left
+            self._freed = f"Freed {fmt_clean_size(freed)}"
+            # back to the planet screen, the poem returning word by word, then the planet and
+            # Scan (scan again from there to see what is left)
+            self.data, self.ticked = {}, {}
+            self.after(300, lambda: self.orb.begin_intro(self._freed))
         self.app.ui(done)
 
 
@@ -15385,9 +15548,12 @@ class DropList(tk.Toplevel):
     on_pick(key) and closes it; Escape or a click anywhere else just closes it."""
 
     ROW_H = 40
+    IN_S, OUT_S = 0.18, 0.12          # the soft fade and slide: opening, closing (seconds)
+    SLIDE = 10                        # how far it slides (logical px): down into place, back up as it goes
 
     def __init__(self, app, x, y, w, rows, current, on_pick):
         super().__init__(app)
+        self._fade_prepare()
         self.app, self.px, self.c = app, app.px, app.c
         self.rows, self.current, self.on_pick = rows, current, on_pick
         self.hot = None
@@ -15414,6 +15580,41 @@ class DropList(tk.Toplevel):
         except tk.TclError:
             pass
         self.focus_force()
+        self._fade_in(x, y)
+
+    # ---- the soft fade and slide ---------------------------------------------------------
+    def _fade_prepare(self):
+        """Before it shows: see-through, so it doesn't flash up before fading in."""
+        self._fade_job, self._closing = None, False
+        self._anim = windows_animations_on()
+        if self._anim:
+            try:
+                self.attributes("-alpha", 0.0)
+            except tk.TclError:
+                self._anim = False
+
+    def _fade_in(self, x, y):
+        """Fade in while sliding down SLIDE px into place under its field."""
+        self._x, self._y = int(x), int(y)
+        if not self._anim:
+            return
+        t0 = time.perf_counter()
+        d = self.px(self.SLIDE)
+
+        def step():
+            self._fade_job = None
+            if self._closing:
+                return
+            t = min(1.0, (time.perf_counter() - t0) / self.IN_S)
+            e = 1 - (1 - t) ** 3                              # (eases out: quick, then gentle)
+            try:
+                self.attributes("-alpha", e)
+                self.geometry(f"+{self._x}+{int(round(self._y - d * (1 - e)))}")
+            except tk.TclError:
+                return
+            if t < 1:
+                self._fade_job = self.after(12, step)
+        step()
 
     def _row_at(self, y):
         i = int((y - self.px(8)) // self.px(self.ROW_H))
@@ -15440,8 +15641,48 @@ class DropList(tk.Toplevel):
             self.on_pick(key)
 
     def close(self):
+        """Close: clicks go back to the app at once, while it fades out sliding a little up."""
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
         try:
             self.grab_release()
+        except tk.TclError:
+            pass
+        job = getattr(self, "_fade_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+        if not getattr(self, "_anim", False):
+            self._gone()
+            return
+        try:
+            a0 = float(self.attributes("-alpha"))
+            self.unbind("<Button-1>")                     # (closing: no more picks)
+            self.cv.unbind("<Motion>")
+        except tk.TclError:
+            self._gone()
+            return
+        t0, d = time.perf_counter(), self.px(self.SLIDE) * 0.6
+
+        def step():
+            t = min(1.0, (time.perf_counter() - t0) / self.OUT_S)
+            e = t * t                                     # (eases in: gentle, then gone)
+            try:
+                self.attributes("-alpha", a0 * (1 - e))
+                self.geometry(f"+{self._x}+{int(round(self._y - d * e))}")
+            except tk.TclError:
+                return
+            if t < 1:
+                self.after(12, step)
+            else:
+                self._gone()
+        step()
+
+    def _gone(self):
+        try:
             self.destroy()
         except tk.TclError:
             pass
@@ -15488,6 +15729,7 @@ class TimePicker(DropList):
     def __init__(self, app, x, y, w, tab):
         self.tab = tab
         tk.Toplevel.__init__(self, app)
+        self._fade_prepare()
         self.app, self.px, self.c = app, app.px, app.c
         self.hot = None
         self.overrideredirect(True)
@@ -15533,6 +15775,7 @@ class TimePicker(DropList):
         except tk.TclError:
             pass
         self.focus_force()
+        self._fade_in(x, y)
 
     # ---- the list's box and the scrollbar ------------------------------------------
     def _list_top(self):
@@ -25542,6 +25785,9 @@ class ToolTab(ttk.Frame):
     MIN_SCAN_S, STEP_TAU = 2.2, 2.0
     ACTION = ""
     FLAT = False                                # the list straight on the page, like Startup (no card)
+    INTRO_AFTER = False                         # after a run: back to the planet (the poem word by word,
+                                                # then the planet and the button, intro_note() under it)
+                                                # instead of the results
 
     def __init__(self, app, parent):
         px = app.px
@@ -25664,7 +25910,14 @@ class ToolTab(ttk.Frame):
             return
         self.result = result
         self.refresh()
+        if self.INTRO_AFTER:
+            self.orb.begin_intro(self.intro_note())
+            return
         self.orb.finish(self.count(), False)
+
+    def intro_note(self):
+        """The line under the button when the page comes back with the entrance (INTRO_AFTER)."""
+        return ""
 
     # ---- showing the result ---------------------------------------------------------------------
     def refresh(self, keep=False):
@@ -26743,6 +26996,9 @@ class RegistryTab(ToolTab):
             bad = len(r["failed"]) + len(r["stopped"])
             self.app.status.set(f"Fixed {plural(len(fixed), 'registry leftover')}"
                                 + (f", {bad} left as they were" if bad else ""))
+            if fixed:                                   # back to the planet: the poem word by word,
+                note = f"Fixed {plural(len(fixed), 'registry leftover')}"   # then the planet and Scan
+                self.app.after(300 if not r["failed"] else 0, lambda: self.orb.begin_intro(note))
             if r["failed"]:
                 lines = [f"{i['title']}: {e}" for i, e in r["failed"][:6]]
                 more = []
@@ -26794,6 +27050,10 @@ class MaintenanceTab(ToolTab):
     FINISH_HINT = "Here's what was done"
     ACTION = "Run again"
     MIN_SCAN_S, STEP_TAU = 2.0, 3.0
+    INTRO_AFTER = True                         # (no results page: what was done goes under the button)
+    DONE_WORDS = {"dns": "DNS cache refreshed", "thumbs": "thumbnails refreshed", "icons": "icon cache rebuilt",
+                  "explorer": "Explorer restarted", "search": "search index rebuilding",
+                  "trim": "drives optimized"}
 
     def __init__(self, app, parent):
         self.admin = bool(is_admin())
@@ -26850,6 +27110,21 @@ class MaintenanceTab(ToolTab):
 
     def count(self):
         return sum(1 for o in self.result or [] if o[3])
+
+    def intro_note(self):
+        res = self.result or []
+        done = [self.DONE_WORDS.get(k, t) for k, t, _r, ok in res if ok]
+        bad = [t for _k, t, _r, ok in res if not ok]
+        if not done:
+            text = "Nothing was done"
+        elif len(done) == 1:
+            text = done[0]
+        else:
+            text = ", ".join(done[:-1]) + " and " + done[-1]
+        text = text[0].upper() + text[1:]
+        if bad:
+            text += f" · {plural(len(bad), 'job')} didn't work: " + ", ".join(bad)
+        return text
 
     def finish_lines(self, total, failed):
         return ("Stopped", "") if failed else (str(total), "job done" if total == 1 else "jobs done")
