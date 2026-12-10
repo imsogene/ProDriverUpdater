@@ -11433,6 +11433,42 @@ def fit_path(path, font, room):
     return fit_text("\u2026" + os.sep + parts[-1], font, room)
 
 
+def draw_copy_icon(cv, cx, cy, s, col, w):
+    """Two overlapping rounded squares (copy), about s across."""
+    a, r = s * 0.62, s * 0.16
+    x0, y0 = cx - s / 2 + s * 0.3, cy - s / 2 + s * 0.3          # the front one, lower right
+    round_rect(cv, x0, y0, x0 + a, y0 + a, r, fill="", outline=col, width=w)
+    bx, by = cx - s / 2 + s * 0.04, cy - s / 2 + s * 0.04         # the back one: only its open corner
+    cv.create_line(bx + a * 0.62, by, bx + r, by, fill=col, width=w, capstyle="round")
+    cv.create_line(bx + r, by, bx, by + r, fill=col, width=w, capstyle="round")
+    cv.create_line(bx, by + r, bx, by + a * 0.62, fill=col, width=w, capstyle="round")
+
+
+def draw_refresh_icon(cv, cx, cy, s, col, w):
+    """A circular arrow (scan again), about s across: an open ring and its arrowhead."""
+    r = s * 0.4
+    cv.create_arc(cx - r, cy - r, cx + r, cy + r, start=70, extent=290, style="arc", outline=col, width=w)
+    ax, ay = cx + r * math.cos(math.radians(70)), cy - r * math.sin(math.radians(70))
+    cv.create_line(ax - s * 0.2, ay - s * 0.14, ax + s * 0.02, ay, ax - s * 0.1, ay + s * 0.22,
+                   fill=col, width=w, capstyle="round", joinstyle="round")
+
+
+def draw_tick_part(cv, cx, cy, s, col, w, f):
+    """A tick about s across, drawn in as far as f (0..1) along its stroke."""
+    pts = [(cx - s * 0.36, cy + s * 0.02), (cx - s * 0.1, cy + s * 0.28), (cx + s * 0.38, cy - s * 0.26)]
+    lens = [math.dist(pts[0], pts[1]), math.dist(pts[1], pts[2])]
+    left = f * sum(lens)
+    out = [pts[0]]
+    for (p0, p1), ln in zip(zip(pts, pts[1:]), lens):
+        if left <= 0:
+            break
+        k = min(1.0, left / ln)
+        out.append((p0[0] + (p1[0] - p0[0]) * k, p0[1] + (p1[1] - p0[1]) * k))
+        left -= ln
+    if len(out) > 1:
+        cv.create_line(*[v for pt in out for v in pt], fill=col, width=w, capstyle="round", joinstyle="round")
+
+
 def draw_lock_box(cv, x, cy, sz, bg, c, fade=1.0):
     """A protected item's tick box: a soft rounded square with a little padlock in it."""
     round_rect(cv, x, cy - sz / 2, x + sz, cy + sz / 2, sz * 0.28, fill=blend(bg, c["text"], 0.16 * fade), outline="")
@@ -11503,21 +11539,21 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self._press = None                               # the card bar held down (its words dim till let go)
         self._tip_on, self._tip_job, self._icon_at = None, None, {}   # the shield / folder tooltip
         self.f_tip = tkfont.Font(root=self, family=FONT, size=10)
-        self.f_link = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold")
-        self.f_link_u = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold", underline=True)
+        self.f_link = tkfont.Font(root=self, family=HEAD, size=-self.px(13), weight="bold")
+        self.f_link_u = tkfont.Font(root=self, family=HEAD, size=-self.px(13), weight="bold", underline=True)
         self._hits, self._layout = [], []
         # (sizes in px, matched to the reference: lighter than the point sizes they replace)
-        self.f_head = tkfont.Font(root=self, family=HEAD, size=-self.px(23), weight="bold")
-        self.f_sub = tkfont.Font(root=self, family=FONT, size=-self.px(13))
-        self.f_title = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold")
-        self.f_count = tkfont.Font(root=self, family=FONT, size=-self.px(11))
-        self.f_desc = tkfont.Font(root=self, family=FONT, size=-self.px(12))
-        self.f_size = tkfont.Font(root=self, family=FONT, size=-self.px(14), weight="bold")
-        self.f_item = tkfont.Font(root=self, family=FONT, size=-self.px(13))
-        self.f_isize = tkfont.Font(root=self, family=FONT, size=-self.px(12))
-        self.f_where = tkfont.Font(root=self, family=LOG_MONO, size=-self.px(11))   # (paths: monospace)
-        self.f_foot = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold")
-        self.f_btn = tkfont.Font(root=self, family=HEAD, size=-self.px(14), weight="bold")
+        self.f_head = tkfont.Font(root=self, family=HEAD, size=-self.px(21), weight="bold")
+        self.f_sub = tkfont.Font(root=self, family=FONT, size=-self.px(12))
+        self.f_title = tkfont.Font(root=self, family=HEAD, size=-self.px(13), weight="bold")
+        self.f_count = tkfont.Font(root=self, family=FONT, size=-self.px(10))
+        self.f_desc = tkfont.Font(root=self, family=FONT, size=-self.px(11))
+        self.f_size = tkfont.Font(root=self, family=FONT, size=-self.px(13), weight="bold")
+        self.f_item = tkfont.Font(root=self, family=FONT, size=-self.px(12))
+        self.f_isize = tkfont.Font(root=self, family=FONT, size=-self.px(11))
+        self.f_where = tkfont.Font(root=self, family=LOG_MONO, size=-self.px(10))   # (paths: monospace)
+        self.f_foot = tkfont.Font(root=self, family=HEAD, size=-self.px(13), weight="bold")
+        self.f_btn = tkfont.Font(root=self, family=HEAD, size=-self.px(13), weight="bold")
         self.bind("<Configure>", lambda _e: self.redraw())
         self.bind("<MouseWheel>", self._wheel)
         self.bind("<Motion>", self._motion)
@@ -11686,6 +11722,48 @@ class CleanSheet(DragScrollbar, tk.Canvas):
     def _head_click(self, key):
         pass
 
+    def _rescan(self):
+        """The head's circular arrow: scan again."""
+        self.tab.start_analyze()
+
+    def _copy_lines(self):
+        """The list the head's copy icon puts on the clipboard: what will be deleted."""
+        sel = self.tab._selection()
+        total = sum(it["bytes"] for _t, it in sel)
+        out = [f"Orbit Cleanup: {plural(len(sel), 'item')} to delete, {fmt_clean_size(total)}", ""]
+        for t in self._targets():
+            rows = [it for tid, it in sel if tid == t["id"]]
+            if rows:
+                out.append(f"{t['label']} ({fmt_clean_size(sum(it['bytes'] for it in rows))})")
+                out += [f"  {fmt_clean_size(it['bytes']):>10}  {it['label']}  {clean_item_where(it)}" for it in rows]
+                out.append("")
+        return out
+
+    def _sel_sig(self):
+        return tuple(sorted((tid, len(v)) for tid, v in self.tab.ticked.items()))
+
+    def _copied_now(self):
+        """True while the copy icon shows its tick: from a copy until the ticks change."""
+        st = self.__dict__.get("_copied")
+        return bool(st) and st[1] == self._sel_sig()
+
+    def _copy_list(self):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(self._copy_lines()).rstrip() + "\n")
+        except tk.TclError:
+            return
+        self._copied = (time.perf_counter(), self._sel_sig())
+        self._tip_on = ("hcopy", None)                   # 'Copied' at once (it is pointed at)
+        self._copy_anim()
+
+    def _copy_anim(self):
+        """The tick drawing itself in where the copy icon was (about a quarter second)."""
+        self.redraw()
+        st = self.__dict__.get("_copied")
+        if st and time.perf_counter() - st[0] < 0.3 and windows_animations_on():
+            self.after(16, self._copy_anim)
+
     def _cats(self):
         """The categories with something in them (or that couldn't be read), in order."""
         out = []
@@ -11805,7 +11883,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 self.after_cancel(self._tip_job)
                 self._tip_job = None
             self._tip_on = None
-            if h and h[0] in ("shield", "reveal"):       # resting on a shield or folder: say what it does
+            if h and h[0] in ("shield", "reveal", "hcopy", "hscan", "close"):   # resting on one: say what it does
                 self._tip_job = self.after(450, lambda: self._show_tip(h))
             self.redraw()
 
@@ -11816,6 +11894,13 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             self.redraw()
 
     def _tip_text(self, what):
+        kind = what[0]
+        if kind == "hcopy":
+            return "Copied" if self._copied_now() else "Copy the list of what will be deleted"
+        if kind == "hscan":
+            return "Scan again"
+        if kind == "close":
+            return "Back to the scan page"
         kind, (tid, i) = what
         it = self.tab.data[tid]["items"][i]
         if kind == "shield":
@@ -11867,6 +11952,10 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         tab = self.tab
         if kind == "close":
             tab.back_to_planet()
+        elif kind == "hcopy":
+            self._copy_list()
+        elif kind == "hscan":
+            self._rescan()
         elif kind == "clean":
             self._main_click()
         elif kind == "hbtn":
@@ -11946,9 +12035,9 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         sel = tab._selection()
         n_all = sum(len(tab.data[t["id"]]["items"]) for t in cats if not tab.data[t["id"]].get("error"))
         head, sub = self._head_texts(cats, n_all)
-        xr, xc = px(14), (R - px(14), px(32))
+        xr, xc = px(10), (R - px(11), px(32))
         hot = self.hover == ("close", None)
-        k = xr * 0.36
+        k = xr * 0.34
         # ---- the cards -------------------------------------------------------------------------
         top, bottom = self._list_top(), self._list_bottom()
         rows = self._rows()
@@ -11971,9 +12060,9 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 held = self._press == ("fold", tid)
                 ink = lambda k: blend(fill, c["text"], k * (0.5 if held else 1.0))   # noqa: E731
                 if not err and self._tickable():
-                    draw_white_tick(self, x0 + px(22), cy, px(20), tab.cat_state(tid), fill, c, px)
+                    draw_white_tick(self, x0 + px(24), cy, px(14), tab.cat_state(tid), fill, c, px)
                     self._hits.append((x0, y, x0 + px(60), y + px(self.ROW_H), ("tick", tid)))
-                draw_info_icon(self, self._cat_icon(tid), x0 + px(80), cy, px(22), ink(0.85))
+                draw_info_icon(self, self._cat_icon(tid), x0 + px(80), cy, px(16), ink(0.85))
                 tx = x0 + px(110)
                 n, kk = len(d["items"]), len(tab.ticked.get(tid, ()))
                 size = self._cat_right(tid, d) if not err else "—"
@@ -11993,7 +12082,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 self.create_text(x1 - px(56), cy, anchor="e", text=size, font=self.f_size, fill=ink(1.0))
                 if not err and n:
                     draw_info_icon(self, "chev_down" if tid not in self.open else "chev_up", x1 - px(28), cy,
-                                   px(20), ink(0.8))
+                                   px(14), ink(0.8))
                     self._hits.append((x0 + px(60), y, x1, y + px(self.ROW_H), ("fold", tid)))
             else:
                 tid, i = key
@@ -12003,6 +12092,9 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 # unrolling: each row fades in and slides down into place as the card's edge
                 # passes it (and back out the same way when it closes)
                 a = min(1.0, max(0.0, (self._reveal.get(tid, 0) - i * px(self.ITEM_H)) / (px(self.ITEM_H) * 2.2)))
+                if tid not in self._fold or self._fold_frac(tid) >= 1.0:
+                    a = 1.0                                     # (settled: every row fully shown, the
+                    # last ones too, which the edge never got 2 rows past)
                 if a <= 0.02:
                     continue
                 if a < 1.0:
@@ -12019,9 +12111,9 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 self.create_line(ix0 - px(40), y, x1 - px(20), y, fill=blend(card_fill, c["text"], 0.06 * a))
                 guard = self._protectable() and tab.is_protected(it)
                 if guard:                                       # protected: a little lock instead of its tick box
-                    draw_lock_box(self, ix0 - px(36), cy, px(18), row_bg, c, a)
+                    draw_lock_box(self, ix0 - px(36), cy, px(13), row_bg, c, a)
                 elif self._tickable():
-                    draw_white_tick(self, ix0 - px(36), cy, px(18),
+                    draw_white_tick(self, ix0 - px(36), cy, px(13),
                                     "on" if i in tab.ticked.get(tid, ()) else "off", row_bg, c, px, fade=a)
                 isz, icol = self._item_right(tid, i, it)
                 can_rev = self._can_reveal(it)
@@ -12042,7 +12134,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 self.create_text(size_r, cy, anchor="e", text=isz, font=self.f_isize,
                                  fill=fa(c[icol]) if icol else fa(c["text"], 0.45 if guard else 0.75))
                 self._hits.append((ix0 - px(46), max(top, y), x1 - px(14), min(bottom, y + rh), ("item", key)))
-                br = px(15)
+                br = px(12)
                 for kind_b, bx in ((("shield", bx_shield),) if icons == 2 else ()) + ((("reveal", bx_fold),) if can_rev else ()):
                     hot_b = self.hover == (kind_b, key)
                     under = row_bg
@@ -12051,12 +12143,12 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                         round_rect(self, bx - br, cy - br, bx + br, cy + br, px(8), fill=under, outline="")
                     if kind_b == "shield":
                         if guard:                                 # protected: a solid shield in the accent
-                            self._icon("shield", bx, cy, px(18), blend(under, c["accent"], a), under, True,
+                            self._icon("shield", bx, cy, px(13), blend(under, c["accent"], a), under, True,
                                        blend(under, "#ffffff", a))
                         else:
-                            self._icon("shield", bx, cy, px(18), blend(under, c["text"], (0.95 if hot_b else 0.62) * a), under)
+                            self._icon("shield", bx, cy, px(13), blend(under, c["text"], (0.95 if hot_b else 0.62) * a), under)
                     else:
-                        self._icon("folder", bx, cy, px(18), blend(under, c["text"], (0.95 if hot_b else 0.62) * a), under)
+                        self._icon("folder", bx, cy, px(13), blend(under, c["text"], (0.95 if hot_b else 0.62) * a), under)
                     if a >= 1.0:
                         self._hits.append((bx - br, max(top, cy - br), bx + br, min(bottom, cy + br), (kind_b, key)))
                         self._icon_at[(kind_b, key)] = (bx, cy)
@@ -12070,15 +12162,37 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self.create_rectangle(0, 0, W, top, fill=bg, outline="")
         self.create_rectangle(0, bottom, W, H, fill=bg, outline="")
         self._hits.append((xc[0] - xr, xc[1] - xr, xc[0] + xr, xc[1] + xr, ("close", None)))
+        self._icon_at[("close", None)] = (xc[0], xc[1] + px(4))
         self.create_text(L, px(30), anchor="w", text=head, font=self.f_head, fill=c["text"])
         self.create_text(L, px(60), anchor="w", text=fit_text(sub, self.f_sub, R - L - px(60)), font=self.f_sub,
                          fill=c["muted"])
         self.create_oval(xc[0] - xr, xc[1] - xr, xc[0] + xr, xc[1] + xr,
-                         fill=blend(bg, c["text"], 0.30 if hot else 0.18), outline="")
+                         fill=blend(bg, c["text"], 0.68 if hot else 0.52), outline="")
         for sx in (-1, 1):
             self.create_line(xc[0] - k, xc[1] - k * sx, xc[0] + k, xc[1] + k * sx, fill=bg,
-                             width=max(2, px(2)), capstyle="round")
-        hx = xc[0] - xr - px(14)                                         # the head's pills, right to left
+                             width=max(2, px(2.2)), capstyle="round")
+        # left of the x: the circular arrow (scan again) and the copy icon (the list, copied)
+        hx = xc[0] - xr
+        for ikey in ("hscan", "hcopy"):
+            icx = hx - px(26)
+            on = self.hover == (ikey, None)
+            if on:
+                round_rect(self, icx - px(12), xc[1] - px(12), icx + px(12), xc[1] + px(12), px(8),
+                           fill=blend(bg, c["text"], 0.08), outline="")
+            ink = blend(bg, c["text"], 0.92 if on else 0.62)
+            if ikey == "hscan":
+                draw_refresh_icon(self, icx, xc[1], px(12), ink, max(1.5, px(1.4)))
+            else:
+                st = self.__dict__.get("_copied")
+                if self._copied_now() and st is not None:
+                    f = min(1.0, (time.perf_counter() - st[0]) / 0.25) if windows_animations_on() else 1.0
+                    draw_tick_part(self, icx, xc[1], px(12), ink, max(1.5, px(1.6)), 1 - (1 - f) ** 2)
+                else:
+                    draw_copy_icon(self, icx, xc[1], px(12), ink, max(1.5, px(1.3)))
+            self._hits.append((icx - px(12), xc[1] - px(12), icx + px(12), xc[1] + px(12), (ikey, None)))
+            self._icon_at[(ikey, None)] = (icx, xc[1] + px(4))
+            hx = icx - px(14)
+        hx -= px(10)                                                     # the head's pills, right to left
         for blabel, bkey in reversed(self._head_buttons()):
             pw, ph = self.f_count.measure(blabel) + px(34), px(34)
             on = self.hover == ("hbtn", bkey)
@@ -12236,6 +12350,27 @@ class DriverSheet(CleanSheet):
 
     def _item_sub(self, it):
         return ""
+
+    def _rescan(self):
+        if not self.app.busy:
+            self.app.start_scan()
+
+    def _copy_lines(self):
+        cats = self._cats()
+        out = ["Orbit Drivers: " + ("installed drivers" if self._installed_mode() else "driver updates"), ""]
+        for t in cats:
+            items = self.tab.data[t["id"]]["items"]
+            out.append(f"{t['label']} ({len(items)})")
+            for i, it in enumerate(items):
+                right, _col = self._item_right(t["id"], i, it)
+                out.append(f"  {self._item_text(it)}  {right}")
+            out.append("")
+        return out
+
+    def _tip_text(self, what):
+        if what[0] == "hcopy" and not self._copied_now():
+            return "Copy this list"
+        return super()._tip_text(what)
 
     def _protectable(self):
         return False
@@ -13919,6 +14054,9 @@ class ScanOrb(tk.Canvas):
         covered = f is not None and f.cover(self.host)
         self.place(x=0, y=0, relwidth=1, relheight=1)
         tk.Misc.lift(self)
+        fn = getattr(self.app, "_show_page_progress", None)
+        if fn is not None:                               # (its status line steps aside again)
+            fn()
         if covered and f is not None:
             f.reveal(-1, 0.30, 18)
 
@@ -13981,13 +14119,15 @@ class ScanOrb(tk.Canvas):
         elif self.mode == "finish" and now - self.fin_t >= (self.FINISH_S if anim else 0.9):
             self.lift_away()
         # the planet turns while the page works, easing up to speed and back down
-        # (one turn every 12 s at rest, one every 4 s while it works)
-        want = 2 * math.pi / (4.0 if self.mode in ("scan", "clean", "finish") else 12.0)
+        # (one turn every 12 s at rest, one every 2 s while it works, up to speed within about
+        # a second of pressing Scan)
+        working = self.mode in ("scan", "clean", "finish")
+        want = 2 * math.pi / (2.0 if working else 12.0)
         self.turn_v = getattr(self, "turn_v", 0.0)
         if getattr(self, "_grab", None) is not None:
             self.turn_v = 0.0                    # held: it turns only with the pointer
         else:                                    # (a fast flick slows down slowly, like a globe)
-            rate = 0.7 if abs(self.turn_v) > 2 * want else 1.8
+            rate = 0.7 if abs(self.turn_v) > 2 * want else (3.2 if working else 1.8)
             self.turn_v += (want - self.turn_v) * (min(1.0, dt * rate) if anim else 1.0)
         if anim:
             self.turn_a = getattr(self, "turn_a", 0.0) + self.turn_v * dt
@@ -14132,9 +14272,10 @@ class ScanOrb(tk.Canvas):
         return PLANET_POEMS.get(self.pkey(), "")
 
     LOG_LINES = 7                     # lines the scan log box shows
+    LOG_LH = 16                       # its line height (compact: small mono lines, close together)
 
     def _log_box_h(self):
-        return self.__dict__.get("_log_n", self.LOG_LINES) * self.px(21) + self.px(22)
+        return self.__dict__.get("_log_n", self.LOG_LINES) * self.px(self.LOG_LH) + self.px(18)
 
     def _top_pad(self):
         """Room left empty at the top on a page without the sub-tab bar (Drivers), the bar's
@@ -14169,7 +14310,7 @@ class ScanOrb(tk.Canvas):
         # the log box: as many lines as the page has steps, at most LOG_LINES, fewer if the
         # page is short (the planet shrinks first, down to its smallest)
         fixed = 2 * px(56) * 1.22 + px(20) + px(40) + px(6) + px(40) + px(14) + px(46) + px(30) + px(28)
-        room = int((h - fixed) // px(21))
+        room = int((h - fixed) // px(self.LOG_LH))
         want_n = (sum(1 for key, _t in self.steps() if self.step_runs(key))
                   if self.mode != "clean" else self.LOG_LINES)
         self._log_n = max(2, min(self.LOG_LINES, want_n, room))
@@ -14314,7 +14455,7 @@ class ScanOrb(tk.Canvas):
         if lift > 0.01:
             top_room = meta_y + px(44)                  # the log box: near the bottom, under the words
             self._log_n = max(2, min(self.__dict__.get("_log_n", self.LOG_LINES),
-                                     int((h - px(22) - top_room - px(22)) // px(21))))
+                                     int((h - px(22) - top_room - px(18)) // px(self.LOG_LH))))
             self._log_box(c, w, cx, max(top_room, h - px(22) - self._log_box_h()), lift, now, anim)
         self._abort = self._cta = None
         shown = intro[2] if intro is not None else 1.0  # (the button and note fade in with the planet)
@@ -14388,20 +14529,20 @@ class ScanOrb(tk.Canvas):
         if abs(target - first) < 0.01:
             first = target
         self._log_first = first
-        bw = min(w - px(80), px(560))
-        bh, lh = self._log_box_h(), px(21)
+        bw = min(w - px(80), px(440))                   # (compact: about a third of the window)
+        bh, lh = self._log_box_h(), px(self.LOG_LH)
         x0, x1 = cx - bw / 2, cx + bw / 2
         fill = blend(bg, c["text"], 0.035 * lift)
         f = self.__dict__.get("_f_log")
         if f is None:
-            f = self._f_log = tkfont.Font(root=self, family=LOG_MONO, size=-px(13))
+            f = self._f_log = tkfont.Font(root=self, family=LOG_MONO, size=-px(11))
         img = self.__dict__.get("_aa_log")
         if img is None:
             img = self._aa_log = AAImage(self)
         with AALayer(self, img, bg):
-            round_rect(self, x0, y0, x1, y0 + bh, px(12), fill=fill,
+            round_rect(self, x0, y0, x1, y0 + bh, px(10), fill=fill,
                        outline=blend(bg, c["text"], 0.06 * lift))
-            top = y0 + px(11) + lh / 2
+            top = y0 + px(9) + lh / 2
             for i, (text, res, t0, done) in enumerate(lines):
                 r = i - first                               # its slot in the box (0 = top)
                 if r < -1 or r > mx - 1 + 0.5:
@@ -14418,21 +14559,21 @@ class ScanOrb(tk.Canvas):
                     continue
                 y = top + max(0.0, r) * lh + rise
                 ink = blend(fill, c["text"], 0.95 * a)
-                tx = x0 + px(26)
+                tx = x0 + px(24)
                 if done:
-                    k = px(4)
-                    self.create_line(tx - px(14), y, tx - px(14) + k * 0.8, y + k * 0.8, tx - px(14) + k * 2.1,
-                                     y - k * 0.9, fill=ink, width=max(1.4, px(1.8)), capstyle="round",
+                    k = px(3.2)
+                    self.create_line(tx - px(13), y, tx - px(13) + k * 0.8, y + k * 0.8, tx - px(13) + k * 2.1,
+                                     y - k * 0.9, fill=ink, width=max(1.3, px(1.5)), capstyle="round",
                                      joinstyle="round")
                 else:                                                   # being worked on: a dot that breathes
                     pulse = 0.55 + 0.45 * math.sin(now * 5.0) if anim else 1.0
-                    d = px(2.6)
-                    self.create_oval(tx - px(11) - d, y - d, tx - px(11) + d, y + d,
+                    d = px(2.2)
+                    self.create_oval(tx - px(10) - d, y - d, tx - px(10) + d, y + d,
                                      fill=blend(fill, c["text"], 0.8 * a * pulse), outline="")
-                room = x1 - px(18) - tx
+                room = x1 - px(14) - tx
                 if res:
                     rw = f.measure(res)
-                    self.create_text(x1 - px(18), y, text=res, anchor="e", font=f,
+                    self.create_text(x1 - px(14), y, text=res, anchor="e", font=f,
                                      fill=blend(fill, c["text"], 0.6 * a))
                     room -= rw + px(16)
                 self.create_text(tx, y, text=fit_text(text, f, room), anchor="w", font=f, fill=ink)
@@ -28658,7 +28799,46 @@ class App(tk.Tk):
             sub.pack(anchor="w", fill="x", pady=(0, self.px(10)), before=self.top_nb)
         elif not want and sub.winfo_manager():
             sub.pack_forget()
+        # A results sheet with its own way back (the x of Cleanup's and Drivers' results) also
+        # has the main tab bar step aside, so the results get the whole window.
+        sheet_up = cur in self.__dict__.get("_results_pages", ()) and self._sheet_on(page)
+        self._section_bar_shown(not sheet_up)
         self._show_page_progress()
+
+    def _planet_up(self, page_name):
+        """True when the page's planet screen (its scan button, scan and clean) is showing."""
+        try:
+            stack = [self.nametowidget(page_name)]
+        except (KeyError, tk.TclError):
+            return False
+        while stack:
+            w = stack.pop()
+            if isinstance(w, ScanOrb) and not w.HEADLESS and getattr(w, "PLANET", None):
+                return bool(w.winfo_manager())
+            stack.extend(w.winfo_children())
+        return False
+
+    def _sheet_on(self, page):
+        stack = [page]
+        while stack:
+            w = stack.pop()
+            if isinstance(w, CleanSheet):
+                return bool(w.winfo_manager())
+            stack.extend(w.winfo_children())
+        return False
+
+    def _section_bar_shown(self, on):
+        bar = getattr(self, "section_bar", None)
+        if bar is None or on == bool(bar.winfo_manager()):
+            return
+        bar_h = bar.winfo_reqheight()
+        if on:
+            bar.place(x=0, y=0, relwidth=1, height=bar_h)
+            self._main.place_configure(y=bar_h, height=-bar_h)
+        else:                                            # (room left for the window's own buttons)
+            top = self.win_controls.winfo_reqheight() if getattr(self, "frameless", False) else self.px(8)
+            bar.place_forget()
+            self._main.place_configure(y=top, height=-top)
 
     def open_section(self, key):
         """A tab bar click: a section opens on the page last used in it."""
@@ -30160,7 +30340,10 @@ class App(tk.Tk):
         if not hasattr(self, "prog_box"):
             return
         title = self._current_page()
-        quiet = (not self.busy and str(self.top_nb.select()) in self.__dict__.get("_results_pages", ()))
+        cur = str(self.top_nb.select())
+        quiet = not self.busy and cur in self.__dict__.get("_results_pages", ())
+        if not quiet and self._planet_up(cur) and not self.details_lbl.winfo_manager():
+            quiet = True                                 # (the planet screen shows the scan itself)
         if title in self.NO_PROGRESS_PAGES or quiet:     # (results showing: they say it all themselves)
             self.prog_box.pack_forget()
             return
