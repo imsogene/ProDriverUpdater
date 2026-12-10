@@ -4407,6 +4407,31 @@ _PUB_SUFFIX_RE = re.compile(r"[,.]?\s+(corporation|corp\.?|incorporated|inc\.?|l
                             r"gmbh|co\.?,?\s*ltd\.?|s\.a\.|ag|b\.v\.)$", re.I)
 _TILE_COLOURS = ("#3b82f6", "#14b8a6", "#9f9a95", "#f59e0b", "#10b981", "#06b6d4", "#ef4444", "#aeaaa6")
 _TILE_PHOTOS = {}                # (size, colour, page colour) -> the rounded tile as a small picture
+_AA_PHOTOS = collections.OrderedDict()   # key -> a small shape drawn once (aa_photo), newest last
+
+
+def aa_photo(master, key, size, bg, draw):
+    """A small anti-aliased picture, size px square on bg, made once per key: draw(cv, pad)
+    draws it with canvas calls (create_line, round_rect...) as if on a canvas, its box starting
+    at (pad, pad). Returns (picture, pad): place it at (x - pad, y - pad) with anchor 'nw'. For
+    the little shapes of each row in a long list (tick boxes, icons): drawn into the list's
+    anti-aliased layer they made that layer as wide as the list, which was slow to paint on
+    every scroll step whenever anything else reached across it (the pointed-at row's band)."""
+    ph = _AA_PHOTOS.get(key)
+    if ph is None:
+        pad = max(2, int(size * 0.12))
+        n = int(math.ceil(size)) + 2 * pad
+        layer = AALayer(master, None)
+        cv = type("_Rec", (), {name: staticmethod(getattr(layer, "_" + name)) for name in AALayer.NAMES})()
+        draw(cv, pad)
+        w = (n + 3) // 4 * 4                        # (whole 4-byte rows for GDI+; the rest is bg)
+        ph = tk.PhotoImage(master=master, format="ppm", data=layer.p.render(w, n, 0, 0, bg))
+        _AA_PHOTOS[key] = ph
+        while len(_AA_PHOTOS) > 300:
+            _AA_PHOTOS.popitem(last=False)
+    else:
+        _AA_PHOTOS.move_to_end(key)
+    return ph, max(2, int(size * 0.12))
 
 
 def tile_photo(master, size, col, bg):
@@ -25329,13 +25354,24 @@ class ToolList(DragScrollbar, tk.Canvas):
                 round_rect(self, px(8), y + px(3), W - px(8), y + rh - px(3), px(10),
                            fill=blend(bg, c["text"], 0.05), outline="")
             x = px(20)
+            # (the tick box and the icon are small pictures made once, see aa_photo; the row's
+            # own colour, the pointed-at band's or the page's, is the picture's background)
+            under = blend(bg, c["text"], 0.05) if i == self.hover else bg
             if r.get("tick") is not None:
-                draw_tick_box(self, x, cy, px(18), "on" if r["tick"] else "off", c, px, bg=bg)
+                st, sz = "on" if r["tick"] else "off", px(18)
+                ph, pad = aa_photo(self, ("tick", st, sz, under, c["bg"], c["surface"], c["muted"], c["accent"],
+                                          c["accent_text"]), sz, under,
+                                   lambda cv, q, st=st, sz=sz, under=under: draw_tick_box(cv, q, q + sz / 2, sz, st, c,
+                                                                                         px, bg=under))
+                self.create_image(x - pad, cy - sz / 2 - pad, image=ph, anchor="nw")
                 x += px(32)
             if r.get("icon"):
-                draw_fs_glyph(self, r["icon"], x + px(12), cy, px(24),
-                              c["accent"] if r["icon"] == "folder" else c["muted"],
-                              bg)
+                kind, gs = r["icon"], px(24)
+                col = c["accent"] if kind == "folder" else c["muted"]
+                ph, pad = aa_photo(self, ("fs", kind, gs, col, under), gs, under,
+                                   lambda cv, q, kind=kind, gs=gs, col=col, under=under:
+                                   draw_fs_glyph(cv, kind, q + gs / 2, q + gs / 2, gs, col, under))
+                self.create_image(x + px(12) - gs / 2 - pad, cy - gs / 2 - pad, image=ph, anchor="nw")
                 x += px(36)
             right_x = W - px(24)
             if r.get("trash") and i == self.hover:
