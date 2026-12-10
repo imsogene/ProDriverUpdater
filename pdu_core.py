@@ -39,7 +39,7 @@ from tkinter import font as tkfont
 import pythoncom
 import win32com.client
 
-APP_VERSION = "1.2.0"   # bump for every release; the GitHub release tag must match (v1.2.0)
+APP_VERSION = "1.4.0"   # bump for every release; the GitHub release tag must match (v1.4.0)
 APP_NAME = "Orbit"                          # the app's name everywhere the user sees it (was PRO Driver Updater)
 APP_WINDOW_TITLE = APP_NAME                  # also how a second copy of the app finds this one
 THEME_NAMES = ("dark", "light")    # the window's PALETTES
