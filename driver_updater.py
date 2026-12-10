@@ -9518,6 +9518,14 @@ if not any(t["id"] in JUNK_CLEAN for t in CLEAN_TARGETS):
     ])
 
 
+# The Cleanup results' 'Recommended': what is safe to clean for anyone. Temp files, browser
+# caches, error reports and crash dumps are remade or only matter for debugging; old installers
+# go to the Recycle Bin. Left out: cookies (they sign you out), the Recycle Bin (emptying it is
+# for good), developer caches (big downloads to fetch again) and leftover folders, large unused
+# files and duplicates (only you can say whether they are wanted).
+CLEAN_RECOMMENDED = frozenset({"temp", "chrome_cache", "edge_cache", "wer", "dumps", "junk_installers"})
+
+
 def fmt_clean_size(n):
     return "Zero KB" if not n else fmt_bytes(n)
 
@@ -11415,7 +11423,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
     cleaned until the shield is clicked again) and a folder that opens its location in File
     Explorer (so does right-clicking it). Opening a card unrolls it, its items fading in."""
 
-    ROW_H, ITEM_H, GAP = 76, 54, 12
+    ROW_H, ITEM_H, GAP = 58, 54, 10
     FOLD_S = 0.2                                         # how long a card takes to open or close
 
     def __init__(self, parent, tab):
@@ -11423,6 +11431,11 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self.tab, self.app, self.px = tab, tab.app, tab.app.px
         self.offset, self.hover, self.open = 0.0, None, set()
         self._fold, self._fold_job = {}, None           # tid -> [start, opening] while one unrolls
+        self._press = None                               # the card bar held down (its words dim till let go)
+        self._tip_on, self._tip_job, self._icon_at = None, None, {}   # the shield / folder tooltip
+        self.f_tip = tkfont.Font(root=self, family=FONT, size=10)
+        self.f_link = tkfont.Font(root=self, family=HEAD, size=11, weight="bold")
+        self.f_link_u = tkfont.Font(root=self, family=HEAD, size=11, weight="bold", underline=True)
         self._hits, self._layout = [], []
         self.f_head = tkfont.Font(root=self, family=HEAD, size=19, weight="bold")
         self.f_sub = tkfont.Font(root=self, family=MONO, size=10)
@@ -11441,6 +11454,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self.bind("<Leave>", lambda _e: self._set_hover(None))
         self.bind("<Button-1>", self._click)
         self.bind("<Button-3>", self._right)
+        self.bind("<ButtonRelease-1>", self._release, add="+")
         self.menu = PopMenu(self)
         self._sb_init()
 
@@ -11575,7 +11589,18 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         self.tab.start_clean()
 
     def _foot_text(self, sel, n_all):
-        return f"{len(sel)}/{n_all} selected"
+        return f"{len(sel)} selected"
+
+    def _foot_links(self):
+        """[(label, key)]: the quick choices beside the count (_foot_link(key))."""
+        return [("All", "all"), ("None", "none"), ("Recommended", "rec")]
+
+    def _foot_current(self):
+        """The quick choice the ticks match now (shown greyed), or None."""
+        return self.tab.selection_kind()
+
+    def _foot_link(self, key):
+        self.tab.select_preset(key)
 
     def _tickable(self):
         return True
@@ -11687,6 +11712,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                        fill=blend(c["bg"], c["text"], 0.45 if active else 0.25), outline="")
 
     def _wheel(self, e):
+        self._tip_on = None
         wheel_glide(self, e.delta / 120 * self.px(70), lambda: max(0.0, self._content_h() - self._view_h()),
                     bounce=True)
 
@@ -11701,7 +11727,56 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         if h != self.hover:
             self.hover = h
             self.configure(cursor="hand2" if h else "")
+            if self._tip_job is not None:
+                self.after_cancel(self._tip_job)
+                self._tip_job = None
+            self._tip_on = None
+            if h and h[0] in ("shield", "reveal"):       # resting on a shield or folder: say what it does
+                self._tip_job = self.after(450, lambda: self._show_tip(h))
             self.redraw()
+
+    def _show_tip(self, h):
+        self._tip_job = None
+        if self.hover == h:
+            self._tip_on = h
+            self.redraw()
+
+    def _tip_text(self, what):
+        kind, (tid, i) = what
+        it = self.tab.data[tid]["items"][i]
+        if kind == "shield":
+            return ("Protected: never cleaned. Click to let it be cleaned again." if self.tab.is_protected(it)
+                    else "Never clean this item. Undo it right here.")
+        if it.get("drive") and not it.get("paths"):
+            return "Open the Recycle Bin."
+        return "Show it in File Explorer."
+
+    def _draw_tip(self, c, W):
+        """The tooltip under the shield or folder the pointer rests on (above it near the foot)."""
+        what = self._tip_on
+        if what is None or what != self.hover or what not in self._icon_at:
+            return
+        try:
+            text = self._tip_text(what)
+        except (KeyError, IndexError):
+            return
+        px, bg = self.px, c["bg"]
+        bx, cy = self._icon_at[what]
+        bw, bh = self.f_tip.measure(text) + px(28), px(32)
+        x1 = min(W - px(10), bx + bw / 2)
+        x0 = x1 - bw
+        y0 = cy + px(20)
+        if y0 + bh > self._list_bottom():
+            y0 = cy - px(20) - bh
+        dark = _luma(bg) < 0.5
+        fill = blend(bg, "#000000", 0.5) if dark else "#1b1a22"
+        img = self.__dict__.get("_tip_img")
+        if img is None:
+            img = self._tip_img = AAImage(self)
+        with AALayer(self, img, on_top=True):            # (above the rows' words and icons)
+            round_rect(self, x0, y0, x1, y0 + bh, px(9), fill=fill,
+                       outline=blend(fill, "#ffffff", 0.10) if dark else fill)
+        self.create_text((x0 + x1) / 2, y0 + bh / 2, text=text, font=self.f_tip, fill="#f4f4f6")
 
     def _motion(self, e):
         if self._sb_drag is not None:
@@ -11722,10 +11797,13 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             self._main_click()
         elif kind == "hbtn":
             self._head_click(key)
+        elif kind == "flink":
+            self._foot_link(key)
         elif kind == "tick":
             tab.toggle_category(key)
-        elif kind == "fold":
-            self.toggle_fold(key)
+        elif kind == "fold":                             # held: its words dim; it opens on letting go
+            self._press = what
+            self.redraw()
         elif kind == "item":
             if self._tickable():
                 tab.toggle_item(*key)
@@ -11733,6 +11811,17 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             tab.toggle_protect(*key)
         elif kind == "reveal":
             open_item_location(self.app, tab.data[key[0]]["items"][key[1]])
+
+    def _release(self, e):
+        """Letting go of a card bar that was held: it opens (or closes) if the pointer is still
+        on it; its words light up again either way."""
+        what, self._press = self._press, None
+        if what is None:
+            return
+        if self._hit(e.x, e.y) == what:
+            self.toggle_fold(what[1])
+        else:
+            self.redraw()
 
     def _right(self, e):
         """Right-click an item: Open file location."""
@@ -11775,7 +11864,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
             return
         px, tab, bg = self.px, self.tab, c["bg"]
         self.configure(bg=bg)
-        self._hits = []
+        self._hits, self._icon_at = [], {}
         dark = _luma(bg) < 0.5
         L, R = px(44), W - px(44)
         cats = self._cats()
@@ -11791,7 +11880,6 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         rows = self._rows()
         self._clamp()
         card_fill = blend(bg, c["text"], 0.045)
-        ink_dim = blend(card_fill, c["text"], 0.55)
         x0, x1 = L + px(16), R - px(16)
         for kind, key, ry, rh in rows:
             y = top + ry - self.offset + px(10)
@@ -11806,31 +11894,32 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                 round_rect(self, x0, y, x1, y + rh, px(14), fill=fill, outline="")
                 cy = y + px(self.ROW_H) / 2
                 err = d.get("error")
+                held = self._press == ("fold", tid)
+                ink = lambda k: blend(fill, c["text"], k * (0.5 if held else 1.0))   # noqa: E731
                 if not err and self._tickable():
-                    draw_white_tick(self, x0 + px(22), cy, px(22), tab.cat_state(tid), fill, c, px)
+                    draw_white_tick(self, x0 + px(22), cy, px(20), tab.cat_state(tid), fill, c, px)
                     self._hits.append((x0, y, x0 + px(60), y + px(self.ROW_H), ("tick", tid)))
-                draw_info_icon(self, self._cat_icon(tid), x0 + px(80), cy, px(26),
-                               blend(fill, c["text"], 0.85))
+                draw_info_icon(self, self._cat_icon(tid), x0 + px(80), cy, px(22), ink(0.85))
                 tx = x0 + px(110)
                 n, kk = len(d["items"]), len(tab.ticked.get(tid, ()))
                 size = self._cat_right(tid, d) if not err else "—"
                 sw = self.f_size.measure(size)
                 right = x1 - px(56) - sw - px(16)
                 title = fit_text(t["label"], self.f_title, right - tx)
-                self.create_text(tx, cy - px(12), anchor="w", text=title, font=self.f_title, fill=c["text"])
+                self.create_text(tx, cy - px(10), anchor="w", text=title, font=self.f_title, fill=ink(1.0))
                 cnt = "couldn't read" if err else self._cat_count(n, kk)
                 cx_ = tx + self.f_title.measure(title) + px(10)
                 if cnt and cx_ + self.f_count.measure(cnt) < right:
-                    self.create_text(cx_, cy - px(11), anchor="w", text=cnt, font=self.f_count, fill=ink_dim)
+                    self.create_text(cx_, cy - px(9), anchor="w", text=cnt, font=self.f_count, fill=ink(0.55))
                 desc = self._cat_desc(tid, t)
                 if err:
                     desc = f"Couldn't read this: {err}"
-                self.create_text(tx, cy + px(13), anchor="w", text=fit_text(desc, self.f_desc, right - tx),
-                                 font=self.f_desc, fill=blend(fill, c["text"], 0.62))
-                self.create_text(x1 - px(56), cy, anchor="e", text=size, font=self.f_size, fill=c["text"])
+                self.create_text(tx, cy + px(11), anchor="w", text=fit_text(desc, self.f_desc, right - tx),
+                                 font=self.f_desc, fill=ink(0.62))
+                self.create_text(x1 - px(56), cy, anchor="e", text=size, font=self.f_size, fill=ink(1.0))
                 if not err and n:
                     draw_info_icon(self, "chev_down" if tid not in self.open else "chev_up", x1 - px(28), cy,
-                                   px(22), blend(fill, c["text"], 0.8))
+                                   px(20), ink(0.8))
                     self._hits.append((x0 + px(60), y, x1, y + px(self.ROW_H), ("fold", tid)))
             else:
                 tid, i = key
@@ -11896,6 +11985,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                         self._icon("folder", bx, cy, px(18), blend(under, c["text"], (0.95 if hot_b else 0.62) * a), under)
                     if a >= 1.0:
                         self._hits.append((bx - br, max(top, cy - br), bx + br, min(bottom, cy + br), (kind_b, key)))
+                        self._icon_at[(kind_b, key)] = (bx, cy)
         # (the list scrolls under the head and the foot: they are painted over it. The words
         # and pictures are canvas items above that painting, so the ones out there go.)
         for it in (self.find_overlapping(-10, -10000, W + 10, top - 1) + self.find_overlapping(-10, bottom + 1, W + 10, H + 10000)):
@@ -11930,6 +12020,23 @@ class CleanSheet(DragScrollbar, tk.Canvas):
         fy = H - px(48)
         self.create_line(L, bottom + px(4), R, bottom + px(4), fill=blend(bg, c["text"], 0.07))
         self.create_text(L, fy, anchor="w", text=self._foot_text(sel, n_all), font=self.f_foot, fill=c["text"])
+        links = self._foot_links() if cats else []
+        if links:
+            lx = L + self.f_foot.measure(self._foot_text(sel, n_all)) + px(22)
+            now = self._foot_current()
+            live = self.tab.enabled and not self.app.busy
+            for n_, (ltext, lkey) in enumerate(links):
+                if n_:
+                    self.create_text(lx + px(7), fy, text="\u00b7", font=self.f_link, fill=blend(bg, c["text"], 0.35))
+                    lx += px(14)
+                lw = self.f_link.measure(ltext)
+                on = live and lkey != now
+                hot = on and self.hover == ("flink", lkey)
+                col = (blend(bg, c["accent"], 1.0 if hot else 0.82) if on else blend(bg, c["text"], 0.36))
+                self.create_text(lx, fy, anchor="w", text=ltext, font=self.f_link_u if hot else self.f_link, fill=col)
+                if on:
+                    self._hits.append((lx - px(3), fy - px(12), lx + lw + px(3), fy + px(12), ("flink", lkey)))
+                lx += lw
         ok = self._main_ok(sel)
         label = self._main_label(sel)
         bw, bh = max(px(240), self.f_btn.measure(label) + px(72)), px(54)
@@ -11941,6 +12048,7 @@ class CleanSheet(DragScrollbar, tk.Canvas):
                                    grow=(px(5), px(3)))
             self.create_text(bx1 - bw / 2, fy, text=label, font=self.f_btn, fill=ink)
         self._hits.append((bx1 - bw, by0, bx1, by0 + bh, ("clean", None)) if ok else (0, 0, 0, 0, None))
+        self._draw_tip(c, W)
         self._sb_draw(c, W, H)
 
 
@@ -12119,6 +12227,9 @@ class DriverSheet(CleanSheet):
             self.set_mode("updates")
         else:
             super()._main_click()
+
+    def _foot_links(self):
+        return []
 
     def _foot_text(self, sel, n_all):
         if self._installed_mode():
@@ -13715,10 +13826,18 @@ class ScanOrb(tk.Canvas):
         f = getattr(self.app, "_orb_fade", None)
         return f if isinstance(f, CoverFade) else None
 
+    def _results_up(self, up):
+        """Tell the window the results are showing (up) or covered again: the sub-tab bar
+        above the page steps aside meanwhile, so the results have its room."""
+        fn = getattr(self.app, "results_up", None)
+        if fn is not None:
+            fn(self, up)
+
     def drop(self):
         """Bring the screen down over the results: the results fade away over it."""
         if self.HEADLESS:
             return
+        self._results_up(False)                          # (the bar first: the page is its old size)
         self.on_cover(True)
         if self.winfo_manager():
             self.place_configure(y=0)
@@ -13735,6 +13854,7 @@ class ScanOrb(tk.Canvas):
         """Lift the screen off, revealing the results underneath: it glides up and fades."""
         self.mode = "hidden"
         self.on_cover(False)
+        self._results_up(True)
         f = self._fade()
         if f is not None and f.cover(self):
             self.place_forget()
@@ -15136,6 +15256,36 @@ class CleanerTab(ttk.Frame):
 
     def set_all(self, on):
         self.set_tids([t["id"] for t in CLEAN_TARGETS], on)
+
+    def _found(self):
+        return [t["id"] for t in CLEAN_TARGETS if self.data.get(t["id"]) and not self.data[t["id"]].get("error")
+                and self.data[t["id"]]["items"]]
+
+    def select_preset(self, key):
+        """The results' All / None / Recommended (protected items always stay unticked)."""
+        if not self.enabled:
+            return
+        ids = [t["id"] for t in CLEAN_TARGETS]
+        if key == "rec":
+            self.set_tids([i for i in ids if i not in CLEAN_RECOMMENDED], False)
+            self.set_tids([i for i in ids if i in CLEAN_RECOMMENDED], True)
+        else:
+            self.set_all(key == "all")
+
+    def selection_kind(self):
+        """'all', 'none' or 'rec' when the ticks are exactly that choice, else None."""
+        found = self._found()
+        if not found:
+            return None
+        full = {tid: self.ticked.get(tid, set()) >= self.tickable(tid) for tid in found}
+        empty = {tid: not self.ticked.get(tid) for tid in found}
+        if all(full.values()):
+            return "all"
+        if all(empty.values()):
+            return "none"
+        if all(full[t] if t in CLEAN_RECOMMENDED else empty[t] for t in found):
+            return "rec"
+        return None
 
     def toggle_item(self, tid, i):
         if not self.enabled:
@@ -28405,6 +28555,38 @@ class App(tk.Tk):
             pass
         self.after(400, lambda: self._prewarm_planets(names[1:]))
 
+    def results_up(self, orb, up):
+        """A planet screen lifted off its results (up) or came back down over them: the
+        sub-tab bar steps aside while the results show, giving them its room."""
+        tabs = set(self.top_nb.tabs())
+        page = orb
+        while page is not None and str(page) not in tabs:
+            page = page.master
+        if page is None:
+            return
+        shown = self.__dict__.setdefault("_results_pages", set())
+        (shown.add if up else shown.discard)(str(page))
+        if str(page) == str(self.top_nb.select()):
+            self._sub_tabs_fit()
+
+    def _sub_tabs_fit(self):
+        """The sub-tab bar shows over a page of a section of several pages, except while that
+        page's results show. (Programs and Startup Apps keep it: it holds their search.)"""
+        sub = self.sub_tabs
+        try:
+            cur = str(self.top_nb.select())
+            title = self.top_nb.tab(cur, "text")
+            page = self.nametowidget(cur)
+        except (KeyError, tk.TclError):
+            return
+        pages = dict(SECTIONS).get(SECTION_OF.get(title) or "", ())
+        want = len(pages) > 1 and not (cur in self.__dict__.get("_results_pages", ())
+                                       and not hasattr(page, "seg_tools"))
+        if want and not sub.winfo_manager():
+            sub.pack(anchor="w", fill="x", pady=(0, self.px(10)), before=self.top_nb)
+        elif not want and sub.winfo_manager():
+            sub.pack_forget()
+
     def open_section(self, key):
         """A tab bar click: a section opens on the page last used in it."""
         pages = dict(SECTIONS).get(key)
@@ -28427,10 +28609,7 @@ class App(tk.Tk):
         sub.set_owner(page if hasattr(page, "seg_tools") else None)
         if len(pages) > 1:
             sub.show(pages, title)
-            if not sub.winfo_manager():
-                sub.pack(anchor="w", fill="x", pady=(0, self.px(10)), before=self.top_nb)
-        elif sub.winfo_manager():
-            sub.pack_forget()
+        self._sub_tabs_fit()
         if sec != self.section:
             self.section = sec
             if getattr(self, "c", None):
