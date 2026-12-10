@@ -12664,6 +12664,7 @@ class PlanetSpin:
         self.turn = self.START.get(name, 0.0)          # radians
         self.tilt = 0.0                                 # radians tipped from its usual tilt (dragged)
         self.dragging = False                           # held by the pointer (frames come first)
+        self.fade = 1.0                                 # see-through while it fades in (0..1)
         self._getters, self._q = {}, 0                  # tilt step -> its pixel lookup
         self._tables = {}                               # tilt step -> its lookup, as an array
         self._shift = None
@@ -13464,9 +13465,12 @@ class ScanOrb(tk.Canvas):
         """(0..1, what is being cleaned) while cleaning."""
         return 0.0, ""
 
-    def finish(self, total, failed):
-        """The scan is done (the animation catches up, then shows the result)."""
+    def finish(self, total, failed, then_intro=None):
+        """The scan is done (the animation catches up, then shows the result). then_intro: a
+        note; instead of lifting off to the results, the screen comes back with the entrance
+        (begin_intro) once the log has shown every step and the result has been read."""
         self.final = (total, failed)
+        self._then_intro = then_intro
         if self.HEADLESS:
             self.mode = "hidden"
             return
@@ -13570,6 +13574,10 @@ class ScanOrb(tk.Canvas):
         elif self.mode == "clean":
             target = max(0.0, min(1.0, self.clean_progress()[0]))
             self.disp += (target - self.disp) * (min(1.0, dt * 4) if anim else 1.0)
+        elif self.mode == "finish" and self.__dict__.get("_then_intro") is not None:
+            if now - self.fin_t >= (self.FINISH_S + 1.0 if anim else 0.9):     # (a moment longer: the log is read)
+                note, self._then_intro = self._then_intro or "", None
+                self.begin_intro(note)
         elif self.mode == "finish" and now - self.fin_t >= (self.FINISH_S if anim else 0.9):
             self.lift_away()
         # the planet turns while the page works, easing up to speed and back down
@@ -15073,29 +15081,9 @@ class CleanerTab(ttk.Frame):
         sel = self._selection()
         if self.app.busy or self.scanning or not sel:
             return
-        tids = sorted({tid for tid, _it in sel}, key=[t["id"] for t in CLEAN_TARGETS].index)
+        # (no asking first: the button says what it does, and starts at once)
         size = fmt_clean_size(sum(it["bytes"] for _t, it in sel))
-        parts = [f"Delete {len(sel)} item{'s' if len(sel) != 1 else ''} ({size}) from: "
-                 + ", ".join(self._label(t) for t in tids) + "."]
-        cookies = [self._label(t) for t in tids if t.endswith("_cookies")]
-        if cookies:
-            parts.append("Deleting cookies (" + ", ".join(cookies) + ") signs you out of websites.")
-        if "recycle" in tids:
-            parts.append("Emptying the Recycle Bin is permanent. Those files cannot be restored.")
-        moved = [self._label(t) for t in tids if t in JUNK_CLEAN]
-        if moved:
-            parts.append(", ".join(moved) + " go to the Recycle Bin, so you can restore them.")
-        running = running_processes()
-        busy_browsers = [nm for exe, nm in (("chrome.exe", "Chrome"), ("msedge.exe", "Edge"))
-                         if exe in running and any(PROCESS_FOR.get(t) == exe for t in tids)]
-        if busy_browsers:
-            parts.append(" and ".join(busy_browsers) + " is open, so files it is using will be skipped. "
-                         "Close it first for a full clean.")
-        if not messagebox.askyesno("Clean", "\n\n".join(parts) + "\n\nContinue?",
-                                   icon="warning" if (cookies or "recycle" in tids) else "question",
-                                   default="no" if (cookies or "recycle" in tids) else "yes", parent=self.app):
-            self.log("Clean cancelled.")
-            return
+        self.log(f"Cleaning {len(sel)} item{'s' if len(sel) != 1 else ''} ({size}).")
         self.app._set_busy(True, "Cleaning...")
         self.cleaning, self.clean_frac, self.clean_label = True, 0.0, self._label(sel[0][0])
         self.refresh()
@@ -25910,8 +25898,8 @@ class ToolTab(ttk.Frame):
             return
         self.result = result
         self.refresh()
-        if self.INTRO_AFTER:
-            self.orb.begin_intro(self.intro_note())
+        if self.INTRO_AFTER:                            # the log box shows everything first, then the poem
+            self.orb.finish(self.count(), False, then_intro=self.intro_note())
             return
         self.orb.finish(self.count(), False)
 
@@ -27113,8 +27101,8 @@ class MaintenanceTab(ToolTab):
 
     def intro_note(self):
         res = self.result or []
-        done = [self.DONE_WORDS.get(k, t) for k, t, _r, ok in res if ok]
-        bad = [t for _k, t, _r, ok in res if not ok]
+        done = [str(self.DONE_WORDS.get(k, t)) for k, t, _r, ok in res if ok]
+        bad = [str(t) for _k, t, _r, ok in res if not ok]
         if not done:
             text = "Nothing was done"
         elif len(done) == 1:
