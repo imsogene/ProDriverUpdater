@@ -24738,10 +24738,32 @@ class SubTabs(tk.Canvas):
 
 
 # ---- design three's Mole-style tools: Analyze, Purge, Installers, Maintenance ------------------
+def _draw_cube(cv, x, y, a, col, bg, w):
+    """An outlined cube seen from above a corner, centred at (x, y), edge a: a light top and
+    two sides a little darker each (the registry icons)."""
+    k = a * 0.87
+    cv.create_polygon(x - k, y - a / 2, x, y, x, y + a, x - k, y + a / 2, fill=blend(bg, col, 0.22),
+                      outline=col, width=w, joinstyle="round")
+    cv.create_polygon(x, y, x + k, y - a / 2, x + k, y + a / 2, x, y + a, fill=blend(bg, col, 0.32),
+                      outline=col, width=w, joinstyle="round")
+    cv.create_polygon(x, y - a, x + k, y - a / 2, x, y, x - k, y - a / 2, fill=blend(bg, col, 0.10),
+                      outline=col, width=w, joinstyle="round")
+
+
 def draw_fs_glyph(cv, kind, cx, cy, s, col, bg):
-    """A small folder or file outline (inside an anti-aliased layer)."""
+    """A small folder or file outline, or a registry key (three stacked cubes, like the Registry
+    Editor's) or value (one cube) in the same style (inside an anti-aliased layer)."""
     w = max(1.0, s * 0.09)
-    if kind == "folder":
+    if kind == "regkey":
+        a, g = s * 0.25, s * 0.05
+        w *= 0.8                                                           # (small cubes: finer lines)
+        base = cy + s * 0.12
+        _draw_cube(cv, cx, base - a - g, a, col, bg, w)                   # (the one on top, behind)
+        _draw_cube(cv, cx - a * 0.87 - g / 2, base, a, col, bg, w)
+        _draw_cube(cv, cx + a * 0.87 + g / 2, base, a, col, bg, w)
+    elif kind == "regval":
+        _draw_cube(cv, cx, cy, s * 0.40, col, bg, w)
+    elif kind == "folder":
         x0, x1, y0, y1 = cx - s * 0.48, cx + s * 0.48, cy - s * 0.30, cy + s * 0.34
         cv.create_polygon(x0, y0 - s * 0.08, x0 + s * 0.34, y0 - s * 0.08, x0 + s * 0.42, y0, x1, y0, x1, y1, x0, y1,
                           fill=blend(bg, col, 0.16), outline=col, width=w)
@@ -24761,9 +24783,10 @@ class ToolList(DragScrollbar, tk.Canvas):
 
     ROW_H, GROUP_H = 56, 38
 
-    def __init__(self, parent, app, on_tick=None, on_open=None, on_trash=None):
+    def __init__(self, parent, app, on_tick=None, on_open=None, on_trash=None, flat=False):
         tk.Canvas.__init__(self, parent, highlightthickness=0, bd=0)
         self.app, self.px = app, app.px
+        self.flat = flat                        # drawn on the page itself (no card round it)
         self.on_tick, self.on_open, self.on_trash = on_tick, on_open, on_trash
         self.rows, self.offset, self.hover, self.hover_bin = [], 0.0, None, False
         self.hover_rev = False
@@ -24898,7 +24921,7 @@ class ToolList(DragScrollbar, tk.Canvas):
         W, H = self.winfo_width(), self.winfo_height()
         if not c or W < 40:
             return
-        px, bg = self.px, c["surface"]
+        px, bg = self.px, c["bg" if self.flat else "surface"]
         self.configure(bg=bg)
         if not self.rows:
             t, s = self.empty
@@ -24930,7 +24953,8 @@ class ToolList(DragScrollbar, tk.Canvas):
                 draw_tick_box(self, x, cy, px(18), "on" if r["tick"] else "off", c, px, bg=bg)
                 x += px(32)
             if r.get("icon"):
-                draw_fs_glyph(self, r["icon"], x + px(12), cy, px(24), c["accent"] if r["icon"] == "folder" else c["muted"],
+                draw_fs_glyph(self, r["icon"], x + px(12), cy, px(24),
+                              c["accent"] if r["icon"] == "folder" else c["muted"],
                               bg)
                 x += px(36)
             right_x = W - px(24)
@@ -25041,6 +25065,7 @@ class ToolTab(ttk.Frame):
     PLANET, HERO, START_LABEL, HINT, FINISH_HINT = "ocean", "", "Scan", "", "Here's what was found"
     MIN_SCAN_S, STEP_TAU = 2.2, 2.0
     ACTION = ""
+    FLAT = False                                # the list straight on the page, like Startup (no card)
 
     def __init__(self, app, parent):
         px = app.px
@@ -25064,11 +25089,16 @@ class ToolTab(ttk.Frame):
         again = ttk.Label(bar, text="Scan again", style="Link.TLabel", cursor="hand2")
         again.pack(side="right", padx=(0, px(16)))
         again.bind("<Button-1>", lambda _e: self.start_scan())
-        card = tk.Frame(self, highlightthickness=1, bd=0)
-        card.pack(fill="both", expand=True)
-        app._cards.append(card)
-        self.list = ToolList(card, app, on_tick=self._tick, on_open=self.open_row, on_trash=self.trash_row)
-        self.list.pack(fill="both", expand=True, padx=1, pady=1)
+        if self.FLAT:
+            self.list = ToolList(self, app, on_tick=self._tick, on_open=self.open_row, on_trash=self.trash_row,
+                                 flat=True)
+            self.list.pack(fill="both", expand=True)
+        else:
+            card = tk.Frame(self, highlightthickness=1, bd=0)
+            card.pack(fill="both", expand=True)
+            app._cards.append(card)
+            self.list = ToolList(card, app, on_tick=self._tick, on_open=self.open_row, on_trash=self.trash_row)
+            self.list.pack(fill="both", expand=True, padx=1, pady=1)
         self.orb = ToolScanOrb(self)
         self.orb.place(x=0, y=0, relwidth=1, relheight=1)
         self.orb.kick()
@@ -26080,6 +26110,7 @@ class RegistryTab(ToolTab):
             "and a backup is saved before anything is removed.")
     FINISH_HINT = "Here's what was left behind"
     ACTION = "Fix"
+    FLAT = True
     MIN_SCAN_S, STEP_TAU = 2.4, 2.5
     RISK_LABEL = {"low": "Low risk", "medium": "Medium risk", "high": "High risk"}
 
@@ -26184,7 +26215,7 @@ class RegistryTab(ToolTab):
                 bits.append("All users" if i["machine"] else "Your account")
                 if i.get("tick") is None:
                     bits.insert(0, "Needs administrator")
-                out.append({"kind": "item", "icon": "file" if i["value"] is not None else "folder",
+                out.append({"kind": "item", "icon": "regval" if i["value"] is not None else "regkey",
                             "title": i["title"], "sub": " \u00b7 ".join(bits), "tick": i.get("tick"),
                             "right": self.RISK_LABEL.get(i["risk"], ""), "item": i})
         return out
